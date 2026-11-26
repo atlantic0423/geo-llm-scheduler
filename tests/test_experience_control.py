@@ -207,6 +207,7 @@ def test_experience_batch_seals_20_instances_per_100_and_200_size(
         root = tmp_path / f"{group}_shard{k}"
         b.prepare(root, panel, cal, "local", shard=f"{k}/2", group=group, seeds=(24,))
         m = b.validate_inputs(root)
+        assert m["window_seconds"] == 20 * 3600
         assert len(m["arms"]) == expected_arms
         runs += m["runs"]
         seen += m["blocks"]

@@ -231,6 +231,7 @@ def prepare(
         shard=shard,
         host=host,
         level="development screen",
+        window_seconds=20 * 3600,
         power_model=panel_manifest["power_model"],
         solver_seconds=sum(len(arms) * BUDGETS[b["n"]] for _, b in selected),
     )
