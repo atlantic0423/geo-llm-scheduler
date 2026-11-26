@@ -160,6 +160,20 @@ COST_ARMS = (
     "GS_GUIDED_RAND_SWITCH",
     "GS4_GUIDED_RAND_SWITCH_D4",
 )
+EXPERIENCE_ARMS = (
+    "E0_FIXED_BOTH",
+    "E0_GS4_FIXED_LS",
+    "E1_MEM_GS4",
+    "E1_SHUF_GS4",
+    "E1_TS_GS4",
+    "E2_SPLIT_N7",
+    "E2_MEM_N7",
+    "E2_SHUF_N7",
+    "E2_TS_N7",
+    "E3_JOINT_MEM",
+    "E3_JOINT_SHUF",
+    "E3_JOINT_TS",
+)
 EXTRA_ARMS = (
     ARMS
     + COMBO_ARMS
@@ -175,6 +189,7 @@ EXTRA_ARMS = (
     + ("R1A_GS4", "R1P_GS4")
     + ("A1_GAP_GS4", "A0_SHUF_GS4")
     + ("S3_SEG_GS4", "I3_ISL_GS4")
+    + EXPERIENCE_ARMS
 )
 PROTOCOL = "s4-b2-moead/v1"
 TIMING_OPS = ("A7", "A8")
@@ -312,6 +327,82 @@ _SEG = {
 }
 _GUIDED.update({arm: _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"] for arm in _SEG})
 _OPTIONS.update({arm: _OPTIONS["N7_P1_SHARE"] for arm in _SEG})
+# Experience-driven adaptive control comparison arms (2026-11-26):
+# Non-adaptive controls (E0_*), Stage 1 GS4 replacements (E1_*), Stage 2 N7 replacements
+# with 3-way decoupled accounting (E2_*), and Stage 3 joint two-timescale sequential arms (E3_*).
+_GUIDED.update(
+    {
+        "E0_FIXED_BOTH": GuidedOptions(direction_aware=False, destroy_count=4, record_paths=True),
+        "E0_GS4_FIXED_LS": _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"],
+        "E1_MEM_GS4": GuidedOptions(
+            direction_aware=False, destroy_count=4, controller="mem_knn", record_paths=True
+        ),
+        "E1_SHUF_GS4": GuidedOptions(
+            direction_aware=False, destroy_count=4, controller="mem_shuffled", record_paths=True
+        ),
+        "E1_TS_GS4": GuidedOptions(
+            direction_aware=False, destroy_count=4, controller="ctx_ts", record_paths=True
+        ),
+        "E2_SPLIT_N7": _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"],
+        "E2_MEM_N7": _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"],
+        "E2_SHUF_N7": _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"],
+        "E2_TS_N7": _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"],
+        "E3_JOINT_MEM": GuidedOptions(
+            direction_aware=False,
+            destroy_count=4,
+            controller="mem_knn",
+            record_paths=True,
+            condition_on_share=True,
+        ),
+        "E3_JOINT_SHUF": GuidedOptions(
+            direction_aware=False,
+            destroy_count=4,
+            controller="mem_shuffled",
+            record_paths=True,
+            condition_on_share=True,
+        ),
+        "E3_JOINT_TS": GuidedOptions(
+            direction_aware=False,
+            destroy_count=4,
+            controller="ctx_ts",
+            record_paths=True,
+            condition_on_share=True,
+        ),
+    }
+)
+_OPTIONS.update(
+    {
+        "E0_FIXED_BOTH": _OPTIONS["N0_P1"],
+        "E0_GS4_FIXED_LS": _OPTIONS["N0_P1"],
+        "E1_MEM_GS4": _OPTIONS["N7_P1_SHARE"],
+        "E1_SHUF_GS4": _OPTIONS["N7_P1_SHARE"],
+        "E1_TS_GS4": _OPTIONS["N7_P1_SHARE"],
+        "E2_SPLIT_N7": replace(_OPTIONS["N7_P1_SHARE"], decouple_guided=True),
+        "E2_MEM_N7": replace(_OPTIONS["N7_P1_SHARE"], share_mode="mem_knn", decouple_guided=True),
+        "E2_SHUF_N7": replace(
+            _OPTIONS["N7_P1_SHARE"], share_mode="mem_shuffled", decouple_guided=True
+        ),
+        "E2_TS_N7": replace(_OPTIONS["N7_P1_SHARE"], share_mode="ctx_ts", decouple_guided=True),
+        "E3_JOINT_MEM": replace(
+            _OPTIONS["N7_P1_SHARE"],
+            share_mode="mem_knn",
+            decouple_guided=True,
+            share_refresh_seconds=5.0,
+        ),
+        "E3_JOINT_SHUF": replace(
+            _OPTIONS["N7_P1_SHARE"],
+            share_mode="mem_shuffled",
+            decouple_guided=True,
+            share_refresh_seconds=5.0,
+        ),
+        "E3_JOINT_TS": replace(
+            _OPTIONS["N7_P1_SHARE"],
+            share_mode="ctx_ts",
+            decouple_guided=True,
+            share_refresh_seconds=5.0,
+        ),
+    }
+)
 _TERMINAL = {"M3_P1_T10": 0.10}
 
 
@@ -401,6 +492,10 @@ def configuration_record(arm: str, config: Config, calibration: dict) -> dict:
             share_bounds=list(opts.share_bounds),
             share_exponent=opts.share_exponent,
         )
+        if opts.decouple_guided:
+            record["moead"].update(decouple_guided=True)
+        if opts.share_mode not in ("fixed", "equimarginal"):
+            record["moead"].update(share_refresh_seconds=opts.share_refresh_seconds)
     guided = guided_options(arm)
     if opts.terminal_gate is not None:
         record["terminal_gate"] = dict(
@@ -456,11 +551,14 @@ def run_arm(
     guided_arm = guided_options(arm)
     guided = None
     if guided_arm is not None:
+        use_exp = guided_arm.controller not in ("fixed", "switch")
         guided = GuidedVariation(
             config,
             guided_arm,
             gain_probe=search.last_gain,
             terminal_probe=search.in_terminal,
+            front_gap_probe=search.front_gap_metric if use_exp else None,
+            share_probe=search.current_share if guided_arm.condition_on_share else None,
             timer=guided_timer or DEFAULT_CLOCK,
         )
         search.guided = guided
@@ -501,6 +599,7 @@ __all__ = [
     "INVEST_ARMS",
     "GUIDED_ARMS",
     "COST_ARMS",
+    "EXPERIENCE_ARMS",
     "EXTRA_ARMS",
     "NO_LS",
     "PROTOCOL",

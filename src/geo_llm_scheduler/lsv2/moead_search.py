@@ -99,7 +99,12 @@ from typing import Any, cast
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.lsv2.decoder_refine import DecoderRefiner, weight_class
-from geo_llm_scheduler.lsv2.frontier import FrozenFrame, gap_scores
+from geo_llm_scheduler.lsv2.experience_control import (
+    EXPERIENCE_MODES,
+    ExperienceConfig,
+    OnlineExperiencePolicy,
+)
+from geo_llm_scheduler.lsv2.frontier import FrozenFrame, gap_scores, nondominated
 from geo_llm_scheduler.lsv2.search import Point, _with_diagnostics
 from geo_llm_scheduler.lsv2.terminal_gates import POLICIES, TerminalGate
 from geo_llm_scheduler.macrosearch.search import execute
@@ -129,7 +134,8 @@ LOCAL_WIDTH = 0.08  # GE3 kernel width of the local investment in ray weight
 LOCAL_SCALE = 5.0  # GE3 seconds: z = 1 - exp(-local investment / LOCAL_SCALE)
 FIELD_GRID = 21  # record-only posterior snapshots on this many ray weights
 REGION_MODES = ("region_yield", "region_random", "region_ratio", "region_bandit")
-SHARE_MODES = ("fixed", "equimarginal")
+SHARE_MODES = ("fixed", "equimarginal", *EXPERIENCE_MODES)
+EXPERIENCE_SHARE_MODES = EXPERIENCE_MODES
 CONTINUATIONS = ("fixed", "extend", "random_extend", "probe", "single")
 # A step "gains" when its in-frame Archive HV increment exceeds this (frame HV is O(1)).
 GAIN_TOLERANCE = EPS_RATIO
@@ -172,6 +178,8 @@ class MoeadOptions:
     continuation: str = "fixed"
     max_steps: int = 10
     terminal_gate: str | None = None
+    decouple_guided: bool = False
+    share_refresh_seconds: float = 2.0
 
     def __post_init__(self) -> None:
         if self.terminal_gate is not None and self.terminal_gate not in POLICIES:
@@ -198,6 +206,8 @@ class MoeadOptions:
             raise ValueError("The region bandit is rewarded by HV gain")
         if self.share_mode not in SHARE_MODES:
             raise ValueError("Unknown LS share mode")
+        if self.share_refresh_seconds <= 0:
+            raise ValueError("share_refresh_seconds must be positive")
         lo, hi = self.share_bounds
         if not 0 < lo < hi < 1 or self.share_exponent <= 0:
             raise ValueError("Invalid LS share bounds or exponent")
@@ -280,6 +290,44 @@ class MoeadMixin:
         self._last_gain = 0.0
         self.guided: Any = None
         self.terminal_gate = TerminalGate(options.terminal_gate) if options.terminal_gate else None
+        # Decoupled 3-way accounting (ordinary / guided / ls) and experience share controller.
+        self._tw_gain = dict(ordinary=0.0, guided=0.0, ls=0.0)
+        self._tw_time = dict(ordinary=0.0, guided=0.0, ls=0.0)
+        self._tw_guided_mark = 0.0
+        self._tw_pending_gain = dict(ordinary=0.0, guided=0.0, ls=0.0)
+        self._tw_pending_entries = dict(ordinary=0, guided=0, ls=0)
+        self._share_exp: OnlineExperiencePolicy | None = None
+        self._share_exp_rng: Random | None = None
+        self._share_t0: float | None = None
+        self._gateway_ref: EvaluationGateway | None = None
+        self._gap_cache: tuple[int, float] = (-1, 0.5)
+
+    def current_share(self) -> float:
+        """Current target LS wall-clock share (for Stage-3 sequential conditioning)."""
+        if self._share is not None:
+            return self._share
+        return float(cast(Any, self).config.time_share)
+
+    def front_gap_metric(self) -> float:
+        """Normalized front-gap tension in ``[0, 1]`` cached per Archive insertion count."""
+        gateway = self._gateway_ref
+        if gateway is None:
+            return 0.5
+        ins = gateway.archive.insertions
+        if self._gap_cache[0] == ins:
+            return self._gap_cache[1]
+        pts = list({m.evaluation.objectives for m in gateway.archive.members})
+        front = nondominated(pts)
+        if len(front) < 2:
+            val = 0.5
+        else:
+            frame = FrozenFrame.of(front)
+            scores = gap_scores([frame.normalize(p) for p in front], 0.0)
+            mean_g = sum(scores) / len(scores)
+            ratio = max(scores) / max(mean_g, 1e-12) if mean_g > 0 else 1.0
+            val = 1.0 - math.exp(-ratio / 3.0)
+        self._gap_cache = (ins, val)
+        return val
 
     def in_terminal(self) -> bool:
         """Whether the terminal (last-5%) sweep has started; its gains are not evolution's."""
@@ -295,9 +343,29 @@ class MoeadMixin:
     # ---------------- per-call setup ----------------
     def _setup(self, population: list[Candidate], gateway: EvaluationGateway, streams: RNGManager):
         self._ready = True
+        self._gateway_ref = gateway
         self._rng = streams.stream("lsv2:moead")
         if self.moead.continuation == "random_extend":
             self._extend_rng = streams.stream("lsv2:extend")
+        if self.moead.share_mode in EXPERIENCE_SHARE_MODES:
+            self._share_exp_rng = streams.stream("lsv2:exp_ctrl")
+            lo, hi = self.moead.share_bounds
+            base = cast(Any, self)
+            self._share_exp = OnlineExperiencePolicy(
+                ExperienceConfig(
+                    mode=self.moead.share_mode,
+                    lo=lo,
+                    hi=hi,
+                    warmup_value=min(hi, max(lo, base.config.time_share)),
+                    warmup_seconds=SHARE_MIN_SECONDS,
+                    tau_seconds=self.moead.tau_seconds,
+                    refresh_seconds=self.moead.share_refresh_seconds,
+                    condition_on_share=False,
+                ),
+                base.engine_config.seconds,
+                front_gap_probe=self.front_gap_metric,
+                aggregate_arm0=False,
+            )
         self._last_insertions = gateway.archive.insertions
         if self.moead.refine is not None:
             flows = [c.evaluation.flow for c in population]
@@ -308,11 +376,7 @@ class MoeadMixin:
             )
             gateway.refine = DecoderRefiner(gateway.problem, self.moead.refine, scales)
             gateway.refine_class = 0
-        if (
-            self.moead.seed_mode in HV_MODES
-            or self.moead.trace
-            or self.moead.share_mode == "equimarginal"
-        ):
+        if self.moead.seed_mode in HV_MODES or self.moead.trace or self.moead.share_mode != "fixed":
             previous = gateway.candidate_sink
 
             def sink(candidate: Candidate) -> None:
@@ -562,19 +626,29 @@ class MoeadMixin:
         yield_mode = self.moead.seed_mode in YIELD_MODES
         bandit = self.moead.seed_mode == "region_bandit"
         hv_yield = (yield_mode or bandit) and self.moead.yield_measure == "hv"
-        marginal = self.moead.share_mode == "equimarginal"
+        adaptive_share = self.moead.share_mode != "fixed"
         gain = (
             self._insertion_gain(frame, candidate, gateway)
-            if self.moead.trace or hv_yield or marginal
+            if self.moead.trace or hv_yield or adaptive_share
             else 0.0
         )
         self._last_gain = gain
         if self.moead.trace:
             label = "terminal" if terminal else (source or "other")
             self._trace_insertion(frame, candidate, label, gain)
-        if marginal and not terminal and source is not None:
+        if adaptive_share and not terminal and source is not None:
             self._share_accrue(self.timer())  # type: ignore[attr-defined]
             self._mgain[source] += gain
+            if self.moead.decouple_guided or self._share_exp is not None:
+                if source == "ls":
+                    bucket = "ls"
+                elif self.guided is not None and getattr(self.guided, "in_guided_eval", False):
+                    bucket = "guided"
+                else:
+                    bucket = "ordinary"
+                self._tw_gain[bucket] += gain
+                self._tw_pending_gain[bucket] += gain
+                self._tw_pending_entries[bucket] += 1
         if self.moead.seed_mode in FIELD_MODES:
             if not terminal and source == "ls" and self._traj is not None:
                 self._traj["gain"] += gain
@@ -698,13 +772,18 @@ class MoeadMixin:
         self._mcount(f"region_seed:{region}")
         return self._gap_pick(frame, front, regions[region])
 
-    # ---------------- N7: equimarginal LS share ----------------
+    # ---------------- N7: equimarginal & experience-driven LS share ----------------
     def _share_accrue(self, now: float) -> None:
-        """Decay both sources' HV gains and seconds to ``now``; add the elapsed
-        LS and evolution seconds since the last accrual."""
+        """Decay sources' HV gains and seconds to ``now``; add elapsed LS, guided and ordinary time."""
         ls_now = self.ls_seconds  # type: ignore[attr-defined]
+        guided_now = (
+            float(getattr(self.guided, "guided_seconds_total", 0.0))
+            if self.guided is not None
+            else 0.0
+        )
         if self._mclock is None:
-            self._mclock, self._mmark = now, ls_now
+            self._mclock, self._mmark, self._tw_guided_mark = now, ls_now, guided_now
+            self._share_t0 = now
             return
         dt = max(0.0, now - self._mclock)
         ls_dt = min(dt, max(0.0, ls_now - self._mmark))
@@ -714,17 +793,64 @@ class MoeadMixin:
             self._mtime[source] *= factor
         self._mtime["ls"] += ls_dt
         self._mtime["evo"] += dt - ls_dt
-        self._mclock, self._mmark = now, ls_now
+        if self.moead.decouple_guided or self._share_exp is not None:
+            rem = max(0.0, dt - ls_dt)
+            guided_dt = min(rem, max(0.0, guided_now - self._tw_guided_mark))
+            ord_dt = max(0.0, rem - guided_dt)
+            for bucket in ("ordinary", "guided", "ls"):
+                self._tw_gain[bucket] *= factor
+                self._tw_time[bucket] *= factor
+            self._tw_time["ls"] += ls_dt
+            self._tw_time["guided"] += guided_dt
+            self._tw_time["ordinary"] += ord_dt
+            if self._share_exp is not None:
+                elapsed = max(0.0, now - (self._share_t0 or now))
+                if ls_dt > 0.0:
+                    self._share_exp.observe(
+                        1,
+                        ls_dt,
+                        self._tw_pending_gain["ls"],
+                        self._tw_pending_entries["ls"],
+                        elapsed,
+                    )
+                    self._tw_pending_gain["ls"] = 0.0
+                    self._tw_pending_entries["ls"] = 0
+                if ord_dt > 0.0:
+                    self._share_exp.observe(
+                        0,
+                        ord_dt,
+                        self._tw_pending_gain["ordinary"],
+                        self._tw_pending_entries["ordinary"],
+                        elapsed,
+                    )
+                    self._tw_pending_gain["ordinary"] = 0.0
+                    self._tw_pending_entries["ordinary"] = 0
+                if guided_dt > 0.0:
+                    self._tw_pending_gain["guided"] = 0.0
+                    self._tw_pending_entries["guided"] = 0
+        self._mclock, self._mmark, self._tw_guided_mark = now, ls_now, guided_now
 
     def _target_share(self) -> float:
-        """``time_share * (LS HV/s / evolution HV/s) ** exponent`` within the bounds."""
+        """Equimarginal or experience-driven target LS wall-clock share within ``share_bounds``."""
         base = cast(Any, self).config.time_share
         lo, hi = self.moead.share_bounds
-        self._share_accrue(self.timer())  # type: ignore[attr-defined]
-        if min(self._mtime.values()) < SHARE_MIN_SECONDS:
-            return min(hi, max(lo, base))
-        ls_rate = self._mgain["ls"] / self._mtime["ls"]
-        evo_rate = self._mgain["evo"] / self._mtime["evo"]
+        now = self.timer()  # type: ignore[attr-defined]
+        self._share_accrue(now)
+        if self._share_exp is not None:
+            assert self._share_exp_rng is not None
+            elapsed = max(0.0, now - (self._share_t0 or now))
+            val, _, _ = self._share_exp.value(elapsed, self._share_exp_rng)
+            return min(hi, max(lo, val))
+        if self.moead.decouple_guided:
+            if min(self._tw_time["ordinary"], self._tw_time["ls"]) < SHARE_MIN_SECONDS:
+                return min(hi, max(lo, base))
+            ls_rate = self._tw_gain["ls"] / self._tw_time["ls"]
+            evo_rate = self._tw_gain["ordinary"] / self._tw_time["ordinary"]
+        else:
+            if min(self._mtime.values()) < SHARE_MIN_SECONDS:
+                return min(hi, max(lo, base))
+            ls_rate = self._mgain["ls"] / self._mtime["ls"]
+            evo_rate = self._mgain["evo"] / self._mtime["evo"]
         if self.moead.share_signal == "frontier":
             frontier = self._frontier_rate()
             if frontier is not None:
@@ -1038,13 +1164,25 @@ class MoeadMixin:
                 share_bounds=list(self.moead.share_bounds),
                 share_exponent=self.moead.share_exponent,
             )
-            out["share"] = dict(
+            if self.moead.decouple_guided:
+                options.update(decouple_guided=True)
+            if self.moead.share_mode in EXPERIENCE_SHARE_MODES:
+                options.update(share_refresh_seconds=self.moead.share_refresh_seconds)
+            share_out: dict[str, Any] = dict(
                 final=self._share,
                 allowance=self._allow,
                 gain=dict(self._mgain),
                 seconds=dict(self._mtime),
                 trace={str(t): v for t, v in sorted(self._share_trace.items())},
             )
+            if self.moead.decouple_guided or self._share_exp is not None:
+                share_out["three_way"] = dict(
+                    gain=dict(self._tw_gain),
+                    seconds=dict(self._tw_time),
+                )
+            if self._share_exp is not None:
+                share_out["experience"] = self._share_exp.summary()
+            out["share"] = share_out
         if self.moead.seed_mode == "region_bandit":
             out["bandit"] = dict(
                 gain=list(self._bandit_gain),
@@ -1075,6 +1213,7 @@ def with_moead(search: object, options: MoeadOptions) -> MoeadMixin:
 
 __all__ = [
     "CONTINUATIONS",
+    "EXPERIENCE_SHARE_MODES",
     "GAIN_TOLERANCE",
     "HV_MODES",
     "REGION_MODES",

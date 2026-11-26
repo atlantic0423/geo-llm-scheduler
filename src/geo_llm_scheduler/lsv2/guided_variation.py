@@ -46,12 +46,18 @@ from geo_llm_scheduler.config import Config
 from geo_llm_scheduler.domain.models import Candidate
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.lsv2.destroy_repair import TargetedDestroyRepair
+from geo_llm_scheduler.lsv2.experience_control import (
+    EXPERIENCE_MODES,
+    ExperienceConfig,
+    OnlineExperiencePolicy,
+)
 from geo_llm_scheduler.moead.core import maximum
 from geo_llm_scheduler.rl.state import PREFERENCE_LABELS, preference
 from geo_llm_scheduler.utils.numeric import EPS_NORM
 from geo_llm_scheduler.utils.rng import RNGManager
 
 GUIDED_MODES = ("FLOW", "MIXED", "TOU", "PEAK")
+GUIDED_CONTROLLERS = ("fixed", "switch", *EXPERIENCE_MODES)
 DIRECTION_MODES: tuple[tuple[str, ...], ...] = (("FLOW",), ("MIXED",), ("TOU", "PEAK"))
 """Destroy modes per Preference class index (0 Flow, 1 Balanced, 2 Electricity)."""
 NEUTRAL_WEIGHT = (0.5, 0.5)
@@ -83,13 +89,14 @@ class GuidedOptions:
     neighbor_paths: bool = False
     neighbor_extra: int = 2
     destroy_count: int | None = None  # fixed number of destroyed Jobs (None: 8%, at least 2)
-    controller: str = "fixed"  # "fixed" or "switch"
-    p_probe: float = 0.02  # switch controller: lower bound and warm-up probability
-    tau_seconds: float = 300.0  # switch controller: decay time constant
+    controller: str = "fixed"  # "fixed", "switch", "mem_knn", "mem_shuffled", or "ctx_ts"
+    p_probe: float = 0.02  # adaptive controller: lower bound and warm-up probability
+    tau_seconds: float = 300.0  # adaptive controller: decay time constant
     gamma: float = 2.0  # switch controller: exponent of the rate ratio
-    warmup_seconds: float = 5.0  # switch controller: decayed seconds each path needs
-    trace_seconds: float = 30.0  # switch controller: record one point per bin
+    warmup_seconds: float = 5.0  # adaptive controller: seconds each path needs
+    trace_seconds: float = 30.0  # adaptive controller: record one point per bin
     record_paths: bool = False  # time/count the ordinary path and bin both paths by decile
+    condition_on_share: bool = False  # experience controllers: append N7 LS share to state
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.probability <= 1.0:
@@ -100,10 +107,12 @@ class GuidedOptions:
             type(self.destroy_count) is not int or self.destroy_count < 1
         ):
             raise ValueError("Destroy count must be a positive integer")
-        if self.controller not in ("fixed", "switch"):
+        if self.controller not in GUIDED_CONTROLLERS:
             raise ValueError("Unknown guided controller")
-        if self.controller == "switch" and not 0.0 <= self.p_probe <= self.probability:
+        if self.controller != "fixed" and not 0.0 <= self.p_probe <= self.probability:
             raise ValueError("Probe probability must lie in [0, probability]")
+        if self.condition_on_share and self.controller not in EXPERIENCE_MODES:
+            raise ValueError("condition_on_share requires an experience controller")
         if self.tau_seconds <= 0 or self.gamma <= 0 or self.warmup_seconds < 0:
             raise ValueError("Controller decay, exponent and warm-up must be positive")
         if self.trace_seconds <= 0:
@@ -111,15 +120,17 @@ class GuidedOptions:
 
     @property
     def timed(self) -> bool:
-        """Whether the ordinary path is observed (needed by the controller and the records)."""
-        return self.controller == "switch" or self.record_paths
+        """Whether the ordinary path is observed (needed by adaptive controllers and records)."""
+        return self.controller != "fixed" or self.record_paths
 
     def record(self) -> dict[str, Any]:
-        """Configuration record: the four base fields, plus all cost fields only if any is set."""
+        """Configuration record: the four base fields, plus cost fields only if any is set."""
         values = asdict(self)
         out = {k: values[k] for k in BASE_OPTION_FIELDS}
         if any(values[k] != v for k, v in EXTRA_OPTION_DEFAULTS.items()):
             out.update({k: values[k] for k in EXTRA_OPTION_DEFAULTS})
+        if self.condition_on_share:
+            out["condition_on_share"] = True
         return out
 
 
@@ -232,17 +243,39 @@ class GuidedVariation:
     options: GuidedOptions
     gain_probe: Callable[[], float] | None = None
     terminal_probe: Callable[[], bool] | None = None
+    front_gap_probe: Callable[[], float] | None = None
+    share_probe: Callable[[], float] | None = None
     timer: Callable[[], float] = DEFAULT_CLOCK
     slots: int = 0
     cells: dict[tuple[str, str], Cell] = field(default_factory=dict)
     guided_bins: list[PathBin] = field(default_factory=lambda: [PathBin() for _ in range(10)])
     ordinary_bins: list[PathBin] = field(default_factory=lambda: [PathBin() for _ in range(10)])
     trace: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+    in_guided_eval: bool = False
+    guided_seconds_total: float = 0.0
 
     def __post_init__(self) -> None:
         self.rates = PathRates(self.options.tau_seconds)
         self.t0 = self.timer() if self.options.timed else 0.0
         self._gateway: EvaluationGateway | None = None
+        self.experience: OnlineExperiencePolicy | None = None
+        if self.options.controller in EXPERIENCE_MODES:
+            self.experience = OnlineExperiencePolicy(
+                ExperienceConfig(
+                    mode=self.options.controller,
+                    lo=self.options.p_probe,
+                    hi=self.options.probability,
+                    warmup_value=self.options.p_probe,
+                    warmup_seconds=self.options.warmup_seconds,
+                    tau_seconds=self.options.tau_seconds,
+                    refresh_seconds=1.0,
+                    condition_on_share=self.options.condition_on_share,
+                ),
+                self.config.seconds,
+                front_gap_probe=self.front_gap_probe,
+                share_probe=self.share_probe,
+                aggregate_arm0=True,
+            )
 
     # ---------------- policy ----------------
     def mode_for(self, direction: int, rng: Any) -> str:
@@ -266,11 +299,15 @@ class GuidedVariation:
 
         return paths_of
 
-    def routing_probability(self, now: float) -> float:
+    def routing_probability(self, now: float, streams: RNGManager | None = None) -> float:
         """Probability of taking the guided path at run time ``now`` (seconds since start)."""
-        if self.options.controller != "switch":
+        if self.options.controller == "fixed":
             return self.options.probability
-        p, rho_g, rho_o = self.rates.probability(now, self.options)
+        if self.experience is not None:
+            assert streams is not None
+            p, rho_g, rho_o = self.experience.value(now, streams.stream("F3:exp_ctrl"))
+        else:
+            p, rho_g, rho_o = self.rates.probability(now, self.options)
         self.trace[int(now // self.options.trace_seconds)] = (p, rho_g, rho_o)
         return p
 
@@ -293,10 +330,14 @@ class GuidedVariation:
         b.inserted += inserted
         b.inserted_children += int(inserted > 0)
         b.hv_gain += gain
-        if self.options.controller == "switch" and not (
-            self.terminal_probe is not None and self.terminal_probe()
-        ):
-            self.rates.observe(path, seconds, gain, now)
+        if path == "g":
+            self.guided_seconds_total += seconds
+        in_term = self.terminal_probe is not None and self.terminal_probe()
+        if not in_term:
+            if self.options.controller == "switch":
+                self.rates.observe(path, seconds, gain, now)
+            elif self.experience is not None:
+                self.experience.observe(1 if path == "g" else 0, seconds, gain, inserted, now)
 
     def ordinary(self, build: Callable[[], Candidate]) -> Candidate:
         """Time and count the usual variation child (the engine's ``ordinary_path`` seam)."""
@@ -326,7 +367,9 @@ class GuidedVariation:
         self._gateway = gateway
         timed = self.options.timed
         start = self.timer() if timed else 0.0
-        if streams.stream("F3:route").random() >= self.routing_probability(start - self.t0):
+        if streams.stream("F3:route").random() >= self.routing_probability(
+            start - self.t0, streams
+        ):
             return None
         direction = preference(subproblem, len(population))
         rng = streams.stream("F3:destroy")
@@ -370,7 +413,11 @@ class GuidedVariation:
             return None
         proposal = batch.proposals[0]
         before = gateway.archive.insertions
-        child = gateway.evaluate(proposal.genotype)
+        self.in_guided_eval = True
+        try:
+            child = gateway.evaluate(proposal.genotype)
+        finally:
+            self.in_guided_eval = False
         cell.seconds += perf_counter() - started
         cell.successes += 1
         added = gateway.archive.insertions - before
@@ -466,11 +513,14 @@ class GuidedVariation:
                 guided=[asdict(b) for b in self.guided_bins],
                 ordinary=[asdict(b) for b in self.ordinary_bins],
             )
-        if self.options.controller == "switch":
-            out["controller"] = dict(
+        if self.options.controller != "fixed":
+            ctrl_rec: dict[str, Any] = dict(
                 trace_seconds=self.options.trace_seconds,
                 trace={str(k): list(v) for k, v in sorted(self.trace.items())},
             )
+            if self.experience is not None:
+                ctrl_rec["experience"] = self.experience.summary()
+            out["controller"] = ctrl_rec
         return out
 
 
@@ -479,6 +529,7 @@ __all__ = [
     "DEFAULT_CLOCK",
     "DIRECTION_MODES",
     "EXTRA_CELL_FIELDS",
+    "GUIDED_CONTROLLERS",
     "GUIDED_MODES",
     "NEUTRAL_WEIGHT",
     "Cell",

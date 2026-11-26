@@ -87,6 +87,9 @@ def test_options_validate_and_arms_are_declared_without_touching_other_records()
                 assert record["terminal_gate"]["name"] == arm
             else:
                 assert "terminal_gate" not in record
+        elif arm in s4_moead.EXPERIENCE_ARMS:
+            assert record["guided"] == s4_moead.guided_options(arm).record()
+            assert "terminal_gate" not in record
         else:
             assert "guided" not in record and s4_moead.guided_options(arm) is None
     assert s4_moead.guided_options("V1_GUIDED_DIR") == GuidedOptions()
