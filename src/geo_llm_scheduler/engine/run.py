@@ -111,7 +111,8 @@ def run(
     ]
     | None = None,
     clock: Callable[[], float] | None = None,
-    pre_interleave: Callable[[dict[str, Any]], None] | None = None,
+    pre_interleave: Callable[[dict[str, Any]], bool | None] | None = None,
+    slot_neighborhoods: Callable[[], tuple[tuple[int, ...], ...]] | None = None,
     replacement_cap_provider: Callable[[], int] | None = None,
     resume_state: dict[str, Any] | None = None,
     initial_elapsed: float = 0.0,
@@ -354,7 +355,7 @@ def run(
             ):
                 return finish("exact_evaluation_cap")
             if pre_interleave is not None:
-                pre_interleave(
+                stop_at_boundary = pre_interleave(
                     {
                         "generation": generation,
                         "cursor": cursor,
@@ -373,6 +374,9 @@ def run(
                         "budget_elapsed": budget_elapsed,
                     }
                 )
+                if stop_at_boundary is True:
+                    return finish("checkpoint_boundary")
+            slot_neighbors = neighbors if slot_neighborhoods is None else slot_neighborhoods()
             if interleave is not None:
                 try:
                     interleave(population, gateway, streams, budget_elapsed)
@@ -404,7 +408,7 @@ def run(
                 observe(event, payload)
 
             guided_child = (
-                guided_offspring(population, i, neighbors[i], lambdas, gateway, streams)
+                guided_offspring(population, i, slot_neighbors[i], lambdas, gateway, streams)
                 if guided_offspring is not None
                 else None
             )
@@ -416,7 +420,7 @@ def run(
                     return (offspring_factory or create_offspring)(
                         population,
                         i,
-                        neighbors[i],
+                        slot_neighbors[i],
                         config,
                         gateway,
                         streams,
@@ -479,10 +483,10 @@ def run(
                     gateway.counts["trigger_successes"] += 1
             context = NormalizationContext(gateway.ideal, maximum(population))
             replacement_order = (
-                replacement_sorter(population, child, neighbors[i], lambdas, context)
+                replacement_sorter(population, child, slot_neighbors[i], lambdas, context)
                 if replacement_sorter is not None
                 else replacement_neighborhood(
-                    config.replacement_policy, i, child, neighbors, lambdas, context, streams
+                    config.replacement_policy, i, child, slot_neighbors, lambdas, context, streams
                 )
             )
             observe(

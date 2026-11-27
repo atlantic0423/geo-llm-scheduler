@@ -42,11 +42,13 @@ CASE_SHA256 = {
 }
 
 
-def load_frozen_case(root: Path, i: str) -> tuple[ProblemInstance, dict, dict, float]:
+def load_frozen_case(
+    root: Path, i: str, *, expected_case_sha: str | None = None
+) -> tuple[ProblemInstance, dict, dict, float]:
     """Load the signed input triple and compute the frozen positive reference HV."""
     folder = root / i
     path = folder / "case.json"
-    if sha256(path) != CASE_SHA256[i]:
+    if sha256(path) != (CASE_SHA256[i] if expected_case_sha is None else expected_case_sha):
         raise ValueError(f"Unrecognized frozen case SHA: {i}")
     case = validate_case(path)
     problem = load_instance(folder / case["instance"]["path"])

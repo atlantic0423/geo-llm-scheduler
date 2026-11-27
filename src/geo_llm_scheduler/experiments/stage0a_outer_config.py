@@ -57,6 +57,8 @@ from geo_llm_scheduler.experiments.component_search_v4 import (
 from geo_llm_scheduler.experiments.irace_target import score_front
 from geo_llm_scheduler.experiments.right_shift_policies import PolishPostprocess
 from geo_llm_scheduler.experiments.rl23_support import StudyPolicy
+from geo_llm_scheduler.experiments.stage0b_catalog import STAGE0B_TEMPLATES, destroy_count
+from geo_llm_scheduler.experiments.stage0b_telemetry import WindowMeasurements, features
 from geo_llm_scheduler.lsv2.decoder_refine import DecoderRefiner
 from geo_llm_scheduler.lsv2.frontier import FrozenFrame
 from geo_llm_scheduler.lsv2.guided_variation import GuidedVariation, PathRates
@@ -69,7 +71,7 @@ from geo_llm_scheduler.moead.component_selection import (
     select_parents,
 )
 from geo_llm_scheduler.moead.component_variation import cross, mutate_order, mutate_within
-from geo_llm_scheduler.moead.core import NormalizationContext, maximum, weights
+from geo_llm_scheduler.moead.core import NormalizationContext, maximum, neighborhoods, weights
 from geo_llm_scheduler.moead.variation import reproduce
 from geo_llm_scheduler.utils.rng import RNGManager
 
@@ -204,6 +206,18 @@ STAGE0A_DIAGNOSTIC_INSTANCES: tuple[str, ...] = (
 
 def _canonical_json_bytes(obj: Any) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+
+
+def probe_catalog_sha256() -> str:
+    """Fingerprint the frozen Stage 0B-v2 catalogue and destroy-count policy."""
+    return hashlib.sha256(
+        _canonical_json_bytes(
+            {
+                arm: (asdict(spec), [destroy_count(arm, n) for n in (50, 100, 200)])
+                for arm, spec in STAGE0B_TEMPLATES.items()
+            }
+        )
+    ).hexdigest()
 
 
 def problem_sha256(problem: ProblemInstance) -> str:
@@ -632,8 +646,10 @@ class ScriptedSwitchPolicy(OuterPolicy):
         *,
         tau_min: float = 0.0,
         min_slots: int = 1,
+        probe: bool = False,
     ) -> None:
-        if not schedule or any(t not in TRACK1_TEMPLATES for t in schedule):
+        templates = STAGE0B_TEMPLATES if probe else TRACK1_TEMPLATES
+        if not schedule or any(t not in templates for t in schedule):
             raise ValueError("ScriptedSwitchPolicy requires valid Track I templates")
         self.schedule = tuple(schedule)
         self.tau_min = tau_min
@@ -788,14 +804,32 @@ class DynamicConfigController:
         problem_hash: str = "",
         config_hash: str = "",
         study_policy: StudyPolicy | None = None,
+        probe_jobs: int | None = None,
+        stop_at_last_checkpoint: bool = False,
     ) -> None:
         self.policy = policy
         self.search = search
         self.base_config = base_config
         self.streams: RNGManager | None = None
         init_template = policy.select_initial()
+        self.probe_jobs = probe_jobs
+        self.stop_at_last_checkpoint = stop_at_last_checkpoint
+        self.templates = STAGE0B_TEMPLATES if probe_jobs is not None else TRACK1_TEMPLATES
+        self.probe_measurements = WindowMeasurements()
+        self.probe_marks: dict[str, Any] = {}
+        self.probe_recent: tuple[float, dict[str, Any]] | None = None
+        self.probe_start: dict[str, Any] | None = None
+        self.probe_end: dict[str, Any] | None = None
+        self.probe_end_front: list[tuple[float, float]] | None = None
+        self._tables: dict[int, tuple[tuple[int, ...], ...]] = {}
+        if probe_jobs is not None:
+            assert isinstance(search, MoeadMixin)
+            if search.moead.continuation != "fixed" or search.moead.static_wide:
+                raise ValueError("Probe requires fixed LS trajectories")
+            max_table = neighborhoods(search.lambdas, 30)
+            self._tables = {t: tuple(row[:t] for row in max_table) for t in (10, 20, 30)}
         self.active = ActiveSnapshot.from_components(
-            0, init_template, TRACK1_TEMPLATES[init_template]
+            0, init_template, self.templates[init_template]
         )
         self.search.engine_config = replace(
             self.search.engine_config, replacement_cap=self.active.replacement_cap
@@ -844,6 +878,36 @@ class DynamicConfigController:
         self.saved_fractions: set[float] = set()
         self.study_policy = study_policy
         self._resumed_guard: tuple[int, int] | None = None
+        if self.probe_jobs is not None:
+            self.install_probe_fields()
+
+    def install_probe_fields(self) -> None:
+        """Bind one prepared probe treatment at a legal slot boundary."""
+        assert self.probe_jobs is not None
+        spec = self.templates[self.active.template_id]
+        table = self._tables[spec.neighborhood]
+        ls_config = replace(
+            self.search.config, budget=spec.ls_width, trajectory_steps=spec.ls_depth
+        )
+        guided: GuidedVariation = getattr(self.search, "guided")
+        options = replace(
+            guided.options, destroy_count=destroy_count(self.active.template_id, self.probe_jobs)
+        )
+        self.search.neighbors = table
+        self.search.config = ls_config
+        guided.options = options
+
+    def current_neighborhoods(self) -> tuple[tuple[int, ...], ...]:
+        """Return the same table used for LS reflow in this slot."""
+        return self.search.neighbors
+
+    def probe_event(self, event: str, data: dict[str, Any]) -> None:
+        """Record probe-only telemetry without changing random streams."""
+        if event == "candidate":
+            if self.probe_recent is not None or self.probe_start is not None:
+                self.probe_measurements.candidate(data["candidate"], data["gateway"].problem)
+        elif event == "offspring":
+            self.probe_measurements.slot(data)
 
     def bind_streams(self, streams: RNGManager) -> None:
         """Bind explicit run ``RNGManager`` once available."""
@@ -885,7 +949,7 @@ class DynamicConfigController:
 
     def _close_current_window(
         self, gateway: EvaluationGateway, elapsed: float, reason: str
-    ) -> tuple[float, float]:
+    ) -> tuple[float, float, float]:
         assert self.denom is not None
         start_elapsed = 0.0 if self.window_start_elapsed is None else self.window_start_elapsed
         hv_now = self.current_hv(gateway)
@@ -906,16 +970,18 @@ class DynamicConfigController:
                 "reason": reason,
             }
         )
-        return gain, duration
+        return gain, duration, hv_now
 
     def commit_snapshot(self, template_id: str, elapsed: float, reason: str) -> ActiveSnapshot:
         """Atomically commit next snapshot and synchronize both ``replacement_cap`` locations."""
-        spec = TRACK1_TEMPLATES[template_id]
+        spec = self.templates[template_id]
         nxt = ActiveSnapshot.from_components(self.active.version_id + 1, template_id, spec)
         self.active = nxt
         self.search.engine_config = replace(
             self.search.engine_config, replacement_cap=nxt.replacement_cap
         )
+        if self.probe_jobs is not None:
+            self.install_probe_fields()
         self.commits.append(
             {
                 "version_id": nxt.version_id,
@@ -1042,24 +1108,26 @@ class DynamicConfigController:
         if not self.main_settled and not self.final_settled:
             if self.online_frame is None or self.denom is None:
                 self.initialize_frame(gateway, elapsed)
-            gain, duration = self._close_current_window(gateway, elapsed, "terminal_handoff")
+            gain, duration, boundary_hv = self._close_current_window(
+                gateway, elapsed, "terminal_handoff"
+            )
             if isinstance(self.policy, OuterRateBandit):
                 self.policy.observe_window(self.active.template_id, gain, duration)
             self.main_settled = True
-            self.main_end_hv = self.current_hv(gateway)
+            self.main_end_hv = boundary_hv
             self.window_index += 1
             self.window_start_elapsed = elapsed
             self.window_start_hv = self.main_end_hv
             self.window_slots = 0
         self.handoff_latencies_s.append(perf_counter() - t0)
 
-    def pre_interleave(self, state: dict[str, Any]) -> None:
+    def pre_interleave(self, state: dict[str, Any]) -> bool | None:
         """Run window decision, atomic snapshot commit and pausable-clock checkpointing."""
         gen = int(state["generation"])
         cursor = int(state["cursor"])
         if self._resumed_guard is not None and (gen, cursor) == self._resumed_guard:
             self._resumed_guard = None
-            return
+            return None
         t0 = perf_counter()
         elapsed = float(state["elapsed"])
         gateway: EvaluationGateway = state["gateway"]
@@ -1081,14 +1149,21 @@ class DynamicConfigController:
         else:
             window_elapsed = elapsed - self.window_start_elapsed
             if self.policy.should_switch(self.window_index, window_elapsed, self.window_slots):
-                gain, duration = self._close_current_window(gateway, elapsed, "dwell_switch")
+                gain, duration, boundary_hv = self._close_current_window(
+                    gateway, elapsed, "dwell_switch"
+                )
                 nxt_template = self.policy.choose_next(
                     self.window_index, self.active.template_id, gain, duration, streams
                 )
                 self.commit_snapshot(nxt_template, elapsed, "dwell_switch")
                 self.window_index += 1
                 self.window_start_elapsed = elapsed
-                self.window_start_hv = self.current_hv(gateway)
+                self.window_start_hv = boundary_hv
+                if self.probe_jobs is not None and self.probe_start is not None:
+                    self.probe_end = self.probe_measurements.read(gateway, self.search)
+                    self.probe_end_front = [
+                        c.evaluation.objectives for c in gateway.archive.members
+                    ]
                 self.window_slots = 0
                 self.decision_latencies_s.append(perf_counter() - t0)
             else:
@@ -1096,7 +1171,43 @@ class DynamicConfigController:
 
         if self.checkpoint_dir is not None and seconds is not None:
             for frac in self.checkpoint_fractions:
-                if frac not in self.saved_fractions and elapsed >= frac * seconds:
+                if frac in self.saved_fractions:
+                    continue
+                if (
+                    self.probe_jobs is not None
+                    and self.probe_recent is None
+                    and elapsed >= (frac - 0.025) * seconds
+                ):
+                    self.probe_recent = (
+                        elapsed,
+                        self.probe_measurements.read(gateway, self.search),
+                    )
+                if elapsed >= frac * seconds:
+                    if self.probe_jobs is not None:
+                        if in_terminal:
+                            raise ValueError("Probe checkpoint reached terminal phase")
+                        assert self.online_frame is not None and self.probe_recent is not None
+                        start, baseline = self.probe_recent
+                        now = self.probe_measurements.read(gateway, self.search)
+                        diff = {k: v - baseline[k] for k, v in now.items()}
+                        points = [c.evaluation.objectives for c in gateway.archive.members]
+                        self.probe_marks[str(round(frac * 100))] = {
+                            **features(
+                                points,
+                                self.online_frame,
+                                elapsed,
+                                seconds,
+                                diff,
+                                self.probe_measurements.latest_improvement,
+                            ),
+                            "window_start": start,
+                            "window_end": elapsed,
+                            "metrics": diff,
+                            "T": self.templates[self.active.template_id].neighborhood,
+                            "width": self.search.config.budget,
+                            "depth": self.search.config.trajectory_steps,
+                        }
+                        self.probe_recent = None
                     with self.pause_clocks():
                         self.saved_fractions.add(frac)
                         pct = int(round(frac * 100))
@@ -1106,6 +1217,13 @@ class DynamicConfigController:
                         save_stage0a_checkpoint(
                             ckpt_path, {**state, "elapsed": state["budget_elapsed"]()}, self, frac
                         )
+
+        return (
+            True
+            if self.stop_at_last_checkpoint
+            and self.saved_fractions.issuperset(self.checkpoint_fractions)
+            else None
+        )
 
     def settle_final(self, gateway: EvaluationGateway, final_elapsed: float) -> None:
         """Settle final open window at run termination without dropping trailing activity."""
@@ -1121,10 +1239,10 @@ class DynamicConfigController:
             self.window_slots > 0 or final_elapsed > self.window_start_elapsed or not self.windows
         )
         if has_unsettled:
-            gain, duration = self._close_current_window(gateway, final_elapsed, reason)
+            gain, duration, boundary_hv = self._close_current_window(gateway, final_elapsed, reason)
             if not self.main_settled and isinstance(self.policy, OuterRateBandit):
                 self.policy.observe_window(self.active.template_id, gain, duration)
-        self.final_hv = self.current_hv(gateway)
+        self.final_hv = boundary_hv if has_unsettled else self.current_hv(gateway)
         if self.main_end_hv is None:
             self.main_end_hv = self.final_hv
         self.final_settled = True
@@ -1785,6 +1903,13 @@ def save_stage0a_checkpoint(
             "saved_checkpoints": {k: str(v) for k, v in controller.saved_checkpoints.items()},
         },
     }
+    if controller.probe_jobs is not None:
+        payload["probe"] = {
+            "catalog_sha256": probe_catalog_sha256(),
+            "jobs": controller.probe_jobs,
+            "measurements": controller.probe_measurements,
+            "marks": controller.probe_marks,
+        }
     tmp_path = path.with_suffix(path.suffix + ".tmp")
     with tmp_path.open("wb") as fh:
         pickle.dump(payload, fh, protocol=pickle.HIGHEST_PROTOCOL)
@@ -1840,6 +1965,8 @@ def resume_stage0a_from_checkpoint(
     expected_seed: int | None = None,
     expected_fraction: float | None = None,
     expected_config_sha: str | None = None,
+    probe: bool = False,
+    stop_at_last_checkpoint: bool = False,
 ) -> RunResult:
     """Resume execution seamlessly from a saved Stage 0A / Stage 0B checkpoint.
 
@@ -1850,6 +1977,18 @@ def resume_stage0a_from_checkpoint(
     """
     wall_resume_start = perf_counter()
     payload = load_stage0a_checkpoint(checkpoint_path)
+    probe_data = payload.get("probe")
+    if probe != (probe_data is not None) or (
+        probe_data is not None
+        and (
+            probe_data["catalog_sha256"] != probe_catalog_sha256()
+            or probe_data["jobs"] != len(problem.jobs)
+        )
+    ):
+        raise ValueError("Checkpoint action catalogue mismatch")
+    if stop_at_last_checkpoint and not (probe and save_future_checkpoints):
+        raise ValueError("Stopping requires probe prefix continuation")
+    templates = STAGE0B_TEMPLATES if probe else TRACK1_TEMPLATES
     if expected_seed is not None and expected_seed != payload["identity"]["seed"]:
         raise ValueError("Checkpoint parent seed mismatch")
     if expected_fraction is not None and expected_fraction != payload["fraction"]:
@@ -1938,7 +2077,7 @@ def resume_stage0a_from_checkpoint(
     effective_srch_timer: Callable[[], float] = srch_clk if srch_delta == 0.0 else _srch_timer
 
     active_snap: ActiveSnapshot = oc_data["active"]
-    base_spec = TRACK1_TEMPLATES[active_snap.template_id]
+    base_spec = templates[active_snap.template_id]
     search = make_ls_s1_search(base_spec, base_config, calibration, timer=effective_srch_timer)
     _restore_search_state(search, srch_data, streams)
     assert isinstance(search, MoeadMixin)
@@ -2018,11 +2157,18 @@ def resume_stage0a_from_checkpoint(
         problem_hash=str(ident["problem_sha256"]),
         config_hash=str(ident["config_sha256"]),
         study_policy=study,
+        probe_jobs=len(problem.jobs) if probe else None,
+        stop_at_last_checkpoint=stop_at_last_checkpoint,
     )
     controller.active = active_snap
     controller.search.engine_config = replace(
         controller.search.engine_config, replacement_cap=controller.active.replacement_cap
     )
+    if probe:
+        controller.install_probe_fields()
+        assert probe_data is not None
+        controller.probe_measurements = probe_data["measurements"]
+        controller.probe_marks = probe_data["marks"]
     controller.online_frame = oc_data["online_frame"]
     controller.h_start = oc_data["h_start"]
     controller.denom = oc_data["denom"]
@@ -2060,10 +2206,14 @@ def resume_stage0a_from_checkpoint(
                 0.0 if controller.window_start_elapsed is None else controller.window_start_elapsed
             )
             if controller.window_slots > 0 or branch_elapsed > start_el:
-                controller._close_current_window(gateway, branch_elapsed, "branch_seal")
+                _, _, branch_hv = controller._close_current_window(
+                    gateway, branch_elapsed, "branch_seal"
+                )
                 controller.window_index += 1
+            else:
+                branch_hv = controller.current_hv(gateway)
             controller.window_start_elapsed = branch_elapsed
-            controller.window_start_hv = controller.current_hv(gateway)
+            controller.window_start_hv = branch_hv
             controller.window_slots = 0
             controller.main_settled = False
             controller.final_settled = False
@@ -2071,6 +2221,8 @@ def resume_stage0a_from_checkpoint(
             policy_override.first_window = controller.window_index
         nxt_tpl = policy_override.select_initial()
         controller.commit_snapshot(nxt_tpl, branch_elapsed, "branch_start")
+        if probe:
+            controller.probe_start = controller.probe_measurements.read(gateway, search)
 
     controller._resumed_guard = (int(eng_data["generation"]), int(eng_data["cursor"]))
     search.on_terminal_enter = controller.on_terminal_enter
@@ -2099,6 +2251,8 @@ def resume_stage0a_from_checkpoint(
     def observe(event: str, data: dict) -> None:
         if event == "offspring":
             controller.on_slot_complete()
+        if probe:
+            controller.probe_event(event, data)
         if observer is not None:
             observer(event, data)
 
@@ -2124,6 +2278,7 @@ def resume_stage0a_from_checkpoint(
         clock=eng_clk,
         pre_interleave=controller.pre_interleave,
         replacement_cap_provider=controller.current_replacement_cap,
+        slot_neighborhoods=controller.current_neighborhoods if probe else None,
         resume_state=resume_bundle,
     )
     controller.settle_final(result.gateway, result.elapsed)
@@ -2138,6 +2293,15 @@ def resume_stage0a_from_checkpoint(
         checkpoint_identity=ident,
         suffix_replicate_seed=suffix_replicate_seed,
         outer_controller=controller.summary(),
+        **(
+            {
+                "probe_start": controller.probe_start,
+                "probe_end": controller.probe_end,
+                "probe_end_front": controller.probe_end_front,
+            }
+            if probe
+            else {}
+        ),
         external_report=ext_report,
         timing={
             "solver_seconds": result.elapsed,
@@ -2299,11 +2463,17 @@ def run_stage0a_arm(
     observer: Callable[[str, dict], None] | None = None,
     search_sink: Callable[[LSV2Search], None] | None = None,
     controller_sink: Callable[[DynamicConfigController], None] | None = None,
+    probe: bool = False,
+    stop_at_last_checkpoint: bool = False,
 ) -> RunResult:
     """Execute any declared Stage 0A arm locally under unified ``LS-S1``/``Q1`` boundaries."""
     if arm not in STAGE0A_ARMS:
         raise ValueError(f"Unknown Stage 0A arm: {arm!r}")
 
+    if probe and (arm != "S0-P0-LS1" or policy_override is None):
+        raise ValueError("Probe requires the explicit LS-S1 scripted arm")
+    if stop_at_last_checkpoint and not (probe and checkpoint_dir and checkpoint_fractions):
+        raise ValueError("Stopping requires sealed probe checkpoints")
     eng_clk, srch_clk, guid_clk, linked_clocks = _build_linked_clocks(
         clock, search_timer, guided_timer
     )
@@ -2419,7 +2589,8 @@ def run_stage0a_arm(
         policy = OuterRateBandit(tau_min=tau_min, epsilon=0.15, budget_seconds=seconds)
 
     init_tpl = policy.select_initial()
-    init_spec = TRACK1_TEMPLATES[init_tpl]
+    templates = STAGE0B_TEMPLATES if probe else TRACK1_TEMPLATES
+    init_spec = templates[init_tpl]
     base_config = init_spec.engine_config(seed, seconds)
     if generations is not None:
         base_config = replace(base_config, generations=generations)
@@ -2453,6 +2624,8 @@ def run_stage0a_arm(
         problem_hash=problem_sha256(problem),
         config_hash=config_sha256(base_config),
         study_policy=study,
+        probe_jobs=len(problem.jobs) if probe else None,
+        stop_at_last_checkpoint=stop_at_last_checkpoint,
     )
     search.on_terminal_enter = controller.on_terminal_enter
     if controller_sink is not None:
@@ -2474,6 +2647,8 @@ def run_stage0a_arm(
             study.learner(data["controller"], base_config)
         elif event == "offspring":
             controller.on_slot_complete()
+        if probe:
+            controller.probe_event(event, data)
         if observer is not None:
             observer(event, data)
 
@@ -2493,6 +2668,7 @@ def run_stage0a_arm(
         clock=eng_clk,
         pre_interleave=controller.pre_interleave,
         replacement_cap_provider=controller.current_replacement_cap,
+        slot_neighborhoods=controller.current_neighborhoods if probe else None,
         initial_elapsed=initial_elapsed,
     )
     controller.settle_final(result.gateway, result.elapsed)
