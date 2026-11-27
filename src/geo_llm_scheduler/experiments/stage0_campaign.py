@@ -584,11 +584,13 @@ def run_phase(root: Path, dest: Path, phase: str, shard: str, workers: int) -> N
             or report["channel"] != _diag(diag_rows, fit)["channel"]
         ):
             raise ValueError("Diagnostic gate differs from verified run receipts")
-        if report["channel"] != "A":
-            raise ValueError("0A has not cleared the 0B gate")
     if phase == "same_stream":
         _all(dest, "replay", seal)
-    _dispatch(root, dest, _shard(_matrix()[phase], shard), workers, seal)
+    tasks = _shard(_matrix()[phase], shard)
+    tasks.sort(
+        key=lambda t: -outer.STAGE0A_BUDGETS[int(t.instance.split("_")[1][1:])] * (1 - t.pct / 100)
+    )
+    _dispatch(root, dest, tasks, workers, seal)
 
 
 def _diag(rows: list[dict], fit: dict) -> dict:

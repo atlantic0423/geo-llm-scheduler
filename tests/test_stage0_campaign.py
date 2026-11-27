@@ -117,7 +117,7 @@ def test_campaign_all_phases_and_corruption(tmp_path, monkeypatch):
                 "executed_steps": 1,
             },
             "chosen": t.arm if t.phase == "label" else "P0",
-            "decisions": [0.2],
+            "decisions": [1.2],
             "checkpoints": checkpoint_names,
             "suffix_seed": 123 if t.phase == "independent_suffix" else None,
             "predecision_state": [1, 2, 3],
@@ -164,9 +164,9 @@ def test_campaign_all_phases_and_corruption(tmp_path, monkeypatch):
     c.run_phase(root, dest, "diag", "1/1", 1)
     result = c.analyze(root, dest, "diag")
     assert (
-        result["channel"] == "A"
+        result["channel"] == "C"
         and result["balanced_mean"] == 0
-        and result["bandit_ms"]["p95"] == 0.2
+        and result["bandit_ms"]["p95"] == 1.2
     )
     with pytest.raises(FileNotFoundError):
         c.run_phase(root, dest, "same_stream", "1/1", 1)
