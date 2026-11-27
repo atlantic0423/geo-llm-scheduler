@@ -413,6 +413,8 @@ class LSV2Search:
         self.terminal_started: float | None = None
         self._terminal_done: set[PhysicalKey] = set()
         self._terminal_signature: int | None = None
+        self.on_terminal_enter: Callable[[EvaluationGateway, float], None] | None = None
+        self.uniform_select_count: int | None = None
         self._structural: dict[int, Operator] = {a: StructuralOperator(a) for a in range(1, 6)}
         self._timing: dict[str, Operator] = {
             "A7": ActivePack(),
@@ -490,6 +492,8 @@ class LSV2Search:
         started = self.timer()
         if self.terminal_started is None:
             self.terminal_started = budget_elapsed()
+            if self.on_terminal_enter is not None:
+                self.on_terminal_enter(gateway, self.terminal_started)
         complete = False
         saved = self.config
         self.config = replace(
@@ -1064,6 +1068,8 @@ class LSV2Search:
             # Matched control: same arms and gate, uniform choice; the bandit only logs.
             pick = streams.stream("lsv2:uniform")
             operator = available[pick.randrange(len(available))]
+            if self.uniform_select_count is not None:
+                self.uniform_select_count += 1
             decision: dict = {"rule": "uniform", "candidates": len(available)}
         else:
             operator, decision = self.bandit.choose(

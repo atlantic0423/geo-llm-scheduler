@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import isfinite
 from time import perf_counter
-from typing import Callable
+from typing import Any, Callable
 
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.config import Config
@@ -110,6 +110,11 @@ def run(
         tuple[tuple[tuple[int, ...], ...], tuple[tuple[int, ...], ...]],
     ]
     | None = None,
+    clock: Callable[[], float] | None = None,
+    pre_interleave: Callable[[dict[str, Any]], None] | None = None,
+    replacement_cap_provider: Callable[[], int] | None = None,
+    resume_state: dict[str, Any] | None = None,
+    initial_elapsed: float = 0.0,
 ) -> RunResult:
     """Execute generations; optional synchronous observers never own algorithm RNGs.
 
@@ -160,74 +165,139 @@ def run(
     when the neighbor-probability draw fails). It draws no random numbers.
     Omitting it keeps the Euclidean neighborhoods and the whole-population pool.
     """
+    if resume_state is not None and (initial is not None or initializer is not None):
+        raise ValueError("Cannot supply initial genotypes or initializer when resuming")
     if initial is not None and initializer is not None:
         raise ValueError("Choose initial genotypes or a charged initializer")
     validate_problem(problem)
-    begin = perf_counter()
+
+    _clock = perf_counter if clock is None else clock
+
+    elapsed_offset = (
+        float(initial_elapsed) if resume_state is None else float(resume_state["elapsed"])
+    )
+    if not isfinite(elapsed_offset) or elapsed_offset < 0:
+        raise ValueError("Invalid initial elapsed time")
+    begin = _clock()
 
     def budget_elapsed() -> float:
-        wall = perf_counter() - begin
+        wall = elapsed_offset + (_clock() - begin)
         excluded = 0.0 if budget_excluded_seconds is None else budget_excluded_seconds()
         if not isfinite(excluded) or excluded < 0 or excluded > wall:
             raise ValueError("Invalid excluded API time")
         return wall - excluded
 
-    observer_seconds = 0.0
-    streams = RNGManager(config.seed)
-    gateway = EvaluationGateway(
-        problem, Archive(), config.exact_evaluation_cap, config.decode_cache_size
-    )
+    observer_seconds = 0.0 if resume_state is None else float(resume_state["observer_seconds"])
+
+    observe_candidate: Callable[[Candidate], None] | None = None
     if observer is not None:
 
-        def observe_candidate(candidate: Candidate) -> None:
+        def _observe_candidate(candidate: Candidate) -> None:
             nonlocal observer_seconds
-            tick = perf_counter()
+            tick = _clock()
             assert observer is not None
             observer(
                 "candidate",
-                {"candidate": candidate, "gateway": gateway, "elapsed": perf_counter() - begin},
+                {
+                    "candidate": candidate,
+                    "gateway": gateway,
+                    "elapsed": elapsed_offset + (_clock() - begin),
+                },
             )
-            observer_seconds += perf_counter() - tick
+            observer_seconds += _clock() - tick
 
-        gateway.candidate_sink = observe_candidate
-    adaptive = (
-        AdaptiveBudget()
-        if config.budget_policy in ("coverage_v2", "severity_v2", "sequential")
-        else None
-    )
-    initialization_start = perf_counter()
-    population = (
-        initializer(gateway, streams)
-        if initializer is not None
-        else [
-            gateway.evaluate(g, origin="initialization")
-            for g in (
-                initial
-                if initial is not None
-                else initial_genotypes(problem, config, streams.stream("initialization"))
-            )
-        ]
-    )
-    if len(population) != config.population:
-        raise ValueError("Frozen initialization size does not match population")
-    gateway.seconds["initialization"] += perf_counter() - initialization_start
-    lambdas = weights(config.population)
-    pools: tuple[tuple[int, ...], ...] | None = None
-    if topology is None:
-        neighbors = neighborhoods(lambdas, config.neighborhood)
+        setattr(_observe_candidate, "_is_engine_observer_sink", True)
+        observe_candidate = _observe_candidate
+
+    if resume_state is None:
+        streams = RNGManager(config.seed)
+        gateway = EvaluationGateway(
+            problem, Archive(), config.exact_evaluation_cap, config.decode_cache_size
+        )
+        if observe_candidate is not None:
+            gateway.candidate_sink = observe_candidate
+        adaptive = (
+            AdaptiveBudget()
+            if config.budget_policy in ("coverage_v2", "severity_v2", "sequential")
+            else None
+        )
+        initialization_start = _clock()
+        population = (
+            initializer(gateway, streams)
+            if initializer is not None
+            else [
+                gateway.evaluate(g, origin="initialization")
+                for g in (
+                    initial
+                    if initial is not None
+                    else initial_genotypes(problem, config, streams.stream("initialization"))
+                )
+            ]
+        )
+        if len(population) != config.population:
+            raise ValueError("Frozen initialization size does not match population")
+        gateway.seconds["initialization"] += _clock() - initialization_start
+        lambdas = weights(config.population)
+        pools: tuple[tuple[int, ...], ...] | None = None
+        if topology is None:
+            neighbors = neighborhoods(lambdas, config.neighborhood)
+        else:
+            neighbors, pools = topology(lambdas, config.neighborhood)
+            if len(neighbors) != config.population or len(pools) != config.population:
+                raise ValueError("Topology must cover every subproblem")
+        trace: list[dict] = []
+        controller = Controller(config)
+        stagnation = [0] * config.population
+        processed = 0
+        start_generation = 0
+        resume_order: list[int] | None = None
+        start_cursor = 0
     else:
-        neighbors, pools = topology(lambdas, config.neighborhood)
-        if len(neighbors) != config.population or len(pools) != config.population:
-            raise ValueError("Topology must cover every subproblem")
-    trace: list[dict] = []
-    controller = Controller(config)
-    stagnation = [0] * config.population
-    processed = 0
+        streams = resume_state["streams"]
+        gateway = resume_state["gateway"]
+        adaptive = resume_state["adaptive"]
+        population = resume_state["population"]
+        trace = list(resume_state.get("trace", []))
+        controller = resume_state["controller"]
+        stagnation = resume_state["stagnation"]
+        processed = int(resume_state["processed"])
+        start_generation = int(resume_state["generation"])
+        resume_order = list(resume_state["order"])
+        start_cursor = int(resume_state["cursor"])
+        lambdas = weights(config.population)
+        pools = None
+        if topology is None:
+            neighbors = neighborhoods(lambdas, config.neighborhood)
+        else:
+            neighbors, pools = topology(lambdas, config.neighborhood)
+            if len(neighbors) != config.population or len(pools) != config.population:
+                raise ValueError("Topology must cover every subproblem")
+        rebind_sink = resume_state.get("rebind_candidate_sink")
+        if callable(rebind_sink):
+            gateway.candidate_sink = rebind_sink(observe_candidate)
+        else:
+            previous_sink = gateway.candidate_sink
+            if getattr(previous_sink, "_is_engine_observer_sink", False):
+                previous_sink = getattr(previous_sink, "_previous_sink", None)
+            if observe_candidate is None:
+                gateway.candidate_sink = previous_sink
+            elif previous_sink is None:
+                gateway.candidate_sink = observe_candidate
+            else:
+
+                def _chained_sink(candidate: Candidate) -> None:
+                    previous_sink(candidate)
+                    assert observe_candidate is not None
+                    observe_candidate(candidate)
+
+                setattr(_chained_sink, "_is_engine_observer_sink", True)
+                setattr(_chained_sink, "_previous_sink", previous_sink)
+                gateway.candidate_sink = _chained_sink
 
     def observe(event: str, extra: dict) -> None:
         nonlocal observer_seconds
         if observer is not None:
-            tick = perf_counter()
+            tick = _clock()
             observer(
                 event,
                 {
@@ -236,13 +306,16 @@ def run(
                     "controller": controller,
                     "streams": streams,
                     "stagnation": stagnation,
-                    "elapsed": perf_counter() - begin,
+                    "elapsed": elapsed_offset + (_clock() - begin),
                     **extra,
                 },
             )
-            observer_seconds += perf_counter() - tick
+            observer_seconds += _clock() - tick
 
-    observe("initialization", {})
+    if resume_state is None:
+        observe("initialization", {})
+    elif resume_state.get("on_ready") is not None:
+        resume_state["on_ready"]()
 
     def finish(reason: str) -> RunResult:
         return RunResult(
@@ -250,7 +323,7 @@ def run(
             gateway.archive,
             gateway,
             trace,
-            perf_counter() - begin,
+            elapsed_offset + (_clock() - begin),
             controller,
             reason,
             adaptive,
@@ -258,15 +331,21 @@ def run(
             observer_seconds,
         )
 
-    for generation in range(config.generations):
-        if traversal is None:
+    for generation in range(start_generation, config.generations):
+        if generation == start_generation and resume_order is not None:
+            order = resume_order
+            cursor_start = start_cursor
+        elif traversal is None:
             order = list(range(config.population))
             streams.stream("traversal").shuffle(order)
+            cursor_start = 0
         else:
             order = traversal(generation, population, lambdas, gateway, streams)
             if not all(0 <= i < config.population for i in order):
                 raise ValueError("Traversal returned an invalid subproblem")
-        for i in order:
+            cursor_start = 0
+        for cursor in range(cursor_start, len(order)):
+            i = order[cursor]
             if config.seconds is not None and budget_elapsed() >= config.seconds:
                 return finish("time_budget")
             if (
@@ -274,6 +353,26 @@ def run(
                 and gateway.counts["exact"] >= config.exact_evaluation_cap
             ):
                 return finish("exact_evaluation_cap")
+            if pre_interleave is not None:
+                pre_interleave(
+                    {
+                        "generation": generation,
+                        "cursor": cursor,
+                        "order": order,
+                        "subproblem": i,
+                        "population": population,
+                        "gateway": gateway,
+                        "streams": streams,
+                        "stagnation": stagnation,
+                        "processed": processed,
+                        "controller": controller,
+                        "adaptive": adaptive,
+                        "trace": trace,
+                        "observer_seconds": observer_seconds,
+                        "elapsed": budget_elapsed(),
+                        "budget_elapsed": budget_elapsed,
+                    }
+                )
             if interleave is not None:
                 try:
                     interleave(population, gateway, streams, budget_elapsed)
@@ -292,7 +391,7 @@ def run(
 
             def observe_structure(event: str, values: dict) -> None:
                 nonlocal observer_seconds
-                tick = perf_counter()
+                tick = _clock()
                 payload = {
                     "generation": generation,
                     "subproblem": i,
@@ -301,7 +400,7 @@ def run(
                     or NormalizationContext(gateway.ideal, maximum(population)),
                     **values,
                 }
-                observer_seconds += perf_counter() - tick
+                observer_seconds += _clock() - tick
                 observe(event, payload)
 
             guided_child = (
@@ -396,8 +495,13 @@ def run(
                     "subproblem": i,
                 },
             )
+            cap = (
+                config.replacement_cap
+                if replacement_cap_provider is None
+                else replacement_cap_provider()
+            )
             replaced = replace_neighbors(
-                population, child, replacement_order, lambdas, context, config.replacement_cap
+                population, child, replacement_order, lambdas, context, cap
             )
             if post_replacement is not None:
                 try:
@@ -418,7 +522,7 @@ def run(
                 "subproblem": i,
                 "objectives": child.evaluation.objectives,
                 "replaced": replaced,
-                "elapsed": perf_counter() - begin,
+                "elapsed": elapsed_offset + (_clock() - begin),
                 "exact_count": gateway.counts["exact"],
                 "trigger": hit,
                 "steps": steps,
