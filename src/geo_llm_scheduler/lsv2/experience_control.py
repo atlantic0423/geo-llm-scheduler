@@ -551,6 +551,329 @@ class OnlineExperiencePolicy:
         return out
 
 
+N7V2_MODES = ("n7v2_mem", "n7v2_shuf")
+ORDINARY, GUIDED, LOCAL_SEARCH = range(3)
+
+
+@dataclass(frozen=True, slots=True)
+class JointWindow:
+    """A closed calendar window. Zero seconds identifies a missing arm outcome."""
+
+    state_start: tuple[float, ...]
+    timestamp: float
+    seconds: tuple[float, float, float]
+    gains: tuple[float, float, float]
+    entries: tuple[int, int, int]
+    calls: tuple[int, int, int]
+    guided_failures: int
+    frame_reset: bool
+    degenerate: bool
+
+    def guided_fraction(self) -> float | None:
+        """Return the fraction of evolution exposure spent on guided attempts."""
+        ordinary, guided, _ = self.seconds
+        return guided / (ordinary + guided) if ordinary + guided else None
+
+
+class N7WindowLedger:
+    """Disjoint active intervals, 3 s calendar settlements and a lagged N7 decision.
+
+    Calendar timestamps are on the inclusive run clock. Time outside an active
+    interval is common overhead. Recency strata contain four consecutive epochs.
+    The contrast uses exposure-weighted Kish support and the existing 5 s
+    warmup scale for continuous shrinkage. Neither frame flags nor the guided
+    mix enter the state. Only tracker features available before a window enter it.
+    """
+
+    window_seconds = 3.0
+    max_windows = 512
+    tau_seconds = 120.0
+    k_neighbors = 16
+    sigma = 0.35
+    prior = 0.20
+    lo, hi = 0.05, 0.50
+
+    def __init__(
+        self,
+        mode: str,
+        rng: Random,
+        budget: float | None,
+        now: float,
+        elapsed: float,
+        front_gap_probe: Callable[[], float] | None = None,
+    ) -> None:
+        if mode not in ("equimarginal", *N7V2_MODES):
+            raise ValueError("Unsupported N7 v2 mode")
+        tick = perf_counter()
+        self.mode, self.rng = mode, rng
+        self.start = now
+        self.elapsed_start = elapsed
+        self.boundary = now + self.window_seconds
+        self.tracker = SearchStateTracker(budget, front_gap_probe=front_gap_probe)
+        self.state_start = self.tracker.state(elapsed)
+        self.windows: deque[JointWindow] = deque(maxlen=self.max_windows)
+        self.active: int | None = None
+        self.active_since = now
+        self.stopped: float | None = None
+        self.seconds = [0.0] * 3
+        self.previous_seconds = (0.0, 0.0, 0.0)
+        self.total_gain = [0.0] * 3
+        self.gains = [0.0] * 3
+        self.calls = [0] * 3
+        self.entries = [0] * 3
+        self.failures = 0
+        self.reset = self.degenerate = False
+        self.discount_time = [0.0] * 3
+        self.time_stamp = [now] * 3
+        self.discount_gain = [0.0] * 3
+        self.gain_stamp = [now] * 3
+        self.action = self.prior
+        self.allowance = 0.0
+        self.closed = self.resets = self.queries = self.zero = self.at_prior = 0
+        self.changed = self.neighbors = 0
+        self.distance = self.lag = self.effective = 0.0
+        self.controller_seconds = perf_counter() - tick
+
+    def begin(self, source: int, now: float) -> None:
+        """Open one actual operator invocation after advancing any elapsed epochs."""
+        if self.stopped is not None:
+            return
+        tick = perf_counter()
+        if self.active is not None:
+            raise RuntimeError("Overlapping search intervals")
+        if now >= self.boundary:
+            self._advance(now)
+        self.active, self.active_since = source, now
+        self.calls[source] += 1
+        self.controller_seconds += perf_counter() - tick
+
+    def end(self, now: float, *, failed: bool = False) -> None:
+        """Close the active interval, including unsuccessful guided work exactly once."""
+        if self.stopped is not None:
+            return
+        tick = perf_counter()
+        source = self.active
+        if source is None:
+            raise RuntimeError("No active search interval")
+        if now >= self.boundary:
+            self._advance(now)
+        duration = now - self.active_since
+        self.seconds[source] += duration
+        if self.mode == "equimarginal":
+            self.discount_time[source] = self._discounted_time(source, now)
+            self.time_stamp[source] = now
+        self.active = None
+        self.failures += int(failed and source == GUIDED)
+        self.controller_seconds += perf_counter() - tick
+
+    def _discounted_time(self, source: int, now: float) -> float:
+        value = self.discount_time[source] * math.exp(
+            -(now - self.time_stamp[source]) / self.tau_seconds
+        )
+        if source == self.active:
+            value -= self.tau_seconds * math.expm1(-(now - self.active_since) / self.tau_seconds)
+        return value
+
+    def _exposure(self, now: float) -> tuple[float, float, float]:
+        s = self.seconds.copy()
+        if self.active is not None:
+            s[self.active] += now - self.active_since
+        return s[0], s[1], s[2]
+
+    def insertion(self, now: float, gain: float, reset: bool, degenerate: bool) -> None:
+        """Attribute one archive event at its timestamp in the frozen HV frame."""
+        if self.stopped is not None or self.active is None:
+            return
+        tick = perf_counter()
+        if now >= self.boundary:
+            self._advance(now)
+        source = self.active
+        self.total_gain[source] += gain
+        self.gains[source] += gain
+        self.entries[source] += 1
+        self.reset |= reset
+        self.degenerate |= degenerate
+        if self.mode == "equimarginal":
+            self.discount_gain[source] *= math.exp(
+                -(now - self.gain_stamp[source]) / self.tau_seconds
+            )
+            self.discount_gain[source] += gain
+            self.gain_stamp[source] = now
+        self.controller_seconds += perf_counter() - tick
+
+    def _window(self, now: float) -> JointWindow:
+        seconds = self._exposure(now)
+        a, b, c = (x - y for x, y in zip(seconds, self.previous_seconds, strict=True))
+        g, e, k = self.gains, self.entries, self.calls
+        return JointWindow(
+            self.state_start,
+            self.elapsed_start + (now - self.start),
+            (a, b, c),
+            (g[0], g[1], g[2]),
+            (e[0], e[1], e[2]),
+            (k[0], k[1], k[2]),
+            self.failures,
+            self.reset,
+            self.degenerate,
+        )
+
+    def _advance(self, now: float) -> None:
+        while self.boundary <= now:
+            close = self.boundary
+            self.allowance += self.window_seconds * self.action
+            w = self._window(close)
+            if any(w.seconds):
+                self.windows.append(w)
+                self.closed += 1
+                self.resets += int(w.frame_reset)
+                for arm, indices in enumerate(((ORDINARY, GUIDED), (LOCAL_SEARCH,))):
+                    sec = sum(w.seconds[i] for i in indices)
+                    if sec > 0:
+                        self.tracker.observe(
+                            arm,
+                            sec,
+                            sum(w.gains[i] for i in indices),
+                            sum(w.entries[i] for i in indices),
+                            sum(w.calls[i] for i in indices),
+                            w.timestamp,
+                        )
+            self.previous_seconds = self._exposure(close)
+            self.gains = [0.0] * 3
+            self.calls = [0] * 3
+            self.entries = [0] * 3
+            self.failures = 0
+            self.reset = self.degenerate = False
+            self.state_start = self.tracker.state(w.timestamp)
+            if self.mode in N7V2_MODES and self.windows:
+                self.action = self._predict(w.timestamp)
+            self.boundary += self.window_seconds
+
+    def _predict(self, now: float) -> float:
+        windows = list(self.windows)
+        indices = list(range(len(windows)))
+        # Rotate by a random nonzero offset within each occupied time stratum.
+        # Only the state/outcome correspondence changes. Outcomes carry their
+        # original timestamps, paired gains, exposures and missingness.
+        start = 0
+        while start < len(windows):
+            stratum = int((windows[start].timestamp - self.elapsed_start) / 12.0)
+            stop = start + 1
+            while (
+                stop < len(windows)
+                and int((windows[stop].timestamp - self.elapsed_start) / 12.0) == stratum
+            ):
+                stop += 1
+            if stop - start > 1:
+                shift = self.rng.randrange(1, stop - start)
+                if self.mode == "n7v2_shuf":
+                    indices[start:stop] = (
+                        indices[start + shift : stop] + indices[start : start + shift]
+                    )
+            start = stop
+        nearest = sorted(
+            (math.dist(self.state_start, row.state_start), i) for i, row in enumerate(windows)
+        )[: self.k_neighbors]
+        gain = [0.0, 0.0]
+        exposure = [0.0, 0.0]
+        squares = [0.0, 0.0]
+        for distance, i in nearest:
+            j = indices[i]
+            row = windows[j]
+            lag = now - row.timestamp
+            weight = math.exp(-(distance**2) / (2 * self.sigma**2) - lag / self.tau_seconds)
+            self.changed += int(j != i)
+            self.distance += distance
+            self.lag += lag
+            for arm, (seconds, reward) in enumerate(
+                (
+                    (row.seconds[0] + row.seconds[1], row.gains[0] + row.gains[1]),
+                    (row.seconds[2], row.gains[2]),
+                )
+            ):
+                if seconds > 0:
+                    weighted = weight * seconds
+                    exposure[arm] += weighted
+                    squares[arm] += weighted**2
+                    gain[arm] += weight * reward
+        self.neighbors += len(nearest)
+        rates = [g / t if t else 0.0 for g, t in zip(gain, exposure, strict=True)]
+        support = min(t * t / ss if ss else 0.0 for t, ss in zip(exposure, squares, strict=True))
+        self.effective += support
+        self.queries += 1
+        self.zero += int(not any(rates))
+        contrast = (rates[1] - rates[0]) / sum(rates) if any(rates) else 0.0
+        t = min(exposure)
+        contrast *= support / (support + 1.0) * t / (t + 5.0)
+        action = self.prior + contrast * (
+            (self.hi - self.prior) if contrast >= 0 else (self.prior - self.lo)
+        )
+        self.at_prior += int(action == self.prior)
+        return action
+
+    def settle(self, now: float) -> None:
+        """Close all complete windows without flushing a partial window on a query."""
+        tick = perf_counter()
+        if self.stopped is None and now >= self.boundary:
+            self._advance(now)
+        self.controller_seconds += perf_counter() - tick
+
+    def formula_rates(self, now: float) -> tuple[list[float], list[float]]:
+        """Return discounted seconds and gain for ordinary, guided and LS at the same instant."""
+        now = self.stopped if self.stopped is not None else now
+        return (
+            [self._discounted_time(i, now) for i in range(3)],
+            [
+                v * math.exp(-(now - t) / self.tau_seconds)
+                for v, t in zip(self.discount_gain, self.gain_stamp, strict=True)
+            ],
+        )
+
+    def stop(self, now: float) -> None:
+        """Seal the nonterminal observation horizon and retain its partial window separately."""
+        if self.stopped is None:
+            if self.active is not None:
+                self.end(now)
+            self.settle(now)
+            self.stopped = now
+
+    def summary(self) -> dict[str, Any]:
+        """Return run totals, individually auditable joint windows and the residual."""
+        k, q = max(1, self.neighbors), max(1, self.queries)
+        last = self.windows[-1] if self.windows else None
+        return dict(
+            window_seconds=self.window_seconds,
+            max_windows=self.max_windows,
+            tau_seconds=self.tau_seconds,
+            sigma=self.sigma,
+            k_neighbors=self.k_neighbors,
+            prior=self.prior,
+            bounds=[self.lo, self.hi],
+            recency_stratum_seconds=12.0,
+            support_seconds=5.0,
+            closed_windows=self.closed,
+            frame_reset_windows=self.resets,
+            queries=self.queries,
+            controller_seconds=self.controller_seconds,
+            final_value=self.action,
+            shuf_changed_neighbors_frac=self.changed / k,
+            mean_neighbor_distance=self.distance / k,
+            mean_time_lag=self.lag / k,
+            mean_n_eff=self.effective / q,
+            zero_rate_frac=self.zero / q,
+            exact_u0_frac=self.at_prior / q,
+            seconds=list(self.seconds),
+            gains=list(self.total_gain),
+            common_seconds=(self.stopped - self.start - sum(self.seconds))
+            if self.stopped is not None
+            else None,
+            windows=[asdict(w) for w in self.windows],
+            last_guided_evo_fraction=last.guided_fraction() if last else None,
+            last_guided_attempts=last.calls[GUIDED] if last else 0,
+            last_guided_failures=last.guided_failures if last else 0,
+            partial=asdict(self._window(self.stopped)) if self.stopped is not None else None,
+        )
+
+
 __all__ = [
     "EXPERIENCE_MODES",
     "Case",

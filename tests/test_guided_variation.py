@@ -87,6 +87,12 @@ def test_options_validate_and_arms_are_declared_without_touching_other_records()
                 assert record["terminal_gate"]["name"] == arm
             else:
                 assert "terminal_gate" not in record
+        elif arm in s4_moead.N7V2_ARMS:
+            gs4 = s4_moead.guided_options("GS4_GUIDED_RAND_SWITCH_D4")
+            assert s4_moead.guided_options(arm) == gs4
+            assert record["guided"] == gs4.record()
+            assert record["moead"]["active_interval_accounting"] is True
+            assert "terminal_gate" not in record
         elif arm in s4_moead.EXPERIENCE_ARMS:
             assert record["guided"] == s4_moead.guided_options(arm).record()
             assert "terminal_gate" not in record

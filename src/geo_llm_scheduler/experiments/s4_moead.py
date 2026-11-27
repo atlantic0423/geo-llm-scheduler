@@ -127,6 +127,7 @@ from geo_llm_scheduler.lsv2.guided_variation import (
     DEFAULT_CLOCK,
     GuidedOptions,
     GuidedVariation,
+    IntervalGuidedVariation,
 )
 from geo_llm_scheduler.lsv2.moead_search import MoeadMixin, MoeadOptions, with_moead
 from geo_llm_scheduler.lsv2.search import LSV2Config, LSV2Search
@@ -174,6 +175,7 @@ EXPERIENCE_ARMS = (
     "E3_JOINT_SHUF",
     "E3_JOINT_TS",
 )
+N7V2_ARMS = ("N7V2_LEDGER_FORMULA", "N7V2_MEM", "N7V2_SHUF")
 EXTRA_ARMS = (
     ARMS
     + COMBO_ARMS
@@ -190,6 +192,7 @@ EXTRA_ARMS = (
     + ("A1_GAP_GS4", "A0_SHUF_GS4")
     + ("S3_SEG_GS4", "I3_ISL_GS4")
     + EXPERIENCE_ARMS
+    + N7V2_ARMS
 )
 PROTOCOL = "s4-b2-moead/v1"
 TIMING_OPS = ("A7", "A8")
@@ -403,6 +406,14 @@ _OPTIONS.update(
         ),
     }
 )
+for _arm, _mode in zip(N7V2_ARMS, ("equimarginal", "n7v2_mem", "n7v2_shuf"), strict=True):
+    _GUIDED[_arm] = _GUIDED["GS4_GUIDED_RAND_SWITCH_D4"]
+    _OPTIONS[_arm] = replace(
+        _OPTIONS["N7_P1_SHARE"],
+        share_mode=_mode,
+        active_interval_accounting=True,
+        share_refresh_seconds=3.0,
+    )
 _TERMINAL = {"M3_P1_T10": 0.10}
 
 
@@ -496,6 +507,8 @@ def configuration_record(arm: str, config: Config, calibration: dict) -> dict:
             record["moead"].update(decouple_guided=True)
         if opts.share_mode not in ("fixed", "equimarginal"):
             record["moead"].update(share_refresh_seconds=opts.share_refresh_seconds)
+    if opts.active_interval_accounting:
+        record["moead"]["active_interval_accounting"] = True
     guided = guided_options(arm)
     if opts.terminal_gate is not None:
         record["terminal_gate"] = dict(
@@ -552,7 +565,10 @@ def run_arm(
     guided = None
     if guided_arm is not None:
         use_exp = guided_arm.controller not in ("fixed", "switch")
-        guided = GuidedVariation(
+        recorder = (
+            IntervalGuidedVariation if search.moead.active_interval_accounting else GuidedVariation
+        )
+        guided = recorder(
             config,
             guided_arm,
             gain_probe=search.last_gain,
@@ -572,7 +588,7 @@ def run_arm(
     if topology is not None:
         # LS reflow replaces inside the same segmented neighborhoods as offspring.
         search.neighbors = topology(lambdas, config.neighborhood)[0]
-    return run_policy(
+    result = run_policy(
         problem,
         "BILL_PERMUTED",
         config,
@@ -585,6 +601,10 @@ def run_arm(
         traversal=allocator.order if allocator is not None else None,
         topology=topology,
     )
+
+    if search.interval_ledger is not None:
+        search.interval_ledger.stop(search.timer())
+    return result
 
 
 __all__ = [

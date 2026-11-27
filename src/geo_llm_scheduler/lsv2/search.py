@@ -41,6 +41,7 @@ from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.lsv2.common_refine import ReusedCommonPolish
 from geo_llm_scheduler.lsv2.destroy_repair import TargetedDestroyRepair
+from geo_llm_scheduler.lsv2.experience_control import LOCAL_SEARCH, N7WindowLedger
 from geo_llm_scheduler.lsv2.flowsafe import FlowSafeBillMoves
 from geo_llm_scheduler.lsv2.frontier import REF, FrozenFrame, SeedSampler, gap_scores, nondominated
 from geo_llm_scheduler.lsv2.group_polish import ConcurrentRightShiftPolish
@@ -387,6 +388,8 @@ class LSV2Search:
         self.steps_since_frame = 0
         self.search_start: float | None = None
         self.ls_seconds = 0.0
+        self._ls_active_start: float | None = None
+        self.interval_ledger: N7WindowLedger | None = None
         self.trajectories = 0
         self.steps: list[dict] = []
         self.polish_steps: list[dict] = []
@@ -437,9 +440,25 @@ class LSV2Search:
             now = budget_elapsed()
         while not self._deadline(now) and self.ls_seconds < self._ls_allowance(now):
             started = self.timer()
-            self._trajectory(population, gateway, streams, budget_elapsed)
-            self.ls_seconds += self.timer() - started
+            if self.interval_ledger is None:
+                self._trajectory(population, gateway, streams, budget_elapsed)
+                self.ls_seconds += self.timer() - started
+            else:
+                self._ls_active_start = started
+                self.interval_ledger.begin(LOCAL_SEARCH, started)
+                try:
+                    self._trajectory(population, gateway, streams, budget_elapsed)
+                finally:
+                    ended = self.timer()
+                    self.ls_seconds = self.active_ls_seconds(ended)
+                    self._ls_active_start = None
+                    self.interval_ledger.end(ended)
             now = budget_elapsed()
+
+    def active_ls_seconds(self, now: float) -> float:
+        """Read accumulated LS wall seconds, including the current unfinished trajectory."""
+        start = self._ls_active_start
+        return self.ls_seconds if start is None else self.ls_seconds + max(0.0, now - start)
 
     def _ls_allowance(self, now: float) -> float:
         """LS seconds allowed by the inclusive clock ``now`` (research seam).
@@ -483,6 +502,8 @@ class LSV2Search:
             return
         started = self.timer()
         if self.terminal_started is None:
+            if self.interval_ledger is not None:
+                self.interval_ledger.stop(started)
             self.terminal_started = budget_elapsed()
         complete = False
         saved = self.config

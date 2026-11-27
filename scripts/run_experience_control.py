@@ -76,6 +76,8 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "stage2": STAGE2_ARMS,
     "stage3": STAGE3_ARMS,
     "all": ALL_ARMS,
+    "n7_v2_pilot": ("E0_GS4_FIXED_LS", FORMULA_REF, *s4_moead.N7V2_ARMS),
+    "n7_v2_full": ("E0_GS4_FIXED_LS", FORMULA_REF, *s4_moead.N7V2_ARMS),
 }
 SIZES = (100, 200)
 REPLICATES = 2  # 10 families x 2 replicates = 20 instances per size (40 instances total)
@@ -85,7 +87,7 @@ BLOCKS_PER_SEED = 40
 DESIGN = "experience-adaptive-control/v1"
 assert set(ALL_ARMS) <= set(s4_moead.EXTRA_ARMS)
 BUDGETS = dict(s4_ablation.BUDGETS)
-base.MODE.update({a: {"common_fast"} for a in ALL_ARMS})
+base.MODE.update({a: {"common_fast"} for a in (*ALL_ARMS, *s4_moead.N7V2_ARMS)})
 
 __all__ = [
     "ALL_ARMS",
@@ -129,7 +131,9 @@ def _order(index: int, arms: tuple[str, ...]) -> list[str]:
     return list(arms[k:] + arms[:k])
 
 
-def plan(records: list[dict], folds: dict, seeds: tuple[int, ...] = SEEDS) -> list[dict]:
+def plan(
+    records: list[dict], folds: dict, seeds: tuple[int, ...] = SEEDS, group: str = "all"
+) -> list[dict]:
     """Selected 100/200-job panel blocks: replicates 1..2 (20 instances per size) x seeds."""
     assert base.SEEDS == (1,) and seeds
     out = []
@@ -137,6 +141,13 @@ def plan(records: list[dict], folds: dict, seeds: tuple[int, ...] = SEEDS) -> li
         if b["n"] not in SIZES:
             continue
         if int(b["key"].split("_r")[-1][:2]) > REPLICATES:
+            continue
+        if group == "n7_v2_pilot" and b["key"].split("_", 2)[2] not in {
+            "f01_r01",
+            "f04_r01",
+            "f07_r01",
+            "f10_r01",
+        }:
             continue
         out += [dict(b, block=f"{b['key']}_s{seed}", seed=seed) for seed in seeds]
     return out
@@ -172,8 +183,8 @@ def prepare(
     arms = GROUPS[group]
     panel_manifest = _check_panel(panel)
     folds = _read(calibration)
-    chosen = plan(panel_manifest["instances"], folds, seeds=seeds)
-    assert len(chosen) == BLOCKS_PER_SEED * len(seeds)
+    chosen = plan(panel_manifest["instances"], folds, seeds=seeds, group=group)
+    assert len(chosen) == (8 if group == "n7_v2_pilot" else BLOCKS_PER_SEED) * len(seeds)
     selected = shard_blocks(chosen, shard)
     root.mkdir(parents=True, exist_ok=False)
     files = {}
@@ -221,7 +232,7 @@ def prepare(
         design=DESIGN,
         group=group,
         sizes=list(SIZES),
-        replicates=REPLICATES,
+        replicates=1 if group == "n7_v2_pilot" else REPLICATES,
         files=files,
         arms=list(arms),
         formula_ref=FORMULA_REF,
@@ -248,7 +259,9 @@ def validate_inputs(root: Path) -> dict:
     assert m["commit"] == base._head() and m["source"] == source_hash()
     assert m["design"] == DESIGN and group in GROUPS and seeds
     arms = GROUPS[group]
-    assert tuple(m["arms"]) == arms and m["replicates"] == REPLICATES
+    assert tuple(m["arms"]) == arms and m["replicates"] == (
+        1 if group == "n7_v2_pilot" else REPLICATES
+    )
     assert PowerModel(**m["power_model"]) == base.LOAD
     assert digest(root / "panel_manifest.json") == base.PANEL
     assert digest(root / "calibration.json") == base.CAL
@@ -256,7 +269,7 @@ def validate_inputs(root: Path) -> dict:
         assert digest(root / name) == sha, name
     folds = _read(root / "calibration.json")
     records = _read(root / "panel_manifest.json")["instances"]
-    chosen = plan(records, folds, seeds=seeds)
+    chosen = plan(records, folds, seeds=seeds, group=group)
     expected = {b["block"] for _, b in shard_blocks(chosen, m["shard"])}
     assert expected == set(m["blocks"]) and len(m["blocks"]) == len(expected)
     for key in m["blocks"]:
@@ -289,18 +302,29 @@ def main() -> None:
     p.add_argument("--panel", type=Path)
     p.add_argument("--calibration", type=Path)
     p.add_argument("--host", default="local")
-    p.add_argument("--group", choices=tuple(GROUPS), default="stage1")
+    p.add_argument("--group", choices=tuple(GROUPS))
     p.add_argument("--seeds", default=None)
     p.add_argument("--key")
-    p.add_argument("--arm", choices=ALL_ARMS)
+    p.add_argument("--arm", choices=(*ALL_ARMS, *s4_moead.N7V2_ARMS))
     p.add_argument("--cpu", type=int)
     p.add_argument("--cpus")
     p.add_argument("--shard", default="0/1")
     a = p.parse_args()
     if a.action == "prepare":
-        prepare(a.root, a.panel, a.calibration, a.host, a.shard, a.group, _parse_seeds(a.seeds))
+        prepare(
+            a.root,
+            a.panel,
+            a.calibration,
+            a.host,
+            a.shard,
+            a.group or "stage1",
+            _parse_seeds(a.seeds),
+        )
     elif a.action == "validate":
-        print(validate_inputs(a.root)["runs"])
+        manifest = validate_inputs(a.root)
+        if a.group is not None and a.group != manifest["group"]:
+            p.error("--group does not match the sealed manifest")
+        print(manifest["runs"])
     elif a.action == "preflight":
         preflight(a.root, a.key)
     elif a.action == "worker":

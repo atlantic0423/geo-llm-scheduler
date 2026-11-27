@@ -94,6 +94,7 @@ import math
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from random import Random
+from time import perf_counter
 from typing import Any, cast
 
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
@@ -101,7 +102,9 @@ from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.lsv2.decoder_refine import DecoderRefiner, weight_class
 from geo_llm_scheduler.lsv2.experience_control import (
     EXPERIENCE_MODES,
+    N7V2_MODES,
     ExperienceConfig,
+    N7WindowLedger,
     OnlineExperiencePolicy,
 )
 from geo_llm_scheduler.lsv2.frontier import FrozenFrame, gap_scores, nondominated
@@ -134,7 +137,7 @@ LOCAL_WIDTH = 0.08  # GE3 kernel width of the local investment in ray weight
 LOCAL_SCALE = 5.0  # GE3 seconds: z = 1 - exp(-local investment / LOCAL_SCALE)
 FIELD_GRID = 21  # record-only posterior snapshots on this many ray weights
 REGION_MODES = ("region_yield", "region_random", "region_ratio", "region_bandit")
-SHARE_MODES = ("fixed", "equimarginal", *EXPERIENCE_MODES)
+SHARE_MODES = ("fixed", "equimarginal", *EXPERIENCE_MODES, *N7V2_MODES)
 EXPERIENCE_SHARE_MODES = EXPERIENCE_MODES
 CONTINUATIONS = ("fixed", "extend", "random_extend", "probe", "single")
 # A step "gains" when its in-frame Archive HV increment exceeds this (frame HV is O(1)).
@@ -180,6 +183,7 @@ class MoeadOptions:
     terminal_gate: str | None = None
     decouple_guided: bool = False
     share_refresh_seconds: float = 2.0
+    active_interval_accounting: bool = False
 
     def __post_init__(self) -> None:
         if self.terminal_gate is not None and self.terminal_gate not in POLICIES:
@@ -204,6 +208,12 @@ class MoeadOptions:
             raise ValueError("A yield measure needs a yield-driven seed mode")
         if self.seed_mode == "region_bandit" and self.yield_measure != "hv":
             raise ValueError("The region bandit is rewarded by HV gain")
+        if self.share_mode in N7V2_MODES and not self.active_interval_accounting:
+            raise ValueError("Window policies require active interval accounting")
+        if self.active_interval_accounting and (
+            self.share_mode not in ("equimarginal", *N7V2_MODES) or self.decouple_guided
+        ):
+            raise ValueError("Active N7 compares composite evolution against LS")
         if self.share_mode not in SHARE_MODES:
             raise ValueError("Unknown LS share mode")
         if self.share_refresh_seconds <= 0:
@@ -238,6 +248,7 @@ class MoeadMixin:
     """Overrides the LSV2 research seams; mixed in front of the S4 search class."""
 
     moead: MoeadOptions
+    interval_ledger: N7WindowLedger | None
 
     def moead_init(self, options: MoeadOptions) -> None:
         """Attach options and empty run-local state (no RNG is drawn here)."""
@@ -316,7 +327,13 @@ class MoeadMixin:
         ins = gateway.archive.insertions
         if self._gap_cache[0] == ins:
             return self._gap_cache[1]
-        pts = list({m.evaluation.objectives for m in gateway.archive.members})
+        val = self._member_gap(gateway.archive.members)
+        self._gap_cache = (ins, val)
+        return val
+
+    @staticmethod
+    def _member_gap(members: list[Candidate]) -> float:
+        pts = list({m.evaluation.objectives for m in members})
         front = nondominated(pts)
         if len(front) < 2:
             val = 0.5
@@ -326,7 +343,6 @@ class MoeadMixin:
             mean_g = sum(scores) / len(scores)
             ratio = max(scores) / max(mean_g, 1e-12) if mean_g > 0 else 1.0
             val = 1.0 - math.exp(-ratio / 3.0)
-        self._gap_cache = (ins, val)
         return val
 
     def in_terminal(self) -> bool:
@@ -396,6 +412,21 @@ class MoeadMixin:
         """Install run-level seams once, then run S4-B2 LS or only its terminal sweep."""
         if not self._ready:
             self._setup(population, gateway, streams)
+            if self.moead.active_interval_accounting:
+                base = cast(Any, self)
+                # Archive.consider replaces its member list on each insertion.
+                # Keep the preceding list until its event has advanced all due windows.
+                self._prior_members = gateway.archive.members
+                self.interval_ledger = N7WindowLedger(
+                    self.moead.share_mode,
+                    streams.stream("lsv2:n7v2:matching"),
+                    base.engine_config.seconds,
+                    base.timer(),
+                    budget_elapsed(),
+                    lambda: self._member_gap(self._prior_members),
+                )
+                if self.guided is not None:
+                    self.guided.ledger = self.interval_ledger
         if self.moead.trace or self.moead.seed_mode in FIELD_MODES:
             self._clock_offset = budget_elapsed() - self.timer()  # type: ignore[attr-defined]
         if self.moead.ls_enabled:
@@ -612,7 +643,13 @@ class MoeadMixin:
         inserted = insertions > self._last_insertions
         self._last_insertions = insertions
         frame = self.frame  # type: ignore[attr-defined]
-        if not inserted or frame is None:
+        if not inserted:
+            return
+        observed = cast(Any, self).timer() if self.interval_ledger is not None else 0.0
+        if frame is None:
+            if self.interval_ledger is not None:
+                self.interval_ledger.insertion(observed, 0.0, False, True)
+                self._prior_members = gateway.archive.members
             return
         terminal = self.terminal_started is not None  # type: ignore[attr-defined]
         origin = candidate.origin
@@ -627,6 +664,7 @@ class MoeadMixin:
         bandit = self.moead.seed_mode == "region_bandit"
         hv_yield = (yield_mode or bandit) and self.moead.yield_measure == "hv"
         adaptive_share = self.moead.share_mode != "fixed"
+        reset = self.interval_ledger is not None and self._hv_frame is not frame
         gain = (
             self._insertion_gain(frame, candidate, gateway)
             if self.moead.trace or hv_yield or adaptive_share
@@ -636,7 +674,11 @@ class MoeadMixin:
         if self.moead.trace:
             label = "terminal" if terminal else (source or "other")
             self._trace_insertion(frame, candidate, label, gain)
-        if adaptive_share and not terminal and source is not None:
+        if self.interval_ledger is not None:
+            if not terminal:
+                self.interval_ledger.insertion(observed, gain, reset, self._hv_frame is None)
+            self._prior_members = gateway.archive.members
+        elif adaptive_share and not terminal and source is not None:
             self._share_accrue(self.timer())  # type: ignore[attr-defined]
             self._mgain[source] += gain
             if self.moead.decouple_guided or self._share_exp is not None:
@@ -775,6 +817,14 @@ class MoeadMixin:
     # ---------------- N7: equimarginal & experience-driven LS share ----------------
     def _share_accrue(self, now: float) -> None:
         """Decay sources' HV gains and seconds to ``now``; add elapsed LS, guided and ordinary time."""
+        if self.interval_ledger is not None:
+            ledger = self.interval_ledger
+            ledger.settle(now)
+            if self.moead.share_mode == "equimarginal":
+                sec, gain = ledger.formula_rates(now)
+                self._mtime.update(evo=sec[0] + sec[1], ls=sec[2])
+                self._mgain.update(evo=gain[0] + gain[1], ls=gain[2])
+            return
         ls_now = self.ls_seconds  # type: ignore[attr-defined]
         guided_now = (
             float(getattr(self.guided, "guided_seconds_total", 0.0))
@@ -836,6 +886,8 @@ class MoeadMixin:
         lo, hi = self.moead.share_bounds
         now = self.timer()  # type: ignore[attr-defined]
         self._share_accrue(now)
+        if self.interval_ledger is not None and self.moead.share_mode in N7V2_MODES:
+            return self.interval_ledger.action
         if self._share_exp is not None:
             assert self._share_exp_rng is not None
             elapsed = max(0.0, now - (self._share_t0 or now))
@@ -868,6 +920,22 @@ class MoeadMixin:
             self._allow_clock = base.search_start
             self._share = base.config.time_share
         assert self._share is not None and self._allow_clock is not None
+        ledger = self.interval_ledger
+        if ledger is not None and self.moead.share_mode in N7V2_MODES:
+            started = perf_counter()
+            previous_cost = ledger.controller_seconds
+            tick = base.timer()
+            wall = ledger.stopped if ledger.stopped is not None else tick
+            ledger.settle(wall)
+            self._allow = ledger.allowance + ledger.action * (
+                wall - (ledger.boundary - ledger.window_seconds)
+            )
+            self._allow_clock = now
+            self._share = ledger.action
+            if self.moead.trace:
+                self._share_trace[self._trace_time()] = self._share
+            ledger.controller_seconds = previous_cost + (perf_counter() - started)
+            return self._allow
         self._allow += self._share * max(0.0, now - self._allow_clock)
         self._allow_clock = now
         self._share = self._target_share()
@@ -1182,6 +1250,21 @@ class MoeadMixin:
                 )
             if self._share_exp is not None:
                 share_out["experience"] = self._share_exp.summary()
+            if self.interval_ledger is not None:
+                options.update(active_interval_accounting=True)
+                share_out["interval_ledger"] = dict(
+                    zip(("ordinary", "guided", "ls"), self.interval_ledger.seconds, strict=True)
+                )
+                info = self.interval_ledger.summary()
+                if self.moead.share_mode in N7V2_MODES:
+                    share_out["experience"] = info
+                    # These two legacy fields represent the complete active ledger in v2.
+                    gain = self.interval_ledger.total_gain
+                    share_out["gain"] = dict(evo=gain[0] + gain[1], ls=gain[2])
+                    sec = self.interval_ledger.seconds
+                    share_out["seconds"] = dict(evo=sec[0] + sec[1], ls=sec[2])
+                else:
+                    share_out["windows"] = info
             out["share"] = share_out
         if self.moead.seed_mode == "region_bandit":
             out["bandit"] = dict(

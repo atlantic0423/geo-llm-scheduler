@@ -48,7 +48,10 @@ from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.lsv2.destroy_repair import TargetedDestroyRepair
 from geo_llm_scheduler.lsv2.experience_control import (
     EXPERIENCE_MODES,
+    GUIDED,
+    ORDINARY,
     ExperienceConfig,
+    N7WindowLedger,
     OnlineExperiencePolicy,
 )
 from geo_llm_scheduler.moead.core import maximum
@@ -522,6 +525,58 @@ class GuidedVariation:
                 ctrl_rec["experience"] = self.experience.summary()
             out["controller"] = ctrl_rec
         return out
+
+
+class IntervalGuidedVariation(GuidedVariation):
+    """GS4 with separate measured guided attempts and ordinary fallback intervals."""
+
+    ledger: N7WindowLedger | None = None
+
+    def _begin_interval(self, ledger: N7WindowLedger, source: int) -> None:
+        tick = perf_counter()
+        previous = ledger.controller_seconds
+        ledger.begin(source, self.timer())
+        ledger.controller_seconds = previous + (perf_counter() - tick)
+
+    def _end_interval(self, ledger: N7WindowLedger, failed: bool = False) -> None:
+        tick = perf_counter()
+        previous = ledger.controller_seconds
+        ledger.end(self.timer(), failed=failed)
+        ledger.controller_seconds = previous + (perf_counter() - tick)
+
+    def mode_for(self, direction: int, rng: Any) -> str:
+        """Start timing once GS4 has selected a guided attempt."""
+        if self.ledger is not None:
+            self._begin_interval(self.ledger, GUIDED)
+        return super().mode_for(direction, rng)
+
+    def __call__(
+        self,
+        population: list[Candidate],
+        subproblem: int,
+        neighbors: tuple[int, ...],
+        lambdas: tuple[tuple[float, float], ...],
+        gateway: EvaluationGateway,
+        streams: RNGManager,
+    ) -> Candidate | None:
+        """Close the guided attempt on every exit before ordinary fallback starts."""
+        child = None
+        try:
+            child = super().__call__(population, subproblem, neighbors, lambdas, gateway, streams)
+            return child
+        finally:
+            if self.ledger is not None and self.ledger.active == GUIDED:
+                self._end_interval(self.ledger, failed=child is None)
+
+    def ordinary(self, build: Callable[[], Candidate]) -> Candidate:
+        """Time only this ordinary child, including the ordinary half of a fallback."""
+        if self.ledger is None:
+            return super().ordinary(build)
+        self._begin_interval(self.ledger, ORDINARY)
+        try:
+            return super().ordinary(build)
+        finally:
+            self._end_interval(self.ledger)
 
 
 __all__ = [
