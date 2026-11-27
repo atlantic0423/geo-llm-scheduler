@@ -11,8 +11,10 @@ Supports four staged comparison groups aligned with the 2026-11-26 survey & user
   formula baseline ``GS4_GUIDED_RAND_SWITCH_D4``, ``E3_JOINT_MEM``, ``E3_JOINT_SHUF``,
   and ``E3_JOINT_TS``.
 * ``all``: union of all 14 distinct arms across Stages 1-3.
+* ``n7_v2_confirm``: prospective three-arm confirmation on replicates 3-4 with
+  two new seeds, keeping the existing N7 v2 algorithm registrations unchanged.
 
-Instance selection is restricted to 100 and 200 jobs, replicates 1-2 across all 10 families
+Screening instance selection is restricted to 100 and 200 jobs, replicates 1-2 across all 10 families
 (20 instances per size = 40 instances per seed), at the standard 1200/2400 s inclusive budgets.
 """
 
@@ -55,6 +57,7 @@ STAGE3_ARMS = (
     "E3_JOINT_SHUF",
     "E3_JOINT_TS",
 )
+CONFIRM_ARMS = ("E0_GS4_FIXED_LS", FORMULA_REF, "N7V2_LEDGER_FORMULA")
 ALL_ARMS = (
     "E0_FIXED_BOTH",
     "G4_GUIDED_RAND_D4",
@@ -78,6 +81,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
     "all": ALL_ARMS,
     "n7_v2_pilot": ("E0_GS4_FIXED_LS", FORMULA_REF, *s4_moead.N7V2_ARMS),
     "n7_v2_full": ("E0_GS4_FIXED_LS", FORMULA_REF, *s4_moead.N7V2_ARMS),
+    "n7_v2_confirm": CONFIRM_ARMS,
 }
 SIZES = (100, 200)
 REPLICATES = 2  # 10 families x 2 replicates = 20 instances per size (40 instances total)
@@ -136,11 +140,17 @@ def plan(
 ) -> list[dict]:
     """Selected 100/200-job panel blocks: replicates 1..2 (20 instances per size) x seeds."""
     assert base.SEEDS == (1,) and seeds
+    if group == "n7_v2_confirm" and seeds != (31, 32):
+        raise ValueError("Confirmation seeds are fixed at 31,32")
     out = []
     for b in base.plan(records, folds):
         if b["n"] not in SIZES:
             continue
-        if int(b["key"].split("_r")[-1][:2]) > REPLICATES:
+        replicate = int(b["key"].split("_r")[-1][:2])
+        if group == "n7_v2_confirm":
+            if replicate not in (3, 4):
+                continue
+        elif replicate > REPLICATES:
             continue
         if group == "n7_v2_pilot" and b["key"].split("_", 2)[2] not in {
             "f01_r01",
@@ -153,10 +163,15 @@ def plan(
     return out
 
 
-def shard_blocks(blocks: list[dict], shard: str = "0/1") -> list[tuple[int, dict]]:
+def shard_blocks(
+    blocks: list[dict], shard: str = "0/1", group: str = "all"
+) -> list[tuple[int, dict]]:
     """Deal blocks to shards longest budget first."""
     k, n = (int(x) for x in shard.split("/"))
     assert 0 <= k < n
+    if group == "n7_v2_confirm" and n == 2:
+        # Swap the seed-to-host assignment between replicates within each family and size.
+        return [(i, b) for i, b in enumerate(blocks) if (int(b["key"][-2:]) + b["seed"]) % 2 == k]
     dealt = sorted(enumerate(blocks), key=lambda ib: (-BUDGETS[ib[1]["n"]], ib[1]["block"]))
     return sorted((ib for j, ib in enumerate(dealt) if j % n == k), key=lambda ib: ib[0])
 
@@ -185,7 +200,7 @@ def prepare(
     folds = _read(calibration)
     chosen = plan(panel_manifest["instances"], folds, seeds=seeds, group=group)
     assert len(chosen) == (8 if group == "n7_v2_pilot" else BLOCKS_PER_SEED) * len(seeds)
-    selected = shard_blocks(chosen, shard)
+    selected = shard_blocks(chosen, shard, group)
     root.mkdir(parents=True, exist_ok=False)
     files = {}
     for p, name in [
@@ -241,7 +256,7 @@ def prepare(
         runs=len(selected) * len(arms),
         shard=shard,
         host=host,
-        level="development screen",
+        level="prospective panel replication" if group == "n7_v2_confirm" else "development screen",
         window_seconds=20 * 3600,
         power_model=panel_manifest["power_model"],
         solver_seconds=sum(len(arms) * BUDGETS[b["n"]] for _, b in selected),
@@ -270,7 +285,7 @@ def validate_inputs(root: Path) -> dict:
     folds = _read(root / "calibration.json")
     records = _read(root / "panel_manifest.json")["instances"]
     chosen = plan(records, folds, seeds=seeds, group=group)
-    expected = {b["block"] for _, b in shard_blocks(chosen, m["shard"])}
+    expected = {b["block"] for _, b in shard_blocks(chosen, m["shard"], group)}
     assert expected == set(m["blocks"]) and len(m["blocks"]) == len(expected)
     for key in m["blocks"]:
         s = _read(root / "specs" / (key + ".json"))
@@ -318,7 +333,7 @@ def main() -> None:
             a.host,
             a.shard,
             a.group or "stage1",
-            _parse_seeds(a.seeds),
+            _parse_seeds(a.seeds or ("31,32" if a.group == "n7_v2_confirm" else None)),
         )
     elif a.action == "validate":
         manifest = validate_inputs(a.root)

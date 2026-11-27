@@ -431,3 +431,28 @@ def test_v2_shards_cover_exact_preselected_blocks(
         assert set(blocks) == {
             f"mx_n{n}_f{f:02}_r01_s24" for n in [100, 200] for f in [1, 4, 7, 10]
         }
+
+
+def test_confirmation_matrix_balances_seeds_within_family_and_size(
+    tmp_path, monkeypatch, exp_batch
+):
+    batch = exp_batch
+    panel, cal, _ = _panel(tmp_path, dict(beta=0.4, kappa_prefill=1.0, kappa_decode=0.25))
+    monkeypatch.setattr(batch.base, "PANEL", digest(panel / "manifest.json"))
+    monkeypatch.setattr(batch.base, "CAL", digest(cal))
+    combined = []
+    for k in range(2):
+        root = tmp_path / f"confirm{k}"
+        batch.prepare(root, panel, cal, "local", f"{k}/2", "n7_v2_confirm", (31, 32))
+        manifest = batch.validate_inputs(root)
+        assert manifest["runs"] == 120 and manifest["solver_seconds"] == 216000
+        assert manifest["arms"] == ["E0_GS4_FIXED_LS", batch.FORMULA_REF, "N7V2_LEDGER_FORMULA"]
+        for n in (100, 200):
+            for family in range(1, 11):
+                keys = [
+                    key for key in manifest["blocks"] if key.startswith(f"mx_n{n}_f{family:02}_")
+                ]
+                assert {key[-3:] for key in keys} == {"s31", "s32"}
+                assert {key[-7:-4] for key in keys} == {"r03", "r04"}
+        combined.extend(manifest["blocks"])
+    assert len(combined) == len(set(combined)) == 80
