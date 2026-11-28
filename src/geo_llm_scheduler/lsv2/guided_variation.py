@@ -239,6 +239,8 @@ class GuidedVariation:
     ordinary_bins: list[PathBin] = field(default_factory=lambda: [PathBin() for _ in range(10)])
     trace: dict[int, tuple[float, float, float]] = field(default_factory=dict)
 
+    attempt_observer: Callable[..., None] | None = None
+
     def __post_init__(self) -> None:
         self.rates = PathRates(self.options.tau_seconds)
         self.t0 = self.timer() if self.options.timed else 0.0
@@ -311,6 +313,36 @@ class GuidedVariation:
         self._observe("o", end - start, gain, added, end - self.t0, True)
         return child
 
+    def native_repair(
+        self,
+        population: list[Candidate],
+        subproblem: int,
+        neighbors: tuple[int, ...],
+        lambdas: tuple[tuple[float, float], ...],
+        gateway: EvaluationGateway,
+        mode: str,
+    ) -> TargetedDestroyRepair:
+        """Build the original GS4 repair after its mode draw, without changing its width."""
+        ideal, top = gateway.ideal, maximum(population)
+        n_jobs = len(gateway.problem.jobs)
+        count = self.options.destroy_count
+        ratio = (
+            TargetedDestroyRepair.destroy_ratio if count is None else min(count, n_jobs) / n_jobs
+        )
+        return TargetedDestroyRepair(
+            mode=mode,
+            weight=lambdas[subproblem] if self.options.direction_aware else NEUTRAL_WEIGHT,
+            scale=(max(top[0] - ideal[0], EPS_NORM), max(top[1] - ideal[1], EPS_NORM)),
+            record_timetable=True,
+            extra_paths=(
+                self.neighbor_paths(population, subproblem, neighbors)
+                if self.options.neighbor_paths
+                else None
+            ),
+            extra_limit=self.options.neighbor_extra,
+            destroy_ratio=ratio,
+        )
+
     # ---------------- the guided slot ----------------
     def __call__(
         self,
@@ -328,31 +360,17 @@ class GuidedVariation:
         start = self.timer() if timed else 0.0
         if streams.stream("F3:route").random() >= self.routing_probability(start - self.t0):
             return None
+        if self.attempt_observer is not None:
+            self.attempt_observer(
+                self, population, subproblem, neighbors, lambdas, gateway, streams, start
+            )
         direction = preference(subproblem, len(population))
         rng = streams.stream("F3:destroy")
         mode = self.mode_for(direction, rng)
         cell = self.cells.setdefault((PREFERENCE_LABELS[direction], mode), Cell())
         cell.attempts += 1
         incumbent = population[subproblem]
-        ideal, top = gateway.ideal, maximum(population)
-        n_jobs = len(gateway.problem.jobs)
-        count = self.options.destroy_count
-        ratio = (
-            TargetedDestroyRepair.destroy_ratio if count is None else min(count, n_jobs) / n_jobs
-        )
-        operator = TargetedDestroyRepair(
-            mode=mode,
-            weight=lambdas[subproblem] if self.options.direction_aware else NEUTRAL_WEIGHT,
-            scale=(max(top[0] - ideal[0], EPS_NORM), max(top[1] - ideal[1], EPS_NORM)),
-            record_timetable=True,
-            extra_paths=(
-                self.neighbor_paths(population, subproblem, neighbors)
-                if self.options.neighbor_paths
-                else None
-            ),
-            extra_limit=self.options.neighbor_extra,
-            destroy_ratio=ratio,
-        )
+        operator = self.native_repair(population, subproblem, neighbors, lambdas, gateway, mode)
         started = perf_counter()
         try:
             batch = operator.propose(gateway.problem, incumbent, 1, self.config, rng)

@@ -430,6 +430,8 @@ def run_arm(
     guided_timer: Callable[[], float] | None = None,
     r1_sink: Callable[[RegionalBlockMixer], None] | None = None,
     gap_sink: Callable[[GapAllocator], None] | None = None,
+    clock: Callable[[], float] | None = None,
+    guided_attempt_observer: Callable[..., None] | None = None,
 ) -> RunResult:
     """Charge initialization, learning, refinement and the terminal sweep to one run.
 
@@ -439,6 +441,9 @@ def run_arm(
     of the guided-variation recorder/controller (tests inject a deterministic clock).
     """
     search = make_search(arm, config, calibration)
+    if clock is not None:
+        assert isinstance(search, MoeadMixin)
+        search.timer = clock
     if search_sink is not None:
         search_sink(search)
     lambdas = weights(config.population)
@@ -461,7 +466,8 @@ def run_arm(
             guided_arm,
             gain_probe=search.last_gain,
             terminal_probe=search.in_terminal,
-            timer=guided_timer or DEFAULT_CLOCK,
+            timer=guided_timer or clock or DEFAULT_CLOCK,
+            attempt_observer=guided_attempt_observer,
         )
         search.guided = guided
     mixer = RegionalBlockMixer(problem, _R1[arm]) if arm in _R1 else None
@@ -486,6 +492,7 @@ def run_arm(
         post_replacement=mixer if mixer is not None else allocator,
         traversal=allocator.order if allocator is not None else None,
         topology=topology,
+        clock=clock,
     )
 
 

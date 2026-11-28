@@ -2465,6 +2465,8 @@ def run_stage0a_arm(
     controller_sink: Callable[[DynamicConfigController], None] | None = None,
     probe: bool = False,
     stop_at_last_checkpoint: bool = False,
+    initialization_override: str | None = None,
+    guided_attempt_observer: Callable[..., None] | None = None,
 ) -> RunResult:
     """Execute any declared Stage 0A arm locally under unified ``LS-S1``/``Q1`` boundaries."""
     if arm not in STAGE0A_ARMS:
@@ -2608,6 +2610,7 @@ def run_stage0a_arm(
         timer=guid_clk,
     )
     search.guided = guided  # type: ignore[attr-defined]
+    guided.attempt_observer = guided_attempt_observer
     study = StudyPolicy("BILL_PERMUTED", 1.0)
     controller = DynamicConfigController(
         policy,
@@ -2630,7 +2633,14 @@ def run_stage0a_arm(
     search.on_terminal_enter = controller.on_terminal_enter
     if controller_sink is not None:
         controller_sink(controller)
-    factory = v4_initializer(problem, base_config, init_spec, evidence)
+    init_recipe = (
+        replace(init_spec, initialization="current_bill4")
+        if initialization_override == "current_bill4"
+        else init_spec
+    )
+    if initialization_override not in (None, "current_bill4"):
+        raise ValueError("Unknown research initialization override")
+    factory = v4_initializer(problem, base_config, init_recipe, evidence)
 
     def initialize(gateway: EvaluationGateway, streams: RNGManager) -> list[Candidate]:
         controller.bind_streams(streams)

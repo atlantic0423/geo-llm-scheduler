@@ -13,7 +13,7 @@ starts are never later than the timetable, so decoded Flow cannot exceed it.
 from __future__ import annotations
 
 import random
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 
 from geo_llm_scheduler.config import Config
@@ -123,6 +123,12 @@ class TargetedDestroyRepair:
     extra_paths: Callable[[int], Sequence[tuple[int, int]]] | None = None
     extra_limit: int = 2
     record_timetable: bool = False
+    record_timetable_schedule: bool = False
+    targets: tuple[int, ...] | None = None
+    bounded_paths: bool = False
+    preferred_paths: Mapping[int, tuple[int, int]] | None = None
+    preferred_p_start: Mapping[int, float] | None = None
+    damage: Callable[[int, int, int, float, float], float] | None = None
 
     def _slots(
         self, cal: ResourceCalendar, machine: int, operation: int, est: float
@@ -175,9 +181,15 @@ class TargetedDestroyRepair:
     ) -> ProposalBatch:
         """Return up to ``budget`` distinct structural proposals from one frozen incumbent."""
         n = len(problem.jobs)
-        scores = job_scores(problem, incumbent, self.mode)
+        scores = job_scores(problem, incumbent, self.mode) if self.targets is None else [0.0] * n
         d = min(n, max(self.min_destroy, round(self.destroy_ratio * n)))
         d_rand = max(0, min(d - 1, round(self.random_share * d)))
+        if self.targets is not None and (
+            not 2 <= len(self.targets) <= 4
+            or len(set(self.targets)) != len(self.targets)
+            or any(not 0 <= j < n for j in self.targets)
+        ):
+            raise ValueError("Invalid specialist destroy targets")
         ranked = sorted(range(n), key=lambda j: -scores[j])
         fs, bs = self.scale or incumbent.evaluation.objectives
         fs, bs = max(fs, 1e-12), max(bs, 1e-12)
@@ -187,7 +199,11 @@ class TargetedDestroyRepair:
         for _ in range(max(1, budget)):
             core = ranked[: d - d_rand]
             rest = ranked[d - d_rand :]
-            removed = core + (rng.sample(rest, d_rand) if d_rand and rest else [])
+            removed = (
+                core + (rng.sample(rest, d_rand) if d_rand and rest else [])
+                if self.targets is None
+                else list(self.targets)
+            )
             removed_ops = {o for j in removed for o in (2 * j, 2 * j + 1)}
             ms = list(incumbent.genotype.ms)
             starts = [
@@ -198,7 +214,9 @@ class TargetedDestroyRepair:
                 if t >= 0:
                     cal.commit(ms[o], o, t)
             profile = PowerProfile(problem, ms, starts)
-            order = sorted(removed, key=lambda j: -scores[j])
+            order = (
+                removed if self.targets is not None else sorted(removed, key=lambda j: -scores[j])
+            )
             # Per-machine load in calendar (operation-index) order; only the two
             # machines touched by a placement are re-summed, in the same order.
             load = [_machine_load(problem, items) for items in cal.items]
@@ -223,10 +241,32 @@ class TargetedDestroyRepair:
                             chosen.append(pd)
                 if self.extra_paths is not None:
                     self.add_extra(j, options, chosen)
+                if self.bounded_paths:
+                    preferred = (self.preferred_paths or {}).get(j)
+                    if preferred is not None and preferred not in options:
+                        raise ValueError("Invalid bounded repair path")
+                    chosen = list(
+                        dict.fromkeys(
+                            path for path in (current, preferred, *chosen) if path is not None
+                        )
+                    )[: self.paths_k]
+                    if self.preferred_paths is not None and preferred is None:
+                        # Specialists keep all destroyed Jobs inside their own Region.
+                        chosen = [current]
                 pP, pD = problem.profile(P).duration, problem.profile(D).duration
                 evaluated = []
                 for mp, md in chosen:
-                    for tp in self._slots(cal, mp, P, job.release):
+                    starts_p = self._slots(cal, mp, P, job.release)
+                    suggested = (self.preferred_p_start or {}).get(j)
+                    if (
+                        suggested is not None
+                        and (mp, md) == (self.preferred_paths or {}).get(j)
+                        and suggested >= job.release
+                        and suggested not in starts_p
+                        and calendar_fits(cal, mp, P, suggested, cal.items[mp])
+                    ):
+                        starts_p = starts_p[: self.slots_k - 1] + [suggested]
+                    for tp in starts_p:
                         est_d = tp + pP + job.kv_delay * (mp != md)
                         temp = (P, tp, tp + pP) if md == mp else None
                         try:
@@ -245,6 +285,8 @@ class TargetedDestroyRepair:
                             bill = extension + longer.delta_for(changes)
                         else:
                             bill = profile.delta_for(changes)
+                        if self.damage is not None:
+                            flow += self.damage(j, mp, md, tp, td)
                         score = max(wf * flow / fs, wb * bill / bs)
                         evaluated.append((score, bill, flow, mp, md, tp, td))
                 if not evaluated:
@@ -279,11 +321,29 @@ class TargetedDestroyRepair:
                         for k, job in enumerate(problem.jobs)
                     )
                     batch.instrumentation.setdefault("timetable", []).append(
-                        dict(flow=flow, bill=profile.bill())
+                        dict(
+                            flow=flow,
+                            bill=profile.bill(),
+                            **(
+                                {
+                                    "starts": tuple(starts),
+                                    "tou": profile.tou,
+                                    "demand": profile.demand(),
+                                    "active_union": sum(
+                                        b - a for union in profile.unions for a, b in union
+                                    ),
+                                }
+                                if self.record_timetable_schedule
+                                else {}
+                            ),
+                        )
                     )
             batch.attempts += 1
         batch.diagnostics = dict(
-            mode=self.mode, destroyed=d, random=d_rand, proposals=len(batch.proposals)
+            mode=self.mode,
+            destroyed=len(self.targets) if self.targets is not None else d,
+            random=0 if self.targets is not None else d_rand,
+            proposals=len(batch.proposals),
         )
         return batch
 
