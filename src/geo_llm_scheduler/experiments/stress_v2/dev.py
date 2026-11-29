@@ -160,6 +160,18 @@ def build(f: int, n: int) -> tuple[ProblemInstance, dict[str, Plan], dict]:
                     (x.release, x.release + x.prefill.duration + (x.kv_delay if split else 0))
                 )
             raw[f"signature_{mask}"] = (ms, starts)
+        # Fix both anchors on A and the first complementary pair on B.
+        # Only the timing of the second background job differs across the pair.
+        for label, prefill_start in (
+            ("valley_concentrated", 4 * W + 2 * jobs[2].prefill.duration),
+            ("valley_dispersed", 6 * W),
+        ):
+            base_ms, base_starts = raw["signature_0"]
+            ms, starts = base_ms.copy(), base_starts.copy()
+            for j, ps in ((2, 4 * W), (3, prefill_start)):
+                ms[2 * j : 2 * j + 2] = [1, 2]
+                starts[2 * j : 2 * j + 2] = [ps, ps + jobs[j].prefill.duration + jobs[j].kv_delay]
+            raw[label] = (ms, starts)
     horizon = (
         max(x.release for x in jobs)
         + sum(x.prefill.duration + x.decode.duration + x.kv_delay for x in jobs)
@@ -243,6 +255,9 @@ def build(f: int, n: int) -> tuple[ProblemInstance, dict[str, Plan], dict]:
                 Genotype((*pair, *([0] * (2 * n - 2))), os),
                 Schedule((ps, ds, 0, blocker.prefill.duration, *rest)),
             )
+        route, timing = plans["colocated"]
+        latest = (cd - target.prefill.duration, *timing.starts[1:])
+        plans["latest_same_decode"] = (route, Schedule(latest))
     if f in (7, 8):
         ms = []
         starts = []

@@ -50,6 +50,10 @@ def test_dev_grid(family: int, size: int) -> None:
     proof = mechanism(family, p, books)
     a, b = list(plans)[:2]
     assert max(reconcile(p, *plans[a], *plans[b])["max_abs_errors"].values()) < 1e-8
+    if family in (3, 4):
+        assert (proof["fixed_decode_right_shift_s"] > 0) == (family == 3)
+    if family in (9, 10):
+        assert min(proof["valley_conflict"][k] for k in ("tou_saving", "extra_demand")) > 0
     if family == 8:
         assert 0.095 < audit["tail_job_work_share"] < 0.105
     if family == 9:

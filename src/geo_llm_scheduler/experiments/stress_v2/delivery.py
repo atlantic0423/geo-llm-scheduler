@@ -49,6 +49,7 @@ REVISIONS = (
     "F5/F6: randomized P/D split of each integral-duration dense cohort member using its declared input seed. Arrival, total work, calibrated rate and window physical witness unaffected. G3 receipts for earlier input hashes are kept separately.",
     "F2/F7/F8: use 3W*(N/50) service capacity observation for their fixed machine pools. F8 originally used a 300s tail at every size; this overrepresented the tail at N=50. Set tail work to 1/9 of background work (10% of the total) in all three recipes.",
     "F9/F10: the 4W diagnostic interval ended immediately before the cheap valley. Extended the reported observation to 16W; unchanged physical input. No failed exclusion or seed replacement.",
+    "Added explicit paired timings on the same F9/F10 inputs: packing the same two B jobs into the cheap window reduces TOU but raises demand. F3/F4 also include the latest feasible Prefill with the target Decode held fixed.",
 )
 
 
@@ -379,6 +380,8 @@ def summarize(root: Path) -> dict:
         "F9 以两项长操作任务的四种区域签名穷尽其余可能。每项独占任务每阶段 1800 秒，至少覆盖完整需量窗；活动能量至少 1 kWh/任务。以最低电价、必须付出的峰费与各任务关键路径下界排除其他签名，背景工作可自由改派或重排。每档三个上界矩形的允许签名集合互斥。",
         "",
         "F10 全 A 见证恰达全批算力工作量下界，且区域 A 的单台混合机达到 1 kW。单迁至 B 后 A 仍留至少一个长任务；B 的单阶段连续区间给出 min(1,工时/1800) 的峰均值下界。各档枚举所有 50/100/200 个合法单迁，允许任意重排。联合搬前两个任务确实降费。以上只认证声明的跨区邻域。",
+        "",
+        "F9/F10 的额外两套时序固定全部路由与批末，仅移动 B 区一个背景作业；窄谷集中时 TOU 降低、需量费上升。各证书的 valley_conflict 给出两项实测积分差。F3/F4 的 fixed_decode_right_shift_s 为保持同一 Decode 时刻的实际 Prefill 右移量。",
         "",
         "## 初始化工程门禁",
         "",

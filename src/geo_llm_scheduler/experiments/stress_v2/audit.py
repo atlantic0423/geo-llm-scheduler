@@ -267,7 +267,20 @@ def exclusion(f: int, p: ProblemInstance, b: dict) -> dict:
 def mechanism(f: int, p: ProblemInstance, books: dict) -> dict:
     """Check the directional claim of each standard family against its physical witnesses."""
     if f >= 9:
-        return exclusion(f, p, books)
+        proof = exclusion(f, p, books)
+        concentrated = books["valley_concentrated"]
+        dispersed = books["valley_dispersed"]
+        assert concentrated["horizon"] == dispersed["horizon"]
+        # The two schedules preserve B machine busy durations. Packing the
+        # same area into the cheap window increases its mean power.
+        assert concentrated["tou"] < dispersed["tou"]
+        assert concentrated["demand"][1] > dispersed["demand"][1]
+        proof["valley_conflict"] = dict(
+            tou_saving=dispersed["tou"] - concentrated["tou"],
+            extra_demand=concentrated["demand"][1] - dispersed["demand"][1],
+            region=1,
+        )
+        return proof
     names = list(books)
     a, b = [books[k] for k in names[:2]]
     if f == 1:
@@ -313,7 +326,11 @@ def mechanism(f: int, p: ProblemInstance, books: dict) -> dict:
                 kv=j.kv_delay if key == "separated" else 0,
                 end=start[1] + j.decode.duration,
             )
+        shift = books["latest_same_decode"]["starts"][0] - books["colocated"]["starts"][0]
+        assert shift > 0 if f == 3 else shift == 0
+        assert books["latest_same_decode"]["flow"] == books["colocated"]["flow"]
         return dict(
+            fixed_decode_right_shift_s=shift,
             slack_max=max(sl),
             slack_median=median(sl),
             zero_slack=sum(v == 0 for v in sl),
