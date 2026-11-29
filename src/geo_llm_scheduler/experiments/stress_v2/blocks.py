@@ -38,8 +38,11 @@ def _rates(f: int) -> tuple[Region, Region]:
     return regions[0], regions[1]
 
 
-def block_instance(f: int, n: int, rng: Random) -> tuple[ProblemInstance, dict, list[int]]:
+def block_instance(
+    f: int, n: int, rng: Random, arrivals: Random | None = None
+) -> tuple[ProblemInstance, dict, list[int]]:
     """Construct fixed-horizon loads, paired on mixed A or phase-specific B machines."""
+    wave = rng if arrivals is None else arrivals
     lanes = n // 50
     machines = tuple(
         ServingInstance(
@@ -57,8 +60,8 @@ def block_instance(f: int, n: int, rng: Random) -> tuple[ProblemInstance, dict, 
     core = []
     for block in range(5):
         t = 3 * W * block
-        width = rng.choice((350, 360, 370))
-        part = rng.choice((255, 265, 275))
+        width = wave.choice((350, 360, 370))
+        part = wave.choice((255, 265, 275))
         durations = (width, W - width, width, part, W - width - part)
         for slot, length in enumerate(durations):
             for lane in range(lanes):

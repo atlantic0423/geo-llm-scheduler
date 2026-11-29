@@ -37,16 +37,19 @@ SEEDS = (29101, 29102, 29103)
 Plan = tuple[Genotype, Schedule]
 
 
-def build(f: int, n: int) -> tuple[ProblemInstance, dict[str, Plan], dict]:
+def build(
+    f: int, n: int, *, task_seed: int | None = None, arrival_seed: int | None = None
+) -> tuple[ProblemInstance, dict[str, Plan], dict]:
     """Return the unique predeclared Dev input, complete witnesses and recipe coordinates."""
     if not 1 <= f <= 10 or n not in (50, 100, 200):
         raise ValueError("Dev grid only")
     size = (50, 100, 200).index(n)
     count = REGIONS[f - 1][size]
-    seed = 2026112900 + n * 100 + f
+    seed = 2026112900 + n * 100 + f if task_seed is None else task_seed
     rng = Random(seed)
+    arrivals = Random(arrival_seed) if arrival_seed is not None else None
     if f >= 9:
-        p, plans, core = block_instance(f, n, rng)
+        p, plans, core = block_instance(f, n, rng, arrivals)
         return (
             p,
             plans,
@@ -122,7 +125,12 @@ def build(f: int, n: int) -> tuple[ProblemInstance, dict[str, Plan], dict]:
         lane_load = [0.0] * len(machines)
         for i, x in enumerate(jobs):
             lane_load[(i // 2) % len(machines)] += x.prefill.duration + x.decode.duration
-        job(100, 90, r=max(lane_load) + 120, kv=45)
+        job(
+            100,
+            90,
+            r=max(lane_load) + (120 if arrivals is None else arrivals.randrange(120, 181)),
+            kv=45,
+        )
     if f in (3, 4):
         observations = 9000
         for j in range(n):
