@@ -259,6 +259,7 @@ def summarize(root: Path) -> dict:
                     paths=proof.get("legal_moves"),
                     jobs=proof.get("moves"),
                     joint_gain=proof.get("joint_bill_gain"),
+                    compact_gain=proof.get("compact_joint_bill_gain"),
                     min_bill_margin=min(
                         (r["bill_margin"] for r in proof["rows"] if "bill_margin" in r),
                         default=None,

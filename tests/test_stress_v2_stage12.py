@@ -69,6 +69,8 @@ def test_dev_grid(family: int, size: int) -> None:
         assert {row["job"] for row in proof["rows"]} == set(range(size))
         assert all(row["bill_margin"] > 0 and row["flow_margin"] >= 0 for row in proof["rows"])
         assert proof["joint_bill_gain"] > 0
+        assert len(proof["compact_joint_jobs"]) == 12
+        assert proof["compact_joint_bill_gain"] > 0
         assert proof["max_single_q"] < proof["uniform_D"] < proof["block_sum_q"]
         assert proof["legal_moves"] == size * (size // 50) ** 2
 

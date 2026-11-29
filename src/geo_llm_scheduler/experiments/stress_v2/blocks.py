@@ -96,6 +96,17 @@ def block_instance(f: int, n: int, rng: Random) -> tuple[ProblemInstance, dict, 
     plan("source", set(), {})
     plan("joint", set(core), {})
     plan("receiver", set(range(n)), {})
+    if f == 10:
+        # Six complementary pairs move through one B lane. Distinct P/D
+        # windows bound the incremental peak without a longer batch horizon.
+        shared_peak_jobs = [i for i in core if (i // 2) % lanes == 0][:12]
+        source, timing = plans["source"]
+        ms, starts = list(source.ms), list(timing.starts)
+        for slot, i in enumerate(shared_peak_jobs):
+            window = 2 * (slot // 2)
+            ms[2 * i : 2 * i + 2] = [lanes, 2 * lanes]
+            starts[2 * i : 2 * i + 2] = [window * W, (window + 1) * W]
+        plans["shared_peak_12"] = (Genotype(tuple(ms), os), Schedule(tuple(starts)))
     # Take two entire complementary pairs. In the first plan the pairs use
     # different parts of the same cheap window, in the second only one does.
     first = [0, 1]
@@ -263,12 +274,21 @@ def exclusion(f: int, p: ProblemInstance, books: dict) -> dict:
         assert gain > 0
         threshold = min(r["entry_plus_tail_lower"] for r in rows)
         max_saving = max(r["source_saving_upper"] for r in rows)
-        block_saving = sum(rows[i]["source_saving_upper"] for i in core)
+        compact = books["shared_peak_12"]
+        compact_ids = [i for i in core if machines[compact["genotype"]["ms"][2 * i]].region == 1]
+        assert len(compact_ids) == 12
+        assert compact["horizon"] == books["source"]["horizon"]
+        assert compact["demand"][1] > books["source"]["demand"][1]
+        compact_gain = base - compact["bill"]
+        assert compact_gain > 0
+        block_saving = sum(rows[i]["source_saving_upper"] for i in compact_ids)
         assert max_saving < threshold < block_saving
         proof.update(
             uniform_D=threshold,
             max_single_q=max_saving,
             block_sum_q=block_saving,
+            compact_joint_jobs=compact_ids,
+            compact_joint_bill_gain=compact_gain,
             rows=rows,
             moves=n,
             legal_moves=sum(x["to_paths"] for x in rows),
