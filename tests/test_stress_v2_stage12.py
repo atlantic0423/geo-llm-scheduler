@@ -1,10 +1,12 @@
 """Stage 1/2 contract, physical-certificate and delivery regressions."""
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
+from geo_llm_scheduler.experiments.stress_v2.anti_toy import check_grid, inspect_input
 from geo_llm_scheduler.experiments.stress_v2.audit import exclusion, features, mechanism
 from geo_llm_scheduler.experiments.stress_v2.contracts import contracts
 from geo_llm_scheduler.experiments.stress_v2.delivery import generate, summarize
@@ -38,7 +40,7 @@ def test_contracts(tmp_path: Path) -> None:
 def test_dev_grid(family: int, size: int) -> None:
     p, plans, params = build(family, size)
     assert (p, plans, params) == build(family, size)
-    assert len(p.jobs) == size and len(p.regions) == REGIONS[family - 1]
+    assert len(p.jobs) == size and len(p.regions) == REGIONS[family - 1][(50, 100, 200).index(size)]
     assert all(reg.demand_rate > 0 for reg in p.regions)
     assert p.power_model.legacy
     assert len({(m.vram, m.idle_kw, m.active_kw) for m in p.instances}) == 1
@@ -54,18 +56,21 @@ def test_dev_grid(family: int, size: int) -> None:
         assert (proof["fixed_decode_right_shift_s"] > 0) == (family == 3)
     if family in (9, 10):
         assert min(proof["valley_conflict"][k] for k in ("tou_saving", "extra_demand")) > 0
-    if family == 8:
-        assert 0.095 < audit["tail_job_work_share"] < 0.105
+    row = inspect_input(p, params, books[a], proof)
+    assert row["status"] == "PASS"
     if family == 9:
-        pairs = {(row["target"], row["alternative"]) for row in proof["rows"]}
-        assert pairs == {(i, j) for i in (0, 1, 3) for j in range(4) if i != j}
-        bad = {**books, "signature_0": {**books["signature_0"], "flow": 1e8, "bill": 1e8}}
+        bounds = [r["weighted_migration_interval"] for r in proof["rows"]]
+        assert bounds[0][1] < bounds[1][0] <= bounds[1][1] < bounds[2][0]
+        assert min(proof["signature_distances"]) >= 0.25
+        bad = {**books, "joint": {**books["joint"], "flow": 1e8, "bill": 1e8}}
         with pytest.raises(AssertionError):
             exclusion(9, p, bad)
     if family == 10:
         assert {row["job"] for row in proof["rows"]} == set(range(size))
         assert all(row["bill_margin"] > 0 and row["flow_margin"] >= 0 for row in proof["rows"])
         assert proof["joint_bill_gain"] > 0
+        assert proof["max_single_q"] < proof["uniform_D"] < proof["block_sum_q"]
+        assert proof["legal_moves"] == size * (size // 50) ** 2
 
 
 @pytest.mark.parametrize("arm", ARMS)
@@ -91,3 +96,28 @@ def test_delivery_detects_missing_runs_and_changed_input(tmp_path: Path) -> None
     (tmp_path / m["dev"][0]["path"]).write_text("{}", encoding="utf8")
     with pytest.raises(AssertionError):
         summarize(tmp_path)
+
+
+def test_anti_toy_rejects_tariff_and_scale_regression(tmp_path: Path) -> None:
+    p, plans, params = build(5, 50)
+    g, s = next(iter(plans.values()))
+    book = witness(p, g, s)
+    flat = replace(
+        p,
+        regions=tuple(
+            replace(r, tariffs=tuple(replace(t, price=1) for t in r.tariffs)) for r in p.regions
+        ),
+    )
+    assert not inspect_input(flat, params, book, {})["checks"]["tou"]
+    manifest = generate(tmp_path)
+    rows = [d["anti_toy"].copy() for d in manifest["dev"]]
+    assert check_grid(rows)["status"] == "PASS"
+    rows[2]["M"] = rows[1]["M"]
+    assert check_grid(rows)["status"] == "FAIL"
+    rows[2]["M"] += 1
+    rows[2]["median_work"] /= 4
+    assert check_grid(rows)["status"] == "FAIL"
+    signed = tmp_path / "contract_28/K1_1.json"
+    signed.write_bytes(signed.read_bytes() + b" ")
+    with pytest.raises(AssertionError, match="Stage 1"):
+        generate(tmp_path)

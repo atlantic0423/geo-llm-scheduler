@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import subprocess
 from pathlib import Path
 from statistics import median
 
-from geo_llm_scheduler.io.loaders import save_instance
+from geo_llm_scheduler.io.loaders import load_instance, save_instance
 from geo_llm_scheduler.io.validation import validate_problem
 
+from .anti_toy import check_grid, inspect_input
 from .audit import features, mechanism
 from .contracts import contracts
 from .dev import CAPS, REGIONS, SEEDS, build
@@ -31,26 +33,36 @@ NAMES = (
     "单迁陷阱",
 )
 RECIPES = (
-    "20% exclusive roadblocks, 8 times the stage duration of 1/8-capacity short operations; one release wave",
-    "80% complementary equal-duration partners, .85/.15 normalized resources; frozen late horizon task",
-    "10% long D, 4050/4500/4950s; 12:1 duration ratio; narrow D pool",
-    "10% long P, 4050/4500/4950s; 12:1 duration ratio; narrow P pool",
-    "two 900s dense cohorts, single peak; receiver shifts 450s; fixed tail releases 2050/2400",
-    "two 1080s cohorts, valley lasts 900s; positive target demand rate 1.4 times analytic break-even",
-    "20:1 falling price at 600s; frozen-D shift and voluntary whole-batch delay",
-    "idle/active=.60; final controllable completion differs by 450s; one unused region",
-    "two long exclusive gates; complementary background and mixed vs split routing; B valley [3600,4500)",
-    "two long exclusive gates and complementary cohorts on A; B entry fee 3, 900s narrow valley",
+    "20% exclusive roadblocks and affordable concurrent shorts; Hb=1600s.",
+    "80% orthogonal pairs, distributed lanes, fixed final release computed from serial lane work.",
+    "10% long Decode jobs, narrow D pool, 12:1 long-stage ratio, fixed Hb=9000s.",
+    "10% long Prefill jobs, narrow P pool, 12:1 long-stage ratio, fixed Hb=9000s.",
+    "Complementary pairs in the source region produce one isolated 900s peak; fixed background schedules.",
+    "The same 900s cohort placement crosses the source valley; positive demand rate 1.4 times break-even.",
+    "Staggered regional downward cliffs; compare Prefill timing with fixed Decode and whole-batch delay.",
+    "60% idle/active power; an idle region and 450s removable batch tail under geographic TOU.",
+    "40% receiver block; continuous work-share and critical-path bounds exclude intersections of three rectangles.",
+    "40% joint migration; per-job two-resource savings bound vs the receiver peak or extended idle horizon.",
 )
 REVISIONS = (
-    "K7: set both long gate jobs to exclusive compute. This makes the energy lower bound valid under arbitrary retiming; all specified exact coordinates are unchanged.",
-    "F3/F4: original service observation 5W*(N/50) gave F3(100) 1.505 and F4(50,100) 1.529/1.527. Changed all sizes to 5.3W*(N/50), with unchanged job JSON. Dedicated alternative-route and frozen-blocker timing witnesses strengthened for all sizes.",
-    "F5: rate 1.0 produced a concentrated witness demand share above .75 (~.76). Used .8 at all sizes; same seed and same work.",
-    "F5/F6: randomized P/D split of each integral-duration dense cohort member using its declared input seed. Arrival, total work, calibrated rate and window physical witness unaffected. G3 receipts for earlier input hashes are kept separately.",
-    "F2/F7/F8: use 3W*(N/50) service capacity observation for their fixed machine pools. F8 originally used a 300s tail at every size; this overrepresented the tail at N=50. Set tail work to 1/9 of background work (10% of the total) in all three recipes.",
-    "F9/F10: the 4W diagnostic interval ended immediately before the cheap valley. Extended the reported observation to 16W; unchanged physical input. No failed exclusion or seed replacement.",
-    "Added explicit paired timings on the same F9/F10 inputs: packing the same two B jobs into the cheap window reduces TOU but raises demand. F3/F4 also include the latest feasible Prefill with the target Decode held fixed.",
+    "Prior Dev release dc05a37 was rejected. Its zero idle, constant tariffs and shrinking/dust jobs remain documented in the archived release.",
+    "F02 fixed the final release to the serial lane completion plus 120s after N=200 failed the equal-horizon witness.",
+    "F05 lowered all target-family demand multipliers from .95 to .55 after the original 50-task witness exceeded the .75 demand-share ceiling.",
+    "F02/F07/F08 originally grew 6/8/12 machines, causing nearly doubled load. Recalibrated to 3/6/12 with fixed 3600s; F05/F06 now use 4/8/14 machines and fixed 2700s. Inputs with matching SHA256 retain their genuine initialization receipts.",
+    "F09/F10 raised idle from the preliminary .005 to .12. The revised singleton proof covers final partial windows through an explicit tail-energy term.",
 )
+ACCEPTED_STAGE1 = "ff12350a3c806fd7d8296ce7e152b7c652d4c5d0ff07781439283598edd052b7"
+
+
+def _stage1(root: Path) -> None:
+    folder = root / "contract_28"
+    receipt = folder / "receipts" / "verification.json"
+    if not list(folder.rglob("*.json")):
+        dump(receipt, contracts(root))
+    h = hashlib.sha256()
+    for path in sorted(folder.rglob("*.json")):
+        h.update(path.relative_to(folder).as_posix().encode() + bytes([0]) + path.read_bytes())
+    assert h.hexdigest() == ACCEPTED_STAGE1, "Signed Stage 1 inputs or ledger changed"
 
 
 def _source() -> str:
@@ -63,9 +75,8 @@ def generate(root: Path) -> dict:
     """Produce only the 58 authorized inputs, reference ledgers and hash manifest."""
     for name in ("dev_30", "certificates", "contract_28"):
         (root / name).mkdir(parents=True, exist_ok=True)
-    contract = contracts(root)
-    (root / "contract_28" / "receipts").mkdir(exist_ok=True)
-    dump(root / "contract_28" / "receipts" / "verification.json", contract)
+    _stage1(root)
+    anti_rows = []
     rows: list[dict] = []
     for f in range(1, 11):
         for n in (50, 100, 200):
@@ -81,6 +92,7 @@ def generate(root: Path) -> dict:
             staged = path.with_suffix(".tmp")
             save_instance(p, staged)
             staged.replace(path)
+            p = load_instance(path)
             books = {k: witness(p, g, s) for k, (g, s) in plans.items()}
             evidence = mechanism(f, p, books)
             first, second = list(plans)[:2]
@@ -88,6 +100,8 @@ def generate(root: Path) -> dict:
             g2, s2 = plans[second]
             movement = reconcile(p, g, s, g2, s2)
             check = features(p, params, books[first])
+            audit_row = inspect_input(p, params, books[first], evidence)
+            anti_rows.append(audit_row)
             ops = sum(p.profile(o).duration for o in range(2 * n))
             params.update(
                 recipe=RECIPES[f - 1],
@@ -97,7 +111,7 @@ def generate(root: Path) -> dict:
                 total_processing_seconds=ops,
                 first_witness=first,
                 input_sha256=digest(path),
-                template_revision=2,
+                template_revision=3,
             )
             cert = root / "certificates" / f"{key}.json"
             dump(
@@ -122,10 +136,14 @@ def generate(root: Path) -> dict:
                     sha256=digest(path),
                     params=params,
                     metrics=check,
+                    anti_toy=audit_row,
                     certificate="certificates/" + cert.name,
                     certificate_sha256=digest(cert),
                 )
             )
+    gate4 = check_grid(anti_rows)
+    dump(root / "G4_ANTI_TOY.json", gate4)
+    assert gate4["status"] == "PASS", gate4["scale_checks"]
     drift = {}
     for f in range(1, 11):
         cells = [x for x in rows if x["params"]["family"] == f]
@@ -189,6 +207,8 @@ def generate(root: Path) -> dict:
             individual_fraction_cap=0.25,
         ),
         revisions=REVISIONS,
+        accepted_stage1=ACCEPTED_STAGE1,
+        G4_sha256=digest(root / "G4_ANTI_TOY.json"),
         inputs=inputs,
         dev=rows,
         drift=drift,
@@ -210,6 +230,9 @@ def summarize(root: Path) -> dict:
     failures = []
     error_max: dict[str, float] = {}
     assert len(contract) == 28 and all(v["status"] == "PASS" for v in contract.values())
+    _stage1(root)
+    assert digest(root / "G4_ANTI_TOY.json") == m["G4_sha256"]
+    gate4 = json.loads((root / "G4_ANTI_TOY.json").read_bytes())
     proof_table = []
     for name, case in contract.items():
         if name.startswith("K6"):
@@ -224,14 +247,20 @@ def summarize(root: Path) -> dict:
                 dict(
                     key=x["key"],
                     result=proof["result"],
-                    rows=len(proof["rows"]),
-                    joint_bill_gain=proof.get("joint_bill_gain"),
-                    strict_bill_margin_min=min(
-                        (r["bill_margin"] for r in proof["rows"] if r["bill_margin"] > 0),
-                        default=None,
-                    ),
-                    strict_flow_margin_min=min(
-                        (r["flow_margin"] for r in proof["rows"] if r["flow_margin"] > 0),
+                    core=proof["core_fraction"],
+                    gaps=proof.get("interval_gaps"),
+                    distances=proof.get("signature_distances"),
+                    bounds=[r["weighted_migration_interval"] for r in proof["rows"]]
+                    if "interval_gaps" in proof
+                    else None,
+                    max_q=proof.get("max_single_q"),
+                    D=proof.get("uniform_D"),
+                    sum_q=proof.get("block_sum_q"),
+                    paths=proof.get("legal_moves"),
+                    jobs=proof.get("moves"),
+                    joint_gain=proof.get("joint_bill_gain"),
+                    min_bill_margin=min(
+                        (r["bill_margin"] for r in proof["rows"] if "bill_margin" in r),
                         default=None,
                     ),
                 )
@@ -312,121 +341,15 @@ def summarize(root: Path) -> dict:
         G3=dict(
             status=g3, failed_or_stale=failures, groups=stats, maximum_incremental_errors=error_max
         ),
+        G4_ANTI_TOY=gate4,
         quality=quality,
         contracts={k: v["status"] for k, v in contract.items()},
         strict_certificates=proof_table,
     )
     dump(root / "gate_report.json", report)
-    lines = [
-        "# Stage 1/2 本地工程验收",
-        "",
-        f"源码 `{m['source_commit']}`，基线 `514c543`。28 个契约输入、30 个 Dev。G1 通过并保留已知差异，G2 通过，G3 "
-        + g3
-        + "。",
-        "",
-        "G1 的 K3_3 在 100 kW 附近相差 5e-8 kW。exact 接受相对容差 1e-7，A8 只用绝对阈值 1e-9。建议另行决定是否统一。K6 为实现扩展，主表使用统一显存与功率。",
-        "",
-        "## 契约结果",
-        "",
-        "|组|通过|核验项|",
-        "|---|---:|---|",
-        "|K1|4/4|单操作显存严格资格，跨区域的两个半路径拒绝于输入检查|",
-        "|K2|4/4|计算、显存累计，容差内外与半开端点。逐操作参考与索引日历一致|",
-        "|K3|4/4|逐窗真值、A8 实际原峰集与移时后严格降峰|",
-        "|K4|4/4|1799、1800、1801、1830 秒尾窗，全闲机器及区域|",
-        "|K5|4/4|零 KV、零需量、零 TOU、实际覆盖短一秒|",
-        "|K6|4/4|改派与改时后的异构积分及空闲区域尾费|",
-        "|K7|4/4|四签名下界及可达坐标、强制分机、右移零收益|",
-        "",
-        "G2 的 K1_3 设置单操作显存 16+1e-10 GB，资格过滤拒绝，累计日历接受这个容差内用量。主表单操作严格满足容量；K2_4 的已合格操作按累计容差判定。详细拒绝层和改动后的指定时序见契约回执。",
-        "",
-        "## 开发实例与尺度漂移",
-        "",
-        "下表分别给出全池、P 阶段、D 阶段的双维负荷最大值；完整双维指标、每任务资格和跨规模极差见 manifest。Complement 为确定性不重复互补匹配的可实现静态重叠秒占比，未强加释放与前序。",
-        "",
-        "|族/规模|区域/机器|全池|P|D|平均路径|互补占比|需量占比|见证|",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---|",
-    ]
-    for x in m["dev"]:
-        p = x["params"]
-        v = x["metrics"]
-        r = v["rho"]
-        lines.append(
-            f"|{x['key']}|{p['region_count']}/{v['machines']}|{max(r['all']['compute'], r['all']['vram']):.3f}|{max(r['P']['stage_compute'], r['P']['stage_vram']):.3f}|{max(r['D']['stage_compute'], r['D']['stage_vram']):.3f}|{v['limits_actual'][2]:g}|{v['complement_share']:.3f}|{v['demand_share']:.3f}|{'严格排除 PASS' if p['family'] >= 9 else 'PASS'}|"
-        )
-    lines += [
-        "",
-        "F1 以瓶颈全池、F3 以 D 池、F4 以 P 池判定目标档。F2 尾锚固定批末，F5/F6 的峰压是目标区局部工作量。F2/F7/F8 的机器数固定，容量观察期与 N 同比例延长。观察期只用于工作量紧度分母，电价和实际见证的计费始终按物理时间计算。",
-        "",
-        "## 跨规模物理指标与家族区分",
-        "",
-        "|族|全池算力紧度极差|全池显存紧度极差|P/D 总工时比范围|单任务独占操作占比范围|平均路径数范围|",
-        "|---|---:|---:|---:|---:|---:|",
-    ]
-    for family, group in m["drift"].items():
-        values = list(group["by_size"].values())
-        spread = group["absolute_spread"]
-        ranges = [
-            f"{min(v[k] for v in values):.3g}–{max(v[k] for v in values):.3g}"
-            for k in ("duration_p_to_d", "exclusive", "paths")
-        ]
-        lines.append(
-            f"|{family}|{spread['all_c']:.3g}|{spread['all_v']:.3g}|" + "|".join(ranges) + "|"
-        )
-    lines += [
-        "",
-        "## F9/F10 证明",
-        "",
-        "F9 以两项长操作任务的四种区域签名穷尽其余可能。每项独占任务每阶段 1800 秒，至少覆盖完整需量窗；活动能量至少 1 kWh/任务。以最低电价、必须付出的峰费与各任务关键路径下界排除其他签名，背景工作可自由改派或重排。每档三个上界矩形的允许签名集合互斥。",
-        "",
-        "F10 全 A 见证恰达全批算力工作量下界，且区域 A 的单台混合机达到 1 kW。单迁至 B 后 A 仍留至少一个长任务；B 的单阶段连续区间给出 min(1,工时/1800) 的峰均值下界。各档枚举所有 50/100/200 个合法单迁，允许任意重排。联合搬前两个任务确实降费。以上只认证声明的跨区邻域。",
-        "",
-        "F9/F10 的额外两套时序固定全部路由与批末，仅移动 B 区一个背景作业；窄谷集中时 TOU 降低、需量费上升。各证书的 valley_conflict 给出两项实测积分差。F3/F4 的 fixed_decode_right_shift_s 为保持同一 Decode 时刻的实际 Prefill 右移量。",
-        "",
-        "## 初始化工程门禁",
-        "",
-        "墙钟含真实初始化；PSLGP 的原生初态为 1000 棵树对，另做一次调度抽查。其余 trans 行按基因型记录唯一数，算法原生允许重样。EXTH 五个入口使用相同的混合初始化器，每个入口分开计时。每 run 的父解、试探、重试、唯一数量和核对误差见 gate_report。",
-        "",
-        "|算法|规模|通过/应有|中位 %|P90 %|最大 %|重试合计|",
-        "|---|---:|---:|---:|---:|---:|---:|",
-    ]
-    for s in stats:
-        vals = ["—" if s[k] is None else f"{100 * s[k]:.2f}" for k in ("median", "p90", "worst")]
-        lines.append(
-            f"|{s['algorithm']}|{s['n']}|{s['passed']}/30|" + "|".join(vals) + f"|{s['retries']}|"
-        )
-    lines += [
-        "",
-        "## 强证书数值余量",
-        "",
-        "F9 每档包含三个目标矩形，每个排除其余三个签名。下表分别列出正 Flow 余量与正 Bill 余量的最小值；每条排除只需一维严格。F10 每条移动的 Bill 余量均严格为正。",
-        "",
-        "|实例|排除行数|正 Flow 余量最小值（秒）|正 Bill 余量最小值|联合搬迁省费|",
-        "|---|---:|---:|---:|---:|",
-    ]
-    for record in proof_table:
-        gain = record["joint_bill_gain"]
-        lines.append(
-            f"|{record['key']}|{record['rows']}|{record['strict_flow_margin_min']:.4g}|{record['strict_bill_margin_min']:.6g}|"
-            + ("—" if gain is None else f"{gain:.6g}")
-            + "|"
-        )
-    lines += [
-        "",
-        "## 增量账单最大绝对误差",
-        "",
-        "以下数字包含 K6 的四次更新、全部 30 个 Dev 的成对时序更新，以及通过身份校验的 G3 run 上各一次末项 Decode 右移。",
-        "",
-    ]
-    for field, error in error_max.items():
-        lines.append(f"- {field}  {error:.6g}")
-    lines += ["", "## 标定修订记录", "", *["- " + v for v in REVISIONS], "", "## 本地质量门", ""]
-    for cmd, result in quality.items():
-        lines.append(f"- `{cmd}` — {result}")
-    lines += [
-        "",
-        "契约逐例预期及拒绝层见 contract_28/receipts/verification.json。未访问算法质量指标，未开展正式搜索。Stage 3 待用户签收。",
-    ]
+    from .report import render
+
+    lines = render(m, report)
     (root / "STAGE12_REPORT.md").write_text("\n".join(lines) + "\n", encoding="utf8")
     return report
 

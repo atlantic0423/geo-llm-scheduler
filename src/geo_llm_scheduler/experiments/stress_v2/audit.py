@@ -9,8 +9,8 @@ from statistics import median
 
 from geo_llm_scheduler.domain.models import ProblemInstance
 
+from .blocks import exclusion as exclusion
 from .dev import CAPS
-from .ledger import W
 
 
 def _quantile(values: list[float], q: float) -> float:
@@ -171,116 +171,10 @@ def features(p: ProblemInstance, params: dict, book: dict) -> dict:
     )
 
 
-def exclusion(f: int, p: ProblemInstance, b: dict) -> dict:
-    """Certify disjoint route rectangles or every one-job relocation, allowing arbitrary retiming."""
-    assert len(p.regions) == 2 and all(m.idle_kw == 0 and m.active_kw == 1 for m in p.instances)
-    assert [m.phases for m in p.instances] == [(0, 1), (0,), (1,)]
-    assert all(t.price == 3 for t in p.regions[0].tariffs)
-    core_time = sum(j.prefill.duration + j.decode.duration for j in p.jobs)
-    price = min(t.price for t in p.regions[1].tariffs)
-    assert all(
-        j.prefill.duration == j.decode.duration == 1800
-        and j.prefill.compute == j.decode.compute == 1
-        for j in p.jobs[:2]
-    )
-    rows = []
-    if f == 9:
-        for target in (0, 1, 3):
-            x = b[f"signature_{target}"]
-            for mask in range(4):
-                if mask == target:
-                    continue
-                k = mask.bit_count()
-                lb_flow = core_time + sum(p.jobs[i].kv_delay for i in (0, 1) if mask & (1 << i))
-                # Exclusive gate jobs consume one kWh each on their selected route.
-                # Other jobs can only add nonnegative area. A used gate area
-                # also forces a full peak window because each stage spans 2W.
-                lb_bill = (
-                    (2 - k) * 3
-                    + k * price
-                    + (p.regions[0].demand_rate if k < 2 else 0)
-                    + (p.regions[1].demand_rate if k else 0)
-                )
-                assert lb_flow > x["flow"] or lb_bill > x["bill"] + 1e-9, (
-                    target,
-                    mask,
-                    lb_flow,
-                    lb_bill,
-                    x["bill"],
-                )
-                rows.append(
-                    dict(
-                        target=target,
-                        alternative=mask,
-                        flow_lb=lb_flow,
-                        bill_lb=lb_bill,
-                        flow_margin=lb_flow - x["flow"],
-                        bill_margin=lb_bill - x["bill"],
-                    )
-                )
-        return dict(
-            result="PASS",
-            claim="Three disjoint attainable upper rectangles; all alternative gate signatures excluded allowing arbitrary background routes and times.",
-            rows=rows,
-        )
-    base = b["signature_0"]
-    work = sum(p.profile(o).compute * p.profile(o).duration for o in range(p.operation_count))
-    assert math.isclose(3 * work / 3600 + p.regions[0].demand_rate, base["bill"], abs_tol=1e-9)
-    assert math.isclose(base["flow"], core_time)
-    for i, j in enumerate(p.jobs):
-        length = j.prefill.duration + j.decode.duration
-        removed = j.prefill.compute * j.prefill.duration + j.decode.compute * j.decode.duration
-        # A has at least one full-window exclusive gate after ANY one move.
-        # B must run the two phases sequentially. At least half of a short
-        # contiguous stage lies in one window, or it spans a whole window.
-        peak_lb = min(1, max(j.prefill.duration, j.decode.duration) / (2 * W))
-        bill = (
-            3 * (work - removed) / 3600
-            + p.regions[0].demand_rate
-            + price * length / 3600
-            + p.regions[1].demand_rate * peak_lb
-        )
-        flow = core_time + j.kv_delay
-        assert bill > base["bill"] + 1e-9 and flow >= base["flow"]
-        rows.append(
-            dict(
-                job=i,
-                from_path=[0, 0],
-                to_path=[1, 2],
-                bill_lb=bill,
-                flow_lb=flow,
-                bill_margin=bill - base["bill"],
-                flow_margin=flow - base["flow"],
-            )
-        )
-    both = b["signature_3"]
-    assert both["bill"] < base["bill"] and both["flow"] > base["flow"]
-    return dict(
-        result="PASS",
-        claim="All jobs start on A; only legal other-region path is B(P-only,D-only). Each row excludes all retimings with this one route change.",
-        moves=len(rows),
-        joint_bill_gain=base["bill"] - both["bill"],
-        rows=rows,
-    )
-
-
 def mechanism(f: int, p: ProblemInstance, books: dict) -> dict:
     """Check the directional claim of each standard family against its physical witnesses."""
     if f >= 9:
-        proof = exclusion(f, p, books)
-        concentrated = books["valley_concentrated"]
-        dispersed = books["valley_dispersed"]
-        assert concentrated["horizon"] == dispersed["horizon"]
-        # The two schedules preserve B machine busy durations. Packing the
-        # same area into the cheap window increases its mean power.
-        assert concentrated["tou"] < dispersed["tou"]
-        assert concentrated["demand"][1] > dispersed["demand"][1]
-        proof["valley_conflict"] = dict(
-            tou_saving=dispersed["tou"] - concentrated["tou"],
-            extra_demand=concentrated["demand"][1] - dispersed["demand"][1],
-            region=1,
-        )
-        return proof
+        return exclusion(f, p, books)
     names = list(books)
     a, b = [books[k] for k in names[:2]]
     if f == 1:
@@ -297,7 +191,11 @@ def mechanism(f: int, p: ProblemInstance, books: dict) -> dict:
         return dict(
             equal_end=a["horizon"],
             tou_saved=a["tou"] - b["tou"],
-            paired_busy_saving=(a["tou"] - b["tou"]) * 3600 / 0.95,
+            paired_busy_saving=(
+                sum((hi - lo) * kw for reg in a["power_segments"] for lo, hi, kw in reg)
+                - sum((hi - lo) * kw for reg in b["power_segments"] for lo, hi, kw in reg)
+            )
+            / (p.instances[0].active_kw - p.instances[0].idle_kw),
         )
     if f in (3, 4):
 
@@ -358,8 +256,21 @@ def mechanism(f: int, p: ProblemInstance, books: dict) -> dict:
             batch_delay_cost=books["delay_batch"]["flow"] - a["flow"],
         )
     assert b["horizon"] - a["horizon"] == 450 and b["bill"] > a["bill"]
+    tail = [i for i in range(len(p.jobs)) if a["starts"][2 * i] != b["starts"][2 * i]]
+    work = [j.prefill.duration + j.decode.duration for j in p.jobs]
+    share = sum(work[i] for i in tail) / sum(work)
+    assert 0.05 <= share <= 0.12
     return dict(
+        tail_jobs=tail,
+        tail_work_share=share,
         tail_seconds=450,
-        idle_tou_saved=450 * sum(m.idle_kw for m in p.instances) / 3600,
+        idle_tou_saved=sum(
+            m.idle_kw
+            * t.price
+            * max(0, min(t.end, b["horizon"]) - max(t.start, a["horizon"]))
+            / 3600
+            for m in p.instances
+            for t in p.regions[m.region].tariffs
+        ),
         bill_saved=b["bill"] - a["bill"],
     )
