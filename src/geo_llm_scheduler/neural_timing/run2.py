@@ -190,16 +190,34 @@ def imitation_loss(
 
 
 def infer(
-    model: TimingPolicy, engine: BatchEngine, group: NativeWitnesses, device: torch.device, cap: int
+    model: TimingPolicy,
+    engine: BatchEngine,
+    group: NativeWitnesses,
+    device: torch.device,
+    cap: int,
+    *,
+    weights: np.ndarray | None = None,
+    include_est: bool = True,
 ) -> dict[str, Any]:
-    """Decode one exact EST and 19 model-selected curves under the training cap."""
+    """Decode the specified preferences and, by default, include the shared EST endpoint."""
     raw, options = collate_features([group])
     x = {k: v.to(device) for k, v in raw.items()}
-    prefs = torch.tensor(WEIGHTS.copy(), device=device, dtype=torch.float32)[None]
+    grid = WEIGHTS if weights is None else weights
+    if (
+        grid.ndim != 1
+        or not len(grid)
+        or not np.isfinite(grid).all()
+        or np.any((grid < 0) | (grid > 0.9))
+    ):
+        raise ValueError("Expected a nonempty finite inference grid in [0, 0.9]")
+    prefs = torch.tensor(grid.copy(), device=device, dtype=torch.float32)[None]
     with torch.inference_mode():
         pred = sparse_policy(*model(x, prefs), count=1, cap=cap, rng=None)
-        ids = np.pad(pred.indices[0, :, 0].cpu().numpy(), ((1, 0), (0, 0)))
-        frac = np.pad(pred.fraction[0, :, 0].cpu().numpy(), ((1, 0), (0, 0)))
+        ids = pred.indices[0, :, 0].cpu().numpy()
+        frac = pred.fraction[0, :, 0].cpu().numpy()
+    if include_est:
+        ids = np.pad(ids, ((1, 0), (0, 0)))
+        frac = np.pad(frac, ((1, 0), (0, 0)))
     result = decode(engine, group, options[0], ids, frac)
     result["nonzero_moves"] = (ids != 0).sum(-1)
     return result

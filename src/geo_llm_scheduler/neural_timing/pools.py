@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import numpy as np
@@ -54,16 +55,28 @@ def random_ms(
     return tuple(out)
 
 
-def _bill4_ms(problem: ProblemInstance, engine: BatchEngine, rng: random.Random, slot: int) -> MS:
+def _bill4_ms(
+    problem: ProblemInstance,
+    engine: BatchEngine,
+    rng: random.Random,
+    slot: int,
+    *,
+    before_trial: Callable[[], None] | None = None,
+    on_exact: Callable[[], None] | None = None,
+) -> MS:
     weight = (0.0, 0.1, 0.25, 0.5)[slot % 4]
     pool = []
     seen = set()
     for _ in range(100):
+        if before_trial is not None:
+            before_trial()
         genotype = engine.guide_bill(rng, weight)
         if genotype in seen:
             continue
         seen.add(genotype)
         result = evaluate(problem, genotype, decode(problem, genotype))
+        if on_exact is not None:
+            on_exact()
         if not result.feasible:
             raise AssertionError("BILL4 trial failed exact feasibility")
         pool.append((result.flow, result.bill, genotype))
