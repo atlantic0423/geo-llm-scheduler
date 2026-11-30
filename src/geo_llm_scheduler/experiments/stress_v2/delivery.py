@@ -9,6 +9,7 @@ import math
 import subprocess
 from pathlib import Path
 from statistics import median
+from typing import Any
 
 from geo_llm_scheduler.io.loaders import load_instance, save_instance
 from geo_llm_scheduler.io.validation import validate_problem
@@ -278,7 +279,7 @@ def summarize(root: Path) -> dict:
                 key = f"F{f:02d}_{n}"
                 for seed in SEEDS:
                     path = root / "g3_runs" / f"{key}__{arm}__{seed}.json"
-                    r = (
+                    r: dict[str, Any] = (
                         json.loads(path.read_bytes())
                         if path.exists()
                         else dict(status="MISSING", key=key, seed=seed, algorithm=arm)
