@@ -64,8 +64,8 @@ def _one(group: NativeWitnesses) -> tuple[dict[str, np.ndarray], AnchorCatalogue
         high = float(kw.max()) if len(kw) else 0.0
         gap = group.payload["peak_gap"][i]
         local = [m for m in p.instances if m.region == i]
-        idle = sum(m.idle_kw for m in local)
-        active = sum(m.active_kw for m in local)
+        region_idle = sum(m.idle_kw for m in local)
+        region_active = sum(m.active_kw for m in local)
         for w in range(num_win):
             a = w * 900.0
             if a >= coverage:
@@ -79,11 +79,13 @@ def _one(group: NativeWitnesses) -> tuple[dict[str, np.ndarray], AnchorCatalogue
                 power,
                 high - power,
                 high - gap - power,
-                idle,
+                region_idle,
                 (b - a) / 900,
             )
             window_mask[i, w] = True
-        regions.append((r.demand_rate, idle, active, high, gap, level, len(local), len(ids)))
+        regions.append(
+            (r.demand_rate, region_idle, region_active, high, gap, level, len(local), len(ids))
+        )
     static_machine = group.static["machine"]
     load = np.asarray(group.payload["machine_load"])
     vram, idle, active = static_machine[:, :3].T

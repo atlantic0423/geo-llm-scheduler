@@ -221,9 +221,10 @@ def main() -> None:
     args = p.parse_args()
     args.out.mkdir(exist_ok=True, parents=True)
     index_hash = sha256((args.data / "train_index.json").read_bytes()).hexdigest()
-    cache = InputCache(args.data, indexed_entries(args.data, "train"))
+    entries = indexed_entries(args.data, "train")
     if not args.teacher_only:
-        frozen = calibrate(cache)
+        sample = [e for n in (50, 100, 200) for e in [r for r in entries if r["jobs"] == n][:16]]
+        frozen = calibrate(InputCache(args.data, sample))
         frozen["train_index_sha256"] = index_hash
         dump(args.out / "run2_calibration.json", frozen)
         print("frozen calibration", frozen, flush=True)
@@ -232,7 +233,9 @@ def main() -> None:
 
         frozen = json.loads((args.out / "run2_calibration.json").read_bytes())
         assert frozen["train_index_sha256"] == index_hash
-        report = teacher(cache, args.out, frozen["gamma"], frozen["fallback_penalty"])
+        report = teacher(
+            InputCache(args.data, entries), args.out, frozen["gamma"], frozen["fallback_penalty"]
+        )
         dump(args.out / "run2_teacher.json", {"train_index_sha256": index_hash, "sizes": report})
         print("teacher complete", report, flush=True)
 
