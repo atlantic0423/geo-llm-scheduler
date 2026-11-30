@@ -31,6 +31,8 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     for key in ("data", "dev", "out"):
         parser.add_argument(f"--{key}", type=Path, required=True)
+    parser.add_argument("--pybind11-root", type=Path)
+    parser.add_argument("--patched-rule-dir", type=Path)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
     commit = subprocess.check_output(
@@ -60,6 +62,23 @@ def main() -> None:
         "pyproject.toml",
     }
     paths: dict[str, Path] = {name: repo / name for name in set(names) | static}
+    if args.pybind11_root:
+        for name in (
+            "audit_neural_timing.py",
+            "validate_neural_step2a.py",
+            "smoke_neural_patch.py",
+            "launch_server_train.sh",
+        ):
+            paths[f"scripts/{name}"] = repo / "scripts" / name
+        vendor = args.pybind11_root
+        if not (vendor / "include/pybind11/pybind11.h").is_file():
+            raise ValueError("Expected the local pybind11 package and its headers")
+        for f in vendor.rglob("*"):
+            if f.is_file() and "__pycache__" not in f.parts and f.suffix != ".pyc":
+                paths[f"vendor/pybind11/{f.relative_to(vendor).as_posix()}"] = f
+        for f in sorted((args.dev / "contract_28").rglob("*.json")):
+            paths[f"public/{f.relative_to(args.dev).as_posix()}"] = f
+        paths["public/manifest.json"] = args.dev / "manifest.json"
     paths["data/train_index.json"] = args.data / "train_index.json"
     for split in idx["splits"].values():
         for row in split:
@@ -78,7 +97,12 @@ def main() -> None:
             raise ValueError(f"Public input changed: {name}")
         paths[f"public/dev_30/{name}"] = f
     for name in ("dev30_eval_skeletons.json", "dev30_rule_k_baseline.csv", "leakage_audit.json"):
-        paths[f"public/{name}"] = args.out / name
+        source = (
+            args.patched_rule_dir
+            if name == "dev30_rule_k_baseline.csv" and args.patched_rule_dir
+            else args.out
+        )
+        paths[f"public/{name}"] = source / name
     tar = args.out / "neural_timing_step2a_linux.tar.gz"
     manifest: dict[str, Any] = {
         "source_commit": commit,
@@ -90,6 +114,7 @@ def main() -> None:
         "contents": "source, 3300 public-independent training/validation inputs, six MS pools "
         "per instance, and Dev rule baseline",
         "training_performed": False,
+        "offline_pybind11": bool(args.pybind11_root),
     }
     expected = {}
     temporary = tar.with_suffix(".tmp")
@@ -100,6 +125,8 @@ def main() -> None:
         with tarfile.open(mode="w|", fileobj=gz) as out:
             for k, f in sorted(paths.items()):
                 data = f.read_bytes()
+                if k.endswith(".sh"):
+                    data = data.replace(b"\r\n", b"\n")
                 expected[k] = _sha(data)
                 _file(out, k, data)
             body = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode()

@@ -47,13 +47,15 @@ struct SegmentLoad {
 
 struct Sum {
     double high = 0, correction = 0;
+    bool compensated = PY_VERSION_HEX >= 0x030C0000;
 
     void add(double value) {
         // Match the CPython 3.12+ float sum used by the frozen engine.
         const double next = high + value;
-        correction += std::abs(high) >= std::abs(value)
-            ? (high - next) + value
-            : (value - next) + high;
+        if (compensated)
+            correction += std::abs(high) >= std::abs(value)
+                ? (high - next) + value
+                : (value - next) + high;
         high = next;
     }
 
@@ -287,6 +289,7 @@ class Engine {
 
     double tariff_integral(int r,double a,double b) const {
         Sum sum;
+        sum.compensated = true;  // Follows the reference math.fsum, including Python 3.10.
         for (const auto& t:tariffs[r]) {
             if (t.start>=b) break;
             if (t.end>a)
@@ -529,6 +532,7 @@ public:
                         }
                     }
                     Sum idle_tou, demand;
+                    idle_tou.compensated = demand.compensated = true;
                     for (std::size_t r=0;r<rates.size();++r) {
                         idle_tou.add(idle[r]*tariff_integral(static_cast<int>(r),0,t.h)/3600);
                         double peak=0;
@@ -628,8 +632,12 @@ public:
                     }
                 } catch (...) { errors[worker] = std::current_exception(); }
             };
-            std::vector<std::jthread> threads;
-            for (int i = 1; i < count; ++i) threads.emplace_back(run_rows, i);
+            struct JoinedThreads {
+                std::vector<std::thread> workers;
+                ~JoinedThreads() { for (auto& worker : workers) worker.join(); }
+            } threads;
+            threads.workers.reserve(count);
+            for (int i = 1; i < count; ++i) threads.workers.emplace_back(run_rows, i);
             if (count) run_rows(0);
         }
         for (const auto& error : errors) if (error) std::rethrow_exception(error);

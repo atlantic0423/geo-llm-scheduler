@@ -19,7 +19,7 @@ if __name__ == "__main__":
             Pybind11Extension(
                 "_neural_timing",
                 [str(SOURCE)],
-                cxx_std=20,
+                cxx_std=17,
                 extra_compile_args=["/O2", "/fp:precise", "/utf-8"]
                 if WINDOWS
                 else ["-O2", "-fPIC", "-fno-fast-math", "-ffp-contract=off", "-pthread"],

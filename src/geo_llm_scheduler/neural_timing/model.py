@@ -56,6 +56,9 @@ class TimingPolicy(nn.Module):
         self.action = nn.Sequential(
             nn.Linear(width, width), nn.GELU(), nn.Linear(width, 3 * ANCHOR_COUNT)
         )
+        with torch.no_grad():
+            self.action[-1].bias[:ANCHOR_COUNT].zero_()
+            self.action[-1].bias[0] = 2.4
         self.anchor_bias = nn.Sequential(nn.Linear(2, 24), nn.GELU(), nn.Linear(24, 1))
 
     def encode(self, batch: TensorMap) -> torch.Tensor:

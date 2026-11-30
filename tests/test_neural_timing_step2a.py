@@ -16,6 +16,7 @@ from geo_llm_scheduler.domain.models import (
     ServingInstance,
     Tariff,
 )
+from geo_llm_scheduler.neural_timing.actions import catalogue
 from geo_llm_scheduler.neural_timing.batch import BatchEngine
 from geo_llm_scheduler.neural_timing.data import physical_fingerprint
 
@@ -52,3 +53,28 @@ def test_canonical_fingerprint_ignores_labels_and_order() -> None:
     assert physical_fingerprint(asdict(problem)) == physical_fingerprint(asdict(clone))
     changed = replace(clone, jobs=(replace(clone.jobs[0], release=0.001),))
     assert physical_fingerprint(asdict(clone)) != physical_fingerprint(asdict(changed))
+
+
+@pytest.mark.skipif(importlib.util.find_spec("_neural_timing") is None, reason="Build native first")
+@pytest.mark.parametrize("second_duration", [50.0, 49.5])
+def test_peak_anchor_reaches_both_tied_or_near_tied_windows(second_duration: float) -> None:
+    stage = Profile(50, 0.8, 4)
+    problem = ProblemInstance(
+        (
+            Job("first", 0, stage, stage),
+            Job("second", 900, stage, replace(stage, duration=second_duration)),
+        ),
+        (Region("r", (Tariff(0, 3600, 1),), 1),),
+        (ServingInstance("m", 0, 8, 0, 1),),
+    )
+    engine = BatchEngine(problem)
+    group = engine.extract_est_features((0, 0, 0, 0))
+    options = catalogue(group)
+    assert options.valid[:, 4].tolist() == [True] * 4
+    assert options.starts[:, 4].tolist() == [900, 900, 1800, 1800]
+    assert options.residual_cap[:, 0].tolist() == [0] * 4
+    assert options.residual_cap[:, 4].max() == 300
+    out = engine.expand(
+        group, np.zeros((1, 4)), anchors=options.starts[:, 4][None, :], verify="all"
+    )
+    assert bool(out["feasible"][0])

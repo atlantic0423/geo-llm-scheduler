@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from geo_llm_scheduler.neural_timing.batch import NativeWitnesses
+from geo_llm_scheduler.utils.numeric import TOL
 
 K = 20
 ANCHOR_COUNT = 7
@@ -33,9 +34,7 @@ def catalogue(group: NativeWitnesses) -> AnchorCatalogue:
     starts = np.array(best["starts"])
     ready = np.array(group.payload["ready"])
     ms = np.array(group.genotype.ms)
-    duration = np.array([p.profile(o).duration for o in range(n)])
-    compute = np.array([p.profile(o).compute for o in range(n)])
-    vram = np.array([p.profile(o).vram for o in range(n)])
+    duration, compute, vram = group.static["operations"].T
     bounds = min(t.tariffs[-1].end for t in p.regions)
     bound = min(bounds, best["horizon"] + 1800)
     values = np.full((n, ANCHOR_COUNT), -1.0)
@@ -63,24 +62,26 @@ def catalogue(group: NativeWitnesses) -> AnchorCatalogue:
             values[os, 1] = at
             values[os, 2] = at - duration[os]
         windows = np.asarray(best["windows"][region])
-        if len(windows):
-            peak = int(windows.argmax())
+        if len(windows) and windows.max() > TOL.power:
+            peak_value = float(windows.max())
+            peaks = np.flatnonzero(windows >= peak_value - max(TOL.power, 0.02 * peak_value))
+            a = starts[selected, None]
+            b = a + duration[selected, None]
+            right = (peaks + 1) * 900.0
+            overlap = np.maximum(0.0, np.minimum(b, right) - np.maximum(a, peaks * 900.0))
+            move = (overlap > 0) & (right + duration[selected, None] <= bound)
+            # A multi-window operation uses its largest removable overlap.
+            candidates = np.where(move, overlap, -1.0)
+            column = candidates.argmax(axis=1)
+            hits = candidates[np.arange(len(selected)), column] > 0
+            peak = peaks[column[hits]]
+            os = selected[hits]
             # Both fixed-window period and the individual operation are continuous.
             next_window = (peak + 1) * 900.0
-            on_peak = (starts[selected] < next_window) & (
-                starts[selected] + duration[selected] > peak * 900.0
-            )
-            os = selected[on_peak]
             values[os, 4] = next_window
-            next_power = windows[peak + 1] if peak + 1 < len(windows) else 0.0
-            power = np.array(
-                [p.instances[ms[o]].active_kw - p.instances[ms[o]].idle_kw for o in os]
-            )
-            previous_overlap = np.maximum(
-                0.0,
-                np.minimum(starts[os] + duration[os], next_window)
-                - np.maximum(starts[os], peak * 900.0),
-            )
+            next_power = np.append(windows, 0.0)[peak + 1]
+            power = group.static["machine"][ms[os], 2] - group.static["machine"][ms[os], 1]
+            previous_overlap = overlap[hits, column[hits]]
             shift = np.minimum(
                 duration[os],
                 np.divide(
@@ -91,21 +92,32 @@ def catalogue(group: NativeWitnesses) -> AnchorCatalogue:
                 ),
             )
             values[os, 5] = next_window - np.clip(previous_overlap - shift, 0, duration[os])
-            values[os, 6] = np.floor(starts[os] / 900.0) * 900.0 - duration[os]
+            values[os, 6] = peak * 900.0 - duration[os]
     for m, machine in enumerate(p.instances):
         os = np.flatnonzero(ms == m)
         if len(os) < 2:
             continue
-        overlaps = (compute[os, None] + compute[os] <= 1) & (
-            vram[os, None] + vram[os] <= machine.vram
+        used_compute = compute[os, None] + compute[os]
+        used_vram = vram[os, None] + vram[os]
+        overlaps = (used_compute - 1 <= np.maximum(TOL.compute, TOL.relative * used_compute)) & (
+            used_vram - machine.vram <= np.maximum(TOL.vram, TOL.relative * used_vram)
         )
         np.fill_diagonal(overlaps, False)
         t = starts[os]
-        eligible = overlaps & (t[None, :] >= ready[os, None]) & (t[None, :] != t[:, None])
-        dist = np.where(eligible, np.abs(t[None, :] - t[:, None]), np.inf)
+        ends = t + duration[os]
+        align = np.concatenate(
+            [np.broadcast_to(t, overlaps.shape), ends[None, :] - duration[os, None]], axis=1
+        )
+        eligible = (
+            np.tile(overlaps, (1, 2))
+            & (align >= ready[os, None])
+            & (align + duration[os, None] <= bound)
+            & (np.abs(align - t[:, None]) > TOL.time)
+        )
+        dist = np.where(eligible, np.abs(align - t[:, None]), np.inf)
         ids = dist.argmin(axis=1)
         ok = np.isfinite(dist[np.arange(len(os)), ids])
-        values[os[ok], 3] = t[ids[ok]]
+        values[os[ok], 3] = align[np.flatnonzero(ok), ids[ok]]
     proposed = values[:, 1:]
     valid[:, 1:] = (
         (proposed >= ready[:, None])
@@ -113,7 +125,7 @@ def catalogue(group: NativeWitnesses) -> AnchorCatalogue:
         & (np.abs(proposed - starts[:, None]) > 1e-9)
     )
     values[~valid] = -1
-    cap = np.maximum(0.0, np.minimum(60.0, bound - values - duration[:, None]))
+    cap = np.maximum(0.0, np.minimum(300.0, bound - values - duration[:, None]))
     cap[~valid] = 0.0
     cap[:, 0] = 0.0
     return AnchorCatalogue(values, valid, cap)

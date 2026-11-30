@@ -18,17 +18,27 @@ import numpy as np
 from geo_llm_scheduler.experiments.stress_v2.ledger import dump
 from geo_llm_scheduler.io.loaders import load_instance
 from geo_llm_scheduler.neural_timing.batch import BatchEngine
-from geo_llm_scheduler.neural_timing.pools import skeleton_pool
+from geo_llm_scheduler.neural_timing.pools import PoolEntry, skeleton_pool
 from geo_llm_scheduler.neural_timing.rule_curve import packing_seconds, rule_curve
 
 SEED = 2026113002
 
 
-def _evaluate_case(task: tuple[int, Path]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    index, path = task
+def _evaluate_case(
+    task: tuple[int, Path, dict[str, Any] | None],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    index, path, frozen = task
     problem = load_instance(path)
     seed = SEED + index
-    pool = skeleton_pool(problem, seed, dev=True)
+    if frozen is None:
+        pool = skeleton_pool(problem, seed, dev=True)
+    else:
+        seed = frozen["seed"]
+        assert frozen["input_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        pool = [
+            PoolEntry(tuple(row["ms"]), row["source"], row["step"]) for row in frozen["skeletons"]
+        ]
+        assert len({row.ms for row in pool}) == len(pool) == 32
     engine = BatchEngine(problem)
     result = []
     for ix, entry in enumerate(pool):
@@ -96,6 +106,7 @@ def _summary(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 "fallback_rate",
                 "packing_est_seconds",
                 "packing_best_seconds",
+                "packing_delta_seconds",
             )
         },
     }
@@ -107,6 +118,7 @@ def main() -> None:
     parser.add_argument("--dev", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--frozen-skeletons", type=Path)
     args = parser.parse_args()
     paths = sorted((args.dev / "dev_30").glob("F*.json"))
     assert len(paths) == 30
@@ -117,13 +129,27 @@ def main() -> None:
     )
     all_cases = []
     rows = []
+    frozen = (
+        {x["case"]: x for x in json.loads(args.frozen_skeletons.read_bytes())}
+        if args.frozen_skeletons
+        else {}
+    )
+    if args.frozen_skeletons:
+        assert set(frozen) == {path.stem for path in paths}
     with ProcessPoolExecutor(max_workers=args.workers) as pool:
-        for entry, results in pool.map(_evaluate_case, enumerate(paths)):
+        for entry, results in pool.map(
+            _evaluate_case, ((i, path, frozen.get(path.stem)) for i, path in enumerate(paths))
+        ):
             all_cases.append(entry)
+            for row in results:
+                row["packing_delta_seconds"] = (
+                    row["packing_best_seconds"] - row["packing_est_seconds"]
+                )
             rows.extend(results)
             print(entry["case"], len(results), flush=True)
     assert len(rows) == 960
-    dump(args.out / "dev30_eval_skeletons.json", all_cases)
+    if not args.frozen_skeletons:
+        dump(args.out / "dev30_eval_skeletons.json", all_cases)
     with (args.out / "dev30_rule_k_baseline.csv").open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()

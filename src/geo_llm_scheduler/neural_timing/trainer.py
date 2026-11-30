@@ -86,12 +86,15 @@ def execute_policy(
     *,
     endpoint: bool,
     verify: str | list[int] = "none",
+    cpp_workers: int = 1,
 ) -> dict[str, Any]:
     """Evaluate selected anchors with Decode readiness calculated inside the native heap."""
     ops = np.arange(options.starts.shape[0])
     absolute = options.starts[ops, ids]
     wait = options.residual_cap[ops, ids] * residual
-    return engine.expand(group, wait, anchors=absolute, endpoint=endpoint, verify=verify)
+    return engine.expand(
+        group, wait, anchors=absolute, endpoint=endpoint, verify=verify, workers=cpp_workers
+    )
 
 
 def rewards(group: NativeWitnesses, out: dict[str, Any], prefs: np.ndarray) -> np.ndarray:
@@ -137,6 +140,7 @@ def training_loss(
     preferences: int = 4,
     mixed: bool = True,
     audit: bool = False,
+    cpp_workers: int = 1,
 ) -> tuple[torch.Tensor, dict[str, float]]:
     """Run one forward/exact-reward pass and return a REINFORCE loss for the caller."""
     groups = [g for _, g in inputs]
@@ -168,6 +172,7 @@ def training_loss(
             fraction[i].reshape(-1, n),
             endpoint=False,
             verify=[0] if audit else "none",
+            cpp_workers=cpp_workers,
         )
         scores.append(
             rewards(g, result, np.repeat(prefs[i], trajectories)).reshape(preferences, trajectories)
