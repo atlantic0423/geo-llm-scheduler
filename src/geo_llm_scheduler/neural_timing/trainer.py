@@ -42,12 +42,27 @@ def policy_samples(
     """Sample G independent actions with a zero-atom-masked Beta score function."""
     if count < 2:
         raise ValueError("Leave-one-out requires at least two trajectories")
-    batch, preferences, operations, anchors = logits.shape
+    batch, preferences, operations, _ = logits.shape
     logp = logits.log_softmax(-1)
     probs = logp.exp()
     with torch.no_grad():
-        ids = torch.multinomial(probs.reshape(-1, anchors), count, replacement=True, generator=rng)
-        ids = ids.reshape(batch, preferences, operations, count).permute(0, 1, 3, 2)
+        # A short explicit prefix scan avoids the nondeterministic CUDA
+        # cumsum used by torch.multinomial in PyTorch 2.5.
+        cumulative: list[torch.Tensor] = []
+        total = torch.zeros_like(probs[..., 0], dtype=torch.float64)
+        for mass in probs.unbind(-1):
+            total = total + mass
+            cumulative.append(total)
+        edges = torch.stack(cumulative[:-1], dim=-1)
+        uniform = torch.rand(
+            (batch, preferences, operations, count),
+            device=probs.device,
+            dtype=torch.float64,
+            generator=rng,
+        )
+        threshold = uniform * total.unsqueeze(-1)
+        ids = (threshold.unsqueeze(-1) >= edges.unsqueeze(-2)).sum(-1)
+        ids = ids.permute(0, 1, 3, 2)
     gather = ids.transpose(-2, -1)
     a1 = alpha.gather(-1, gather).transpose(-2, -1)
     b1 = beta.gather(-1, gather).transpose(-2, -1)
