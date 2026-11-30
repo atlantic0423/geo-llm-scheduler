@@ -24,6 +24,7 @@ from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
 from geo_llm_scheduler.neural_timing.data import derive
 from geo_llm_scheduler.neural_timing.model import TimingPolicy
 from geo_llm_scheduler.neural_timing.rule_curve import packing_seconds, rule_curve
+from geo_llm_scheduler.neural_timing.run2 import infer as run2_infer
 from geo_llm_scheduler.neural_timing.trainer import inference
 
 
@@ -168,6 +169,9 @@ def main() -> None:
     ckpt = torch.load(args.checkpoint, map_location=device, weights_only=True)
     network.load_state_dict(ckpt["model"])
     network.eval()
+    caps = ckpt.get("settings", {}).get("run2_caps")
+    if caps and args.paired:
+        parser.error("Run 2 launch MVP is restricted to the frozen public Dev panel")
     panel = json.loads(args.skeletons.read_bytes())
     assert len(panel) == 30
     rows = []
@@ -190,7 +194,11 @@ def main() -> None:
             est = group.fastest
             assert est is not None
             tick = perf_counter()
-            out = inference(network, env, group, device)
+            out = (
+                run2_infer(network, env, group, device, int(caps[str(len(p.jobs))]))
+                if caps
+                else inference(network, env, group, device)
+            )
             elapsed = (perf_counter() - tick) * 1000
             logic = rule_curve(env, group)
             slow_f, slow_b = _ref(env, group, args.reference_draws, derive(name, j, "reference"))

@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from geo_llm_scheduler.neural_timing.actions import FLOW_WEIGHTS, AnchorCatalogue, K, catalogue
+from geo_llm_scheduler.neural_timing.actions import FLOW_WEIGHTS, AnchorCatalogue, catalogue
 from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
 
 
@@ -92,14 +92,13 @@ def _marginals(group: NativeWitnesses, options: AnchorCatalogue) -> tuple[np.nda
     return delta_flow, delta_bill
 
 
-def rule_curve(
-    engine: BatchEngine,
+def rule_actions(
     group: NativeWitnesses,
+    weights: np.ndarray = FLOW_WEIGHTS,
     *,
-    workers: int = 1,
-    verify: str = "none",
-) -> dict[str, Any]:
-    """Evaluate K preference slots with shared EST endpoint and at most eight rule proposals."""
+    cap: int = 13,
+) -> np.ndarray:
+    """Return reproducible rule anchor IDs for each preference on an EST witness."""
     best = group.fastest
     if best is None:
         raise ValueError("Cannot expand a rejected skeleton")
@@ -109,13 +108,15 @@ def rule_curve(
     b = b / max(1e-9, best["bill"])
     # Preserve the same physical EST skeleton phenotype for all untouched
     # operations. Offset zero alone can regenerate a different queue order.
-    chosen = np.tile(np.asarray(best["starts"], dtype=np.float64), (K, 1))
+    chosen = np.zeros((len(weights), len(best["starts"])), dtype=np.int64)
     operations = np.arange(group.problem.operation_count)
     # Eight proposals: zero, the six anchor families, a mixed group.
-    for slot, weight in enumerate(FLOW_WEIGHTS[1:], 1):
+    for slot, weight in enumerate(weights):
+        if weight == 1:
+            continue
         score = weight * f + (1 - weight) * b
         score[~options.valid] = np.inf
-        max_ops = max(1, round((1 - weight) * min(12, len(operations) // 6)) + 1)
+        max_ops = min(cap, max(1, round((1 - weight) * min(12, len(operations) // 6)) + 1))
         candidates = [(0.0, np.array([], dtype=int), np.array([], dtype=int))]
         for family in range(1, options.starts.shape[1] + 1):
             choices = (
@@ -133,7 +134,25 @@ def rule_curve(
             if len(inds):
                 candidates.append((float(rank[inds].sum()), inds, choices[inds]))
         _, inds, cols = min(candidates, key=lambda c: c[0])
-        chosen[slot, inds] = options.starts[inds, cols]
+        chosen[slot, inds] = cols
+    return chosen
+
+
+def rule_curve(
+    engine: BatchEngine,
+    group: NativeWitnesses,
+    *,
+    workers: int = 1,
+    verify: str = "none",
+) -> dict[str, Any]:
+    """Evaluate K preference slots with the shared frozen EST endpoint."""
+    best = group.fastest
+    assert best is not None
+    options = catalogue(group)
+    ids = rule_actions(group)
+    chosen = np.where(
+        ids == 0, np.asarray(best["starts"]), options.starts[np.arange(ids.shape[1]), ids]
+    )
     result = engine.expand(
         group, np.zeros_like(chosen), anchors=chosen, endpoint=True, workers=workers, verify=verify
     )
