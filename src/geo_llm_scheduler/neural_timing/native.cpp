@@ -43,6 +43,23 @@ struct SegmentLoad {
     double compute = 0, memory = 0;
 };
 
+struct Sum {
+    double high = 0, correction = 0;
+
+    void add(double value) {
+        // Match the CPython 3.12+ float sum used by the frozen engine.
+        const double next = high + value;
+        correction += std::abs(high) >= std::abs(value)
+            ? (high - next) + value
+            : (value - next) + high;
+        high = next;
+    }
+
+    double value() const {
+        return correction != 0 && std::isfinite(correction) ? high + correction : high;
+    }
+};
+
 struct Calendar {
     std::vector<Interval> items;
     std::vector<double> bounds;
@@ -95,15 +112,15 @@ class Engine {
             }
         }
         for (auto i = index(calendar, start); i < index(calendar, end); ++i) {
-            SegmentLoad load;
+            Sum compute, memory;
             for (const auto& interval : calendar.items) {
                 const double time = calendar.bounds[i];
                 if (interval.start <= time && time < interval.end) {
-                    load.compute += ops[interval.operation].compute;
-                    load.memory += ops[interval.operation].memory;
+                    compute.add(ops[interval.operation].compute);
+                    memory.add(ops[interval.operation].memory);
                 }
             }
-            calendar.loads[i] = load;
+            calendar.loads[i] = {compute.value(), memory.value()};
         }
     }
 
@@ -175,20 +192,14 @@ class Engine {
         Bill result;
         result.windows.resize(rates.size());
         result.demands.resize(rates.size());
-        double flow_correction = 0;
+        Sum flow;
         for (std::size_t i = 0; i < releases.size(); ++i) {
             const auto o = 2*i+1;
             const double end = starts[o] + ops[o].duration;
             result.horizon = std::max(result.horizon, end);
-            // CPython 3.12+ sum(float) uses compensated accumulation.
-            const double contribution = end - releases[i];
-            const double next = result.flow + contribution;
-            flow_correction += std::abs(result.flow) >= std::abs(contribution)
-                ? (result.flow - next) + contribution
-                : (contribution - next) + result.flow;
-            result.flow = next;
+            flow.add(end - releases[i]);
         }
-        if (std::isfinite(flow_correction)) result.flow += flow_correction;
+        result.flow = flow.value();
         const auto window_count = static_cast<std::size_t>(std::ceil(result.horizon / 900.0));
         std::vector<int> count(machines.size());
         for (std::size_t r = 0; r < rates.size(); ++r) {
@@ -214,12 +225,13 @@ class Engine {
                 } while (i < events.size() && events[i].first == start);
                 if (i == events.size()) break;
                 const double end = events[i].first;
-                double power = 0;
+                Sum power_sum;
                 for (int m : regional_machines[r]) {
                     // The compiled engine accepts only v8. Load power belongs in a separate
                     // per-machine state using phase-weighted compute, not active count alone.
-                    power += count[m] ? machines[m].active : machines[m].idle;
+                    power_sum.add(count[m] ? machines[m].active : machines[m].idle);
                 }
+                const double power = power_sum.value();
                 const auto& prices = tariffs[r];
                 while (tariff_index < prices.size() && prices[tariff_index].end <= start)
                     ++tariff_index;
@@ -238,9 +250,9 @@ class Engine {
             }
             result.demands[r] = windows.empty() ? 0 : rates[r] * *std::max_element(windows.begin(), windows.end());
         }
-        double demand = 0;
-        for (double item : result.demands) demand += item;
-        result.total = result.tou + demand;
+        Sum demand;
+        for (double item : result.demands) demand.add(item);
+        result.total = result.tou + demand.value();
         return result;
     }
 

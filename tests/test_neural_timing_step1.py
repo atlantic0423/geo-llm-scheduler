@@ -154,6 +154,31 @@ def test_native_output_and_verification_modes() -> None:
         engine.expand(group, np.zeros((2, 3)))
 
 
+@pytest.mark.skipif(
+    importlib.util.find_spec("_neural_timing") is None, reason="Build Step 1 native module"
+)
+def test_native_resource_sum_on_compute_tolerance() -> None:
+    p = _example()
+    # With naive summation the last job fits at time zero. Reference float
+    # summation is one ulp greater and has to move it to the completion event.
+    weights = (
+        0.07930798437160504,
+        0.09015144089188892,
+        0.07613875315265198,
+        0.07457933705164416,
+        0.0764332759298037,
+        0.6033892096024062,
+    )
+    jobs = tuple(
+        Job(str(i), 0, Profile(10, compute, 1), Profile(1, 0.1, 1))
+        for i, compute in enumerate(weights)
+    )
+    p = replace(p, jobs=jobs)
+    group = build_witnesses(p, (0, 1) * len(jobs))
+    result = BatchEngine(p).expand(group, np.zeros((1, 12)), verify="all")
+    assert result["starts"][0, 10] == 10
+
+
 def test_public_signed_contracts(monkeypatch: pytest.MonkeyPatch) -> None:
     root = Path(__file__).resolve().parents[3] / "outputs/stress_bench_v2_dev_20261129"
     if not root.is_dir():
