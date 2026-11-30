@@ -13,7 +13,7 @@
 $env:PYTHONPATH = "$PWD/src;$PWD/build/neural_timing_step3"
 python scripts/run_neural_spatial.py --data $FrozenData --index-sha256 $IndexSha --jobs 200 --case-index 0 --seed 31001 --arm rule --out $RuleOutput
 python scripts/run_neural_spatial.py --data $FrozenData --index-sha256 $IndexSha --jobs 200 --case-index 0 --seed 31001 --arm hybrid_archive --checkpoint $Checkpoint --checkpoint-sha256 $CheckpointSha --out $HybridOutput
-python scripts/verify_neural_spatial_pair.py --data $FrozenData --rule $RuleOutput/result.json --hybrid $HybridOutput/result.json --out $PairAudit
+python scripts/verify_neural_spatial_pair.py --data $FrozenData --rule $RuleOutput --hybrid $HybridOutput --out $PairAudit
 ```
 
 目录须为新目录。默认墙钟为 50、100、200 任务各 600、1200、2400 秒。仅开发筛选可用 `--seconds` 缩短预算。终态档案写出 MS、开始时刻和 exact 目标值，可离线重新计算。

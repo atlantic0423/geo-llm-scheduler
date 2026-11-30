@@ -62,11 +62,13 @@ def _score(
             ("flow", TOL.time),
             ("bill", TOL.cost),
             ("tou", TOL.cost),
-            ("demand", TOL.cost),
         ):
             value = getattr(actual, field)
             error[field] = max(error[field], abs(value - row[field]))
             assert close(value, row[field], atol), (field, value, row[field])
+        for region, (value, recorded) in enumerate(zip(actual.demand, row["demand"], strict=True)):
+            error["demand"] = max(error["demand"], abs(value - recorded))
+            assert close(value, recorded, TOL.cost), ("demand", region, value, recorded)
         candidates.append(Candidate(g, s, actual, row["origin"]))
     assert candidates
     assert len({identity(c) for c in candidates}) == len(candidates)

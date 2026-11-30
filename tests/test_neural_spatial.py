@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import importlib
+import json
 import random
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -180,6 +183,23 @@ def test_deadline_discards_the_whole_unfinished_transaction() -> None:
     assert r["counts"]["learned_expanded_slots"] == 14
     assert r["archive_totals"]["attempts"] == r["counts"]["committed_slots"] == 27
     assert max(h["elapsed_s"] for h in r["history"]) < r["budget_s"]
+
+
+def test_pair_audit_recomputes_serialized_regional_demand(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("_neural_timing")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "scripts"))
+    verifier = importlib.import_module("verify_neural_spatial_pair")
+    problem = make_problem()
+    result = json.loads(json.dumps(search_spatial(problem, 99, 30.0, max_proposals=1)))
+    result["manifest"] = {"jobs": 12, "case_index": 0, "index_sha256": "", "input_sha256": ""}
+    monkeypatch.setattr(verifier, "instance_spec", lambda *_: (Path(), {"sha256": ""}))
+    monkeypatch.setattr(verifier, "load_instance", lambda _: problem)
+    frame = Frame.fit([(p["flow"], p["bill"]) for p in result["archive"]])
+    score = verifier._score(Path(), result, frame, float("inf"))
+    assert score["archive_exact_max_abs_error"] == {"flow": 0, "bill": 0, "tou": 0, "demand": 0}
+    result["archive"][0]["demand"][0] += 1
+    with pytest.raises(AssertionError, match="demand"):
+        verifier._score(Path(), result, frame, float("inf"))
 
 
 def test_frozen_policy_seven_slots_keep_their_original_exact_points() -> None:
