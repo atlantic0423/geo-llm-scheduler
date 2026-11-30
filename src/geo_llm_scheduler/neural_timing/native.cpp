@@ -17,6 +17,7 @@
 #include <pybind11/stl.h>
 
 namespace py = pybind11;
+using namespace pybind11::literals;
 using Seconds = std::chrono::duration<double>;
 using Clock = std::chrono::steady_clock;
 using Array = py::array_t<double, py::array::c_style | py::array::forcecast>;
@@ -28,6 +29,7 @@ struct Operation {
 struct Machine {
     int region;
     double memory, idle, active;
+    int roles;
 };
 
 struct Tariff {
@@ -152,12 +154,18 @@ class Engine {
     }
 
     void decode(Row& row, const std::vector<int>& ms, const double* offsets,
-                const std::vector<double>& fallback, const std::vector<int>& fallback_order) const {
+                const std::vector<double>& fallback, const std::vector<int>& fallback_order,
+                const double* anchors = nullptr) const {
         using Key = std::tuple<double, double, int>;  // operation index orders job then phase
         std::vector<Key> initial;
         initial.reserve(releases.size());
+        auto target_time = [&](int o, double ready) {
+            const double wait = anchors ? std::max(0.0, anchors[o] - ready) + offsets[o] : offsets[o];
+            return ready + wait;
+        };
         for (std::size_t i = 0; i < releases.size(); ++i)
-            initial.emplace_back(releases[i] + offsets[2*i], ops[2*i].duration, static_cast<int>(2*i));
+            initial.emplace_back(target_time(static_cast<int>(2*i), releases[i]),
+                                 ops[2*i].duration, static_cast<int>(2*i));
         std::priority_queue<Key, std::vector<Key>, std::greater<Key>> queue(
             std::greater<Key>{}, std::move(initial));
         std::vector<Calendar> calendars(machines.size());
@@ -182,7 +190,7 @@ class Engine {
             row.order.push_back(o);
             if (!(o % 2)) {
                 const double ready = end + (m == ms[o + 1] ? 0.0 : kv[o/2]);
-                queue.emplace(ready + offsets[o+1], ops[o+1].duration, o+1);
+                queue.emplace(target_time(o+1, ready), ops[o+1].duration, o+1);
             }
         }
     }
@@ -262,14 +270,110 @@ class Engine {
         for (std::size_t o = 0; o < ms.size(); ++o) {
             if (ms[o] < 0 || static_cast<std::size_t>(ms[o]) >= machines.size())
                 throw std::invalid_argument("Invalid machine index");
-            grouped[machines[ms[o]].region].push_back(static_cast<int>(o));
+            const auto& m = machines[ms[o]];
+            if (!(m.roles & (1 << (o%2))) || ops[o].compute > 1 || ops[o].memory > m.memory)
+                throw std::invalid_argument("Ineligible assignment");
+            if (o%2 && machines[ms[o-1]].region != m.region)
+                throw std::invalid_argument("P/D must share region");
+            grouped[m.region].push_back(static_cast<int>(o));
         }
         return grouped;
     }
 
+    double ready(const std::vector<int>& ms, const std::vector<double>& starts, int o) const {
+        if (!(o%2)) return releases[o/2];
+        return (starts[o-1]+ops[o-1].duration) + (ms[o] != ms[o-1] ? kv[o/2] : 0.0);
+    }
+
+    double tariff_integral(int r,double a,double b) const {
+        Sum sum;
+        for (const auto& t:tariffs[r]) {
+            if (t.start>=b) break;
+            if (t.end>a)
+                sum.add(std::max(0.0,std::min(t.end,b)-std::max(t.start,a))*t.price);
+        }
+        return sum.value();
+    }
+
+    Row ordered(const std::vector<int>& ms, bool serial) const {
+        using Key = std::pair<double,int>;
+        std::priority_queue<Key,std::vector<Key>,std::greater<Key>> queue;
+        for (int o = 0; o < static_cast<int>(ops.size()); o+=2) {
+            double priority = serial ? releases[o/2] :
+                (ops[o].duration+ops[o+1].duration)+(ms[o]!=ms[o+1] ? kv[o/2] : 0.0);
+            queue.emplace(priority,o);
+        }
+        Row row;
+        row.starts.resize(ops.size());
+        std::vector<Calendar> calendars(machines.size());
+        double previous_end = 0;
+        while (!queue.empty()) {
+            const auto [priority,o] = queue.top();
+            queue.pop();
+            const int m = ms[o];
+            const double release = ready(ms,row.starts,o);
+            const double start = serial ? std::max(release, previous_end) :
+                earliest(calendars[m],o,m,release);
+            previous_end = start + ops[o].duration;
+            if (previous_end > horizon) {
+                row.fallback = true;
+                return row;
+            }
+            if (!serial) commit(calendars[m],o,start);
+            row.starts[o] = start;
+            row.order.push_back(o);
+            if (!(o%2)) queue.emplace(serial ? priority : ops[o+1].duration,o+1);
+        }
+        return row;
+    }
+
+    // Frozen-profile diagnostics remove only the queried operation. Recompute
+    // its active segments in operation order and reuse all unmodified sums.
+    std::pair<std::vector<double>,std::vector<double>> waits(
+        const std::vector<int>& ms,const std::vector<double>& starts) const {
+        std::vector<Calendar> calendars(machines.size());
+        for (int o = 0; o < static_cast<int>(ops.size()); ++o) {
+            const auto m=ms[o];
+            commit(calendars[m],o,starts[o]);
+        }
+        std::vector<double> ready_times(ops.size()), resource(ops.size());
+        for (int o = 0; o < static_cast<int>(ops.size()); ++o) {
+            const int m = ms[o];
+            auto& c = calendars[m];
+            const auto first = index(c,starts[o]);
+            const auto end = index(c,starts[o]+ops[o].duration);
+            std::vector<SegmentLoad> restore;
+            for (auto k=first; k<end; ++k) {
+                restore.push_back(c.loads[k]);
+                Sum compute, memory;
+                for (const auto& item:c.items)
+                    if (item.operation!=o && item.start<=c.bounds[k] && c.bounds[k]<item.end) {
+                        compute.add(ops[item.operation].compute);
+                        memory.add(ops[item.operation].memory);
+                    }
+                c.loads[k] = {compute.value(),memory.value()};
+            }
+            ready_times[o] = ready(ms,starts,o);
+            double start = ready_times[o];
+            const auto& profile = ops[o];
+            auto j = std::upper_bound(c.bounds.begin(), c.bounds.end(), start) - c.bounds.begin() - 1;
+            for (; j+1 < static_cast<std::ptrdiff_t>(c.bounds.size()); ++j) {
+                if (j < 0) continue;
+                if (c.bounds[j] >= start + profile.duration) break;
+                const auto& load = c.loads[j];
+                if (over(profile.compute+load.compute,1.0,compute_tol,relative) ||
+                    over(profile.memory+load.memory,machines[m].memory,memory_tol,relative))
+                    start=c.bounds[j+1];
+            }
+            resource[o] = std::max(0.0,start-ready_times[o]);
+            std::copy(restore.begin(),restore.end(),c.loads.begin()+first);
+        }
+        return {std::move(ready_times),std::move(resource)};
+    }
+
 public:
     Engine(const std::vector<std::tuple<double,double,double>>& profiles,
-           const std::vector<std::tuple<int,double,double,double>>& servers,
+           const std::vector<std::tuple<int,double,double,double,int>>& servers,
            const std::vector<std::vector<std::tuple<double,double,double>>>& prices,
            std::vector<double> release, std::vector<double> delay, std::vector<double> demand,
            double relative_tol, double compute_tolerance, double memory_tolerance)
@@ -277,9 +381,9 @@ public:
           relative(relative_tol), compute_tol(compute_tolerance), memory_tol(memory_tolerance) {
         for (auto [duration, compute, memory] : profiles) ops.push_back({duration, compute, memory});
         regional_machines.resize(prices.size());
-        for (auto [region, memory, idle, active] : servers) {
+        for (auto [region, memory, idle, active, roles] : servers) {
             regional_machines.at(region).push_back(static_cast<int>(machines.size()));
-            machines.push_back({region, memory, idle, active});
+            machines.push_back({region, memory, idle, active, roles});
         }
         for (const auto& region : prices) {
             auto& row = tariffs.emplace_back();
@@ -288,19 +392,213 @@ public:
         }
     }
 
+    py::dict prepare(const std::vector<int>& ms, bool features) const {
+        const auto regional = group(ms);
+        std::vector<std::pair<std::string,Row>> rows;
+        std::vector<std::vector<double>> loads;
+        std::vector<double> gaps, release, resource;
+        {
+            py::gil_scoped_release unlocked;
+            Row zero;
+            const std::vector<double> offsets(ops.size(),0);
+            decode(zero,ms,offsets.data(),{},{});
+            auto shorter=ordered(ms,false);
+            if (!zero.fallback) rows.emplace_back("zero_target",std::move(zero));
+            if (!shorter.fallback && (rows.empty() || shorter.starts!=rows[0].second.starts))
+                rows.emplace_back("short_remaining",std::move(shorter));
+            if (rows.empty()) {
+                auto serial=ordered(ms,true);
+                if (!serial.fallback) rows.emplace_back("serial",std::move(serial));
+            }
+            for (auto& entry:rows) entry.second.bill=charge(ms,entry.second.starts,regional);
+            std::stable_sort(rows.begin(),rows.end(),[](const auto& a,const auto& b) {
+                return std::tie(a.second.bill.flow,a.second.bill.total) <
+                       std::tie(b.second.bill.flow,b.second.bill.total);
+            });
+            if (features && !rows.empty()) {
+                const auto& best=rows[0].second;
+                std::tie(release,resource)=waits(ms,best.starts);
+                loads.resize(machines.size(),std::vector<double>(3,0));
+                std::vector<std::vector<std::pair<double,double>>> intervals(machines.size());
+                for (std::size_t o=0;o<ops.size();++o) {
+                    const auto& op=ops[o];
+                    loads[ms[o]][0]+=op.duration*op.compute;
+                    loads[ms[o]][1]+=op.duration*op.memory;
+                    intervals[ms[o]].emplace_back(best.starts[o],best.starts[o]+op.duration);
+                }
+                for (std::size_t m=0;m<machines.size();++m) {
+                    std::sort(intervals[m].begin(),intervals[m].end());
+                    double last=0;
+                    for (auto [a,b]:intervals[m]) {
+                        loads[m][2]+=std::max(0.0,b-std::max(last,a));
+                        last=std::max(last,b);
+                    }
+                }
+                for (auto w:best.bill.windows) {
+                    std::sort(w.begin(),w.end(),std::greater<double>());
+                    gaps.push_back(w.empty() ? 0 : w[0]-(w.size()>1 ? w[1] : 0));
+                }
+            }
+        }
+        py::list frontier;
+        double best_bill=std::numeric_limits<double>::infinity();
+        for (const auto& [origin,row]:rows) {
+            if (row.bill.total>=best_bill) continue;
+            best_bill=row.bill.total;
+            frontier.append(py::dict("origin"_a=origin,"starts"_a=row.starts,"order"_a=row.order,
+                "flow"_a=row.bill.flow,"bill"_a=row.bill.total,"tou"_a=row.bill.tou,
+                "demand"_a=row.bill.demands,"windows"_a=row.bill.windows,"horizon"_a=row.bill.horizon));
+        }
+        return py::dict("frontier"_a=frontier,"ready"_a=release,"resource_wait"_a=resource,
+                        "machine_load"_a=loads,"peak_gap"_a=gaps);
+    }
+
+    // BILL4 prefix path scoring. The caller supplies Python's actual
+    // randrange stream so arbitrary candidate-list sizes retain its RNG law.
+    py::dict bill_guide(const std::vector<int>& jobs,double weight,const py::object& pick) const {
+        using Pair=std::pair<double,double>;
+        using Union=std::vector<Pair>;
+        using WindowRows=std::vector<std::vector<double>>;
+        struct Trial {
+            int p,d;
+            double ps,ds,flow,h,delta_tou,cost;
+            std::vector<std::pair<int,Union>> unions;
+            WindowRows delta;
+        };
+        std::vector<Calendar> calendars(machines.size());
+        std::vector<Union> busy(machines.size());
+        std::vector<double> idle(rates.size());
+        for (std::size_t r=0;r<rates.size();++r) {
+            Sum sum;
+            for (int m:regional_machines[r]) sum.add(machines[m].idle);
+            idle[r]=sum.value();
+        }
+        WindowRows energy(rates.size());
+        std::vector<int> ms(ops.size());
+        std::vector<double> starts(ops.size());
+        double prefix_h=0,active_tou=0;
+        auto eligible=[&](int o,int m) {
+            return (machines[m].roles&(1<<(o%2))) && ops[o].memory<=machines[m].memory;
+        };
+        auto combine=[](Union current,const std::vector<Pair>& extra) {
+            current.insert(current.end(),extra.begin(),extra.end());
+            std::sort(current.begin(),current.end());
+            Union merged;
+            for (auto [a,b]:current)
+                if (!merged.empty() && a<=merged.back().second)
+                    merged.back().second=std::max(merged.back().second,b);
+                else merged.emplace_back(a,b);
+            return merged;
+        };
+        for (int j:jobs) {
+            const int p=2*j,d=p+1;
+            std::vector<Trial> trials;
+            for (int m=0;m<static_cast<int>(machines.size());++m) {
+                if (!eligible(p,m)) continue;
+                const double ps=earliest(calendars[m],p,m,releases[j]);
+                const double pe=ps+ops[p].duration;
+                for (int n=0;n<static_cast<int>(machines.size());++n) {
+                    if (!eligible(d,n) || machines[m].region!=machines[n].region) continue;
+                    const double ds=earliest(calendars[n],d,n,pe+(m==n?0:kv[j]));
+                    const double de=ds+ops[d].duration;
+                    Trial t{m,n,ps,ds,de-releases[j],std::max(prefix_h,de),0,0,{},
+                            WindowRows(rates.size())};
+                    if (t.h>horizon) throw std::invalid_argument("BILL4 prefix exceeds tariff horizon");
+                    const auto count=static_cast<std::size_t>(std::ceil(t.h/900));
+                    for (auto& row:t.delta) row.resize(count);
+                    if (m==n) t.unions.emplace_back(m,combine(busy[m],{{ps,pe},{ds,de}}));
+                    else {
+                        t.unions.emplace_back(m,combine(busy[m],{{ps,pe}}));
+                        t.unions.emplace_back(n,combine(busy[n],{{ds,de}}));
+                    }
+                    for (const auto& [machine,updated]:t.unions) {
+                        const int r=machines[machine].region;
+                        const double kw=machines[machine].active-machines[machine].idle;
+                        for (int sign:{-1,1}) {
+                            const auto& intervals=sign<0?busy[machine]:updated;
+                            const double power=sign*kw;
+                            for (auto [a,b]:intervals) {
+                                for (auto w=static_cast<std::size_t>(std::floor(a/900));
+                                     w<static_cast<std::size_t>(std::ceil(b/900));++w) {
+                                    const double overlap=std::max(0.0,
+                                        std::min(b,(w+1)*900.0)-std::max(a,w*900.0));
+                                    t.delta[r][w]+=power*overlap;
+                                }
+                                t.delta_tou+=power*tariff_integral(r,a,b)/3600;
+                            }
+                        }
+                    }
+                    Sum idle_tou, demand;
+                    for (std::size_t r=0;r<rates.size();++r) {
+                        idle_tou.add(idle[r]*tariff_integral(static_cast<int>(r),0,t.h)/3600);
+                        double peak=0;
+                        for (std::size_t w=0;w<count;++w) {
+                            const double e=w<energy[r].size()?energy[r][w]:0.0;
+                            const double overlap=std::max(0.0,std::min(900.0,t.h-w*900.0));
+                            peak=std::max(peak,((e+t.delta[r][w])+idle[r]*overlap)/900);
+                        }
+                        demand.add(rates[r]*peak);
+                    }
+                    t.cost=((active_tou+t.delta_tou)+idle_tou.value())+demand.value();
+                    trials.push_back(std::move(t));
+                }
+            }
+            if (trials.empty()) throw std::invalid_argument("No BILL4 paths");
+            auto by_cost=[](const Trial& a,const Trial& b){return a.cost<b.cost;};
+            auto by_flow=[](const Trial& a,const Trial& b){return a.flow<b.flow;};
+            auto [c0,c1]=std::minmax_element(trials.begin(),trials.end(),by_cost);
+            auto [f0,f1]=std::minmax_element(trials.begin(),trials.end(),by_flow);
+            const double cspan=c1->cost-c0->cost, fspan=f1->flow-f0->flow;
+            // Very small cost ranges magnify rounding. Defer the whole
+            // guide to the Python implementation when such a range matters.
+            if (cspan>0 && cspan<1e-10)
+                return py::dict("reference_required"_a=true);
+            std::vector<double> scores;
+            for (const auto& t:trials)
+                scores.push_back((1-weight)*(t.cost-c0->cost)/(cspan?cspan:1) +
+                                 weight*(t.flow-f0->flow)/(fspan?fspan:1));
+            auto [lo,hi]=std::minmax_element(scores.begin(),scores.end());
+            const double threshold=(*lo+0.05*(*hi-*lo))+1e-12;
+            std::vector<int> rcl;
+            for (int i=0;i<static_cast<int>(scores.size());++i)
+                if (scores[i]<=threshold) rcl.push_back(i);
+            Trial& chosen=trials[rcl[pick(rcl.size()).cast<std::size_t>()]];
+            ms[p]=chosen.p; ms[d]=chosen.d;
+            starts[p]=chosen.ps; starts[d]=chosen.ds;
+            commit(calendars[chosen.p],p,chosen.ps);
+            commit(calendars[chosen.d],d,chosen.ds);
+            active_tou+=chosen.delta_tou;
+            prefix_h=chosen.h;
+            for (auto& [m,updated]:chosen.unions) busy[m]=std::move(updated);
+            for (std::size_t r=0;r<energy.size();++r) {
+                energy[r].resize(chosen.delta[r].size());
+                for (std::size_t w=0;w<energy[r].size();++w)
+                    energy[r][w]+=chosen.delta[r][w];
+            }
+        }
+        return py::dict("ms"_a=ms,"starts"_a=starts,"reference_required"_a=false);
+    }
+
     py::dict run(const std::vector<int>& ms, const Array& actions,
                  const std::vector<double>& fallback, const std::vector<int>& fallback_order,
-                 bool emit_windows, int workers, bool profiling) const {
+                 bool emit_windows, int workers, bool profiling,
+                 const std::optional<Array>& anchors, bool endpoint) const {
         if (actions.ndim() != 2 || actions.shape(1) != static_cast<py::ssize_t>(ops.size()))
             throw std::invalid_argument("Expected [K, 2N] offsets");
         const auto k = actions.shape(0);
+        if (anchors && (anchors->ndim()!=2 || anchors->shape(0)!=k ||
+                        anchors->shape(1)!=actions.shape(1)))
+            throw std::invalid_argument("Anchor shape must equal the offset shape");
         if (workers < 1) throw std::invalid_argument("workers must be positive");
         if (fallback.size() != ops.size() || fallback_order.size() != ops.size())
             throw std::invalid_argument("A certified fallback is required");
         const auto* data = actions.data();
+        const auto* absolute = anchors ? anchors->data() : nullptr;
         for (py::ssize_t i = 0; i < actions.size(); ++i) {
             if (!std::isfinite(data[i]) || data[i] < 0)
                 throw std::invalid_argument("Offsets must be finite and nonnegative");
+            if (absolute && (!std::isfinite(absolute[i]) || absolute[i]<-1))
+                throw std::invalid_argument("Anchors must be finite and >= -1");
         }
         auto region_ops = group(ms);
         std::vector<Row> output(k);
@@ -313,7 +611,14 @@ public:
                     for (py::ssize_t i = worker; i < k; i += count) {
                         auto& row = output[i];
                         const auto begin = profiling ? Clock::now() : Clock::time_point{};
-                        decode(row, ms, data + i*ops.size(), fallback, fallback_order);
+                        if (endpoint && i==0) {
+                            row.starts=fallback;
+                            row.order=fallback_order;
+                        } else {
+                            const auto pos=i*ops.size();
+                            decode(row, ms, data+pos, fallback, fallback_order,
+                                   absolute ? absolute+pos : nullptr);
+                        }
                         const auto decoded = profiling ? Clock::now() : Clock::time_point{};
                         row.bill = charge(ms, row.starts, region_ops);
                         if (profiling) {
@@ -368,9 +673,11 @@ public:
 PYBIND11_MODULE(_neural_timing, module) {
     py::class_<Engine>(module, "Engine")
         .def(py::init<const std::vector<std::tuple<double,double,double>>&,
-                      const std::vector<std::tuple<int,double,double,double>>&,
+                      const std::vector<std::tuple<int,double,double,double,int>>&,
                       const std::vector<std::vector<std::tuple<double,double,double>>>&,
                       std::vector<double>, std::vector<double>, std::vector<double>,
                       double, double, double>())
+        .def("prepare", &Engine::prepare)
+        .def("bill_guide", &Engine::bill_guide)
         .def("run", &Engine::run);
 }

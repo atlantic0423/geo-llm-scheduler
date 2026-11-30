@@ -42,6 +42,7 @@ def _reserve(
     order: tuple[int, ...] | None = None,
     *,
     serial: bool = False,
+    anchors: tuple[float, ...] | None = None,
 ) -> Reservation:
     starts = [-1.0] * problem.operation_count
     committed: list[int] = []
@@ -51,7 +52,8 @@ def _reserve(
     serial_end = 0.0
 
     def push(o: int, ready: float) -> None:
-        heapq.heappush(queue, (ready + offsets[o], problem.profile(o).duration, o // 2, o % 2))
+        delay = offsets[o] if anchors is None else max(0.0, anchors[o] - ready) + offsets[o]
+        heapq.heappush(queue, (ready + delay, problem.profile(o).duration, o // 2, o % 2))
 
     if order is None:
         for job, item in enumerate(problem.jobs):
@@ -85,10 +87,22 @@ def _reserve(
     return Reservation(tuple(starts), tuple(committed))
 
 
-def reserve(problem: ProblemInstance, ms: Sequence[int], offsets: Sequence[float]) -> Reservation:
+def reserve(
+    problem: ProblemInstance,
+    ms: Sequence[int],
+    offsets: Sequence[float],
+    *,
+    anchors: Sequence[float] | None = None,
+) -> Reservation:
     """Reserve each operation at the first continuous feasible start after its target."""
     genotype = space_genotype(problem, ms)
-    return _reserve(problem, genotype, _validated_offsets(problem, offsets))
+    targets = None if anchors is None else tuple(map(float, anchors))
+    if targets is not None and (
+        len(targets) != problem.operation_count
+        or any(not math.isfinite(t) or t < -1 for t in targets)
+    ):
+        raise ValueError("Invalid absolute anchors")
+    return _reserve(problem, genotype, _validated_offsets(problem, offsets), anchors=targets)
 
 
 def _validated_offsets(problem: ProblemInstance, offsets: Sequence[float]) -> tuple[float, ...]:

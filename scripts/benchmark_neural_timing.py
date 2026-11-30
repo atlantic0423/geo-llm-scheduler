@@ -190,7 +190,11 @@ def main() -> None:
     parser.add_argument("--reps", type=int, default=32)
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--native-est-only", action="store_true")
     args = parser.parse_args()
+    if args.native_est_only:
+        _native_est_benchmark(args.dev, args.out, args.reps, args.warmups, args.threads)
+        return
     rows = []
     for family in ("F02", "F06", "F10"):
         for n in (50, 100, 200):
@@ -227,6 +231,67 @@ def main() -> None:
         writer = csv.DictWriter(target, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+
+
+def _native_est_benchmark(dev: Path, out: Path, reps: int, warmups: int, threads: int) -> None:
+    rows: list[dict[str, Any]] = []
+    for n, budget in ((50, 600), (100, 1200), (200, 2400)):
+        for f in (2, 6, 10):
+            name = f"F{f:02d}_{n}"
+            p = load_instance(dev / "dev_30" / f"{name}.json")
+            rng = random.Random(SEED + 100 * n + f)
+            engine = BatchEngine(p)
+            actions = actions_for(p, rng)
+            actions[-1] = actions[-2]
+            keys = list(dict.fromkeys(sample_ms(p, rng) for _ in range(reps + warmups)))
+            assert len(keys) == reps + warmups
+            for workers in (1, threads):
+                times: dict[str, list[float]] = {
+                    key: [] for key in ("prepare", "expand", "combined")
+                }
+                for index, ms in enumerate(keys):
+                    t = time.perf_counter()
+                    group = engine.extract_est_features(ms)
+                    a = time.perf_counter()
+                    result = engine.expand(group, actions, workers=workers, endpoint=True)
+                    b = time.perf_counter()
+                    assert result["feasible"].all()
+                    if index >= warmups:
+                        times["prepare"].append(a - t)
+                        times["expand"].append(b - a)
+                        times["combined"].append(b - t)
+                for stage, values in times.items():
+                    _store(
+                        rows,
+                        {"case": name, "jobs": n, "budget_seconds": budget, "workers": workers},
+                        stage,
+                        "new_ms_k20",
+                        values,
+                    )
+    budgets = {}
+    for n, b in ((50, 600), (100, 1200), (200, 2400)):
+        q = [r for r in rows if r["jobs"] == n and r["workers"] == 1 and r["stage"] == "combined"]
+        med = statistics.median(r["p50_ms"] for r in q)
+        tail = max(r["p95_ms"] for r in q)
+        raw = int(1000 * b / med)
+        conserv = int(850 * b / tail)
+        budgets[n] = {
+            "p50_ms": med,
+            "worst_p95_ms": tail,
+            "skeletons": raw,
+            "generations": raw // 16,
+            "p95_85_skeletons": conserv,
+            "p95_85_generations": conserv // 16,
+        }
+    dump(
+        out / "est_native_benchmark.json",
+        {"reps": reps, "warmups": warmups, "rows": rows, "budgets": budgets},
+    )
+    with (out / "est_native_benchmark.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    print("Native timings", budgets, flush=True)
 
 
 if __name__ == "__main__":

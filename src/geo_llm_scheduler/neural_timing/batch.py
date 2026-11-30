@@ -4,17 +4,19 @@ from __future__ import annotations
 
 import importlib
 import math
-from collections.abc import Iterable
+import random
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 from numpy.typing import ArrayLike
 
-from geo_llm_scheduler.domain.models import Candidate, ProblemInstance, Schedule
+from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate, tied_peaks
 from geo_llm_scheduler.io.validation import validate_problem
 from geo_llm_scheduler.neural_timing.decoder import Reservation, certify, reserve
-from geo_llm_scheduler.neural_timing.witness import WitnessSet
+from geo_llm_scheduler.neural_timing.witness import WitnessSet, build_witnesses
 from geo_llm_scheduler.utils.numeric import TOL
 
 
@@ -35,6 +37,22 @@ def _compare(
     return {"absolute": absolute, "relative_nonzero_reference": relative}
 
 
+@dataclass(frozen=True)
+class NativeWitnesses:
+    """A native EST frontier with optional frozen-schedule features."""
+
+    problem: ProblemInstance
+    genotype: Genotype
+    payload: dict[str, Any]
+    static: dict[str, np.ndarray]
+
+    @property
+    def fastest(self) -> dict[str, Any] | None:
+        """Return the fastest member, or no witness for this legal skeleton."""
+        rows = self.payload["frontier"]
+        return rows[0] if rows else None
+
+
 class BatchEngine:
     """Compile one immutable Python instance to the native v8 engine.
 
@@ -47,9 +65,28 @@ class BatchEngine:
             raise ValueError("Native Step 1 supports only the v8 two-state power model")
         self.problem = problem
         profiles = [problem.profile(o) for o in range(problem.operation_count)]
+        profiles_raw = [(p.duration, p.compute, p.vram) for p in profiles]
+        self._static = {
+            "operations": np.array(profiles_raw, dtype=np.float64).reshape(-1, 3),
+            "release": np.array([j.release for j in problem.jobs], dtype=np.float64),
+            "kv": np.array([j.kv_delay for j in problem.jobs], dtype=np.float64),
+            "home": np.array([m.region for m in problem.instances], dtype=np.int64),
+            "machine": np.array(
+                [
+                    (m.vram, m.idle_kw, m.active_kw, 0 in m.phases, 1 in m.phases)
+                    for m in problem.instances
+                ],
+                dtype=np.float64,
+            ),
+        }
+        for array in self._static.values():
+            array.flags.writeable = False
         self._engine = importlib.import_module("_neural_timing").Engine(
-            [(p.duration, p.compute, p.vram) for p in profiles],
-            [(m.region, m.vram, m.idle_kw, m.active_kw) for m in problem.instances],
+            profiles_raw,
+            [
+                (m.region, m.vram, m.idle_kw, m.active_kw, sum({1 << p for p in m.phases}))
+                for m in problem.instances
+            ],
             [[(t.start, t.end, t.price) for t in r.tariffs] for r in problem.regions],
             [j.release for j in problem.jobs],
             [j.kv_delay for j in problem.jobs],
@@ -59,15 +96,57 @@ class BatchEngine:
             TOL.vram,
         )
 
+    def build_witnesses(self, ms: Sequence[int], *, features: bool = False) -> NativeWitnesses:
+        """Construct the native EST frontier for a validated spatial skeleton."""
+        key = tuple(ms)
+        if any(type(m) is not int for m in key):
+            raise ValueError("MS indices must be integers")
+        data = self._engine.prepare(key, features)
+        return NativeWitnesses(
+            self.problem,
+            Genotype(key, tuple(o // 2 for o in range(len(key)))),
+            data,
+            self._static,
+        )
+
+    def extract_est_features(self, ms: Sequence[int]) -> NativeWitnesses:
+        """Return the fastest EST schedule and its ready, resource and billing features."""
+        return self.build_witnesses(ms, features=True)
+
+    def guide_bill(self, rng: random.Random, weight: float) -> Genotype:
+        """Replay the native v8 BILL prefix guide with the existing Python RNG ordering."""
+        from geo_llm_scheduler.experiments.initial_bill_mixture import guided_genotype
+
+        state = rng.getstate()
+        jobs = self.problem.jobs
+        style = rng.randrange(3)
+        ties = [rng.random() for _ in jobs]
+        multiplier = (0, 1, -1)[style]
+        order = sorted(
+            range(len(jobs)),
+            key=lambda j: (
+                jobs[j].release,
+                multiplier * (jobs[j].prefill.duration + jobs[j].decode.duration),
+                ties[j],
+            ),
+        )
+        native = self._engine.bill_guide(order, weight, rng.randrange)
+        if native["reference_required"]:
+            rng.setstate(state)
+            return guided_genotype(self.problem, "BILL", rng, weight, accelerated=True)[0]
+        return Genotype(tuple(native["ms"]), tuple(j for j in order for _ in (0, 1)))
+
     def expand(
         self,
-        witnesses: WitnessSet,
+        witnesses: WitnessSet | NativeWitnesses,
         offsets: ArrayLike,
         *,
         workers: int = 1,
         windows: bool = False,
         verify: str | Iterable[int] = "none",
         profile: bool = False,
+        anchors: ArrayLike | None = None,
+        endpoint: bool = False,
     ) -> dict[str, Any]:
         """Expand [K,2N] offsets in one native call or return explicit MS rejection.
 
@@ -91,6 +170,13 @@ class BatchEngine:
             rows = tuple(verify)
         if any(not 0 <= i < len(actions) for i in rows):
             raise ValueError("Verification index out of range")
+        absolute = None if anchors is None else np.ascontiguousarray(anchors, dtype=np.float64)
+        if absolute is not None and (
+            absolute.shape != actions.shape
+            or not np.isfinite(absolute).all()
+            or (absolute < -1).any()
+        ):
+            raise ValueError("Invalid absolute anchor matrix")
         if witnesses.fastest is None:
             if not np.all(np.isfinite(actions)) or np.any(actions < 0):
                 raise ValueError("Offsets must be finite and nonnegative")
@@ -101,23 +187,44 @@ class BatchEngine:
                 "verified": [],
             }
         fastest = witnesses.fastest
+        if isinstance(fastest, dict):
+            starts, order = fastest["starts"], fastest["order"]
+        else:
+            starts, order = fastest.candidate.schedule.starts, fastest.commit_order
         result: dict[str, Any] = self._engine.run(
             witnesses.genotype.ms,
             actions,
-            fastest.candidate.schedule.starts,
-            fastest.commit_order,
+            starts,
+            order,
             windows or bool(rows),
             workers,
             profile,
+            absolute,
+            endpoint,
         )
         result["feasible"] = np.ones(len(actions), dtype=bool)
         result["reason"] = None
-        result["verified"] = [self._verify(witnesses, actions, result, i) for i in rows]
+        if rows:
+            reference = (
+                build_witnesses(self.problem, witnesses.genotype.ms)
+                if isinstance(witnesses, NativeWitnesses)
+                else witnesses
+            )
+            result["verified"] = [
+                self._verify(reference, actions, result, i, absolute, endpoint) for i in rows
+            ]
+        else:
+            result["verified"] = []
         if not windows:
             result.pop("windows")
         return result
 
-    def certify_row(self, witnesses: WitnessSet, batch: dict[str, Any], row: int) -> Candidate:
+    def certify_row(
+        self,
+        witnesses: WitnessSet | NativeWitnesses,
+        batch: dict[str, Any],
+        row: int,
+    ) -> Candidate:
         """Materialize one native row through the exact archive gateway."""
         if witnesses.problem is not self.problem:
             raise ValueError("Fallback witnesses belong to a different input")
@@ -135,14 +242,19 @@ class BatchEngine:
         actions: np.ndarray,
         result: dict[str, Any],
         i: int,
+        anchors: np.ndarray | None = None,
+        endpoint: bool = False,
     ) -> dict[str, Any]:
         ms = witnesses.genotype.ms
-        reference = reserve(self.problem, ms, actions[i])
+        reference = reserve(
+            self.problem, ms, actions[i], anchors=None if anchors is None else anchors[i]
+        )
         fallback = reference.reason is not None
-        if fallback:
+        if fallback or (endpoint and i == 0):
             assert witnesses.fastest is not None
             starts = witnesses.fastest.candidate.schedule.starts
             order = witnesses.fastest.commit_order
+            fallback = not (endpoint and i == 0)
         else:
             starts, order = reference.starts, reference.commit_order
         assert bool(result["fell_back"][i]) == fallback

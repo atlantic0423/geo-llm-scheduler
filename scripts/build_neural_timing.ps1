@@ -1,10 +1,11 @@
 param(
     [string]$Python = 'D:/Anaconda3/envs/study/python.exe',
-    [string]$MSVC = 'D:/VSBuildTools/VC/Auxiliary/Build/vcvars64.bat'
+    [string]$MSVC = 'D:/VSBuildTools/VC/Auxiliary/Build/vcvars64.bat',
+    [string]$BuildDirectory = 'build/neural_timing'
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $repo 'build/neural_timing'
+$build = Join-Path $repo $BuildDirectory
 Push-Location $repo
 try {
     $env:DISTUTILS_USE_SDK = '1'
