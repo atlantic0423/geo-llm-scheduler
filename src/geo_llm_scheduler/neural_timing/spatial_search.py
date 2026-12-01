@@ -31,9 +31,11 @@ from geo_llm_scheduler.neural_timing.spatial_moves import (
     SpatialDomain,
     initial_skeletons,
 )
+from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive
 from geo_llm_scheduler.utils.numeric import TOL, close
 
 Supplement = Callable[[BatchEngine, NativeWitnesses], dict[str, Any]]
+_SPATIAL_BUDGET_FRACTION = 0.95
 
 
 class _Deadline(TimeoutError):
@@ -74,25 +76,29 @@ def search_spatial(
     capacity: int = 16,
     max_proposals: int | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
+    terminal_polish: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
     The clock starts before initialization. Only complete transactions admitted
-    before the deadline contribute to the final archive and parent library.
+    before the spatial cutoff contribute to the final archive and parent library.
+    When enabled, the last 5% can improve the exact archive with frozen MS only.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
     if max_proposals is not None and max_proposals < 0:
         raise ValueError("Proposal cap must be nonnegative")
     began = clock() if started_at is None else started_at
-    deadline = began + budget_seconds
-
-    def check() -> None:
-        if clock() >= deadline:
-            raise _Deadline
+    spatial_cutoff = (
+        budget_seconds * _SPATIAL_BUDGET_FRACTION if terminal_polish else budget_seconds
+    )
 
     def elapsed() -> float:
         return clock() - began
+
+    def check() -> None:
+        if elapsed() >= spatial_cutoff:
+            raise _Deadline
 
     counts: Counter[str] = Counter()
     initial: Counter[str] = Counter()
@@ -196,7 +202,7 @@ def search_spatial(
         changed = staged.insertions != archive.insertions
         shape = _objectives(staged) if changed else None
         completion = elapsed()
-        if completion >= budget_seconds:
+        if completion >= spatial_cutoff:
             raise _Deadline
         archive, members, frame = staged, next_members, next_frame
         counts["evaluated_skeletons"] += 1
@@ -233,6 +239,7 @@ def search_spatial(
         heartbeat()
         return retained, _digest(removed)
 
+    reached_cutoff = False
     try:
         check()
         domain = SpatialDomain(problem)
@@ -300,6 +307,27 @@ def search_spatial(
                 trace["evicted"] = evicted
     except _Deadline:
         counts["deadline_stops"] += 1
+        reached_cutoff = True
+    terminal = None
+    if terminal_polish and reached_cutoff and archive.members:
+        stage = "terminal"
+        before = {
+            "cutoff_s": spatial_cutoff,
+            "observed_transition_s": elapsed(),
+            "archive": [_serialize(c) for c in archive.members],
+            "archive_attempts": archive.attempts,
+            "archive_insertions": archive.insertions,
+            "evaluated_skeletons": counts["evaluated_skeletons"],
+            "library_sha256": hashlib.sha256(
+                json.dumps([asdict(c) for c in members], separators=(",", ":")).encode()
+            ).hexdigest(),
+        }
+        heartbeat()
+        archive, terminal, updates = refine_archive(
+            problem, archive, random.Random(derive(seed, "step4-terminal")), elapsed, budget_seconds
+        )
+        terminal["before"] = before
+        history.extend(updates)
     return {
         "state": "complete" if archive.members else "no_result",
         "seed": seed,
@@ -308,6 +336,8 @@ def search_spatial(
         "initialization_s": initial_elapsed,
         "stop": stopped,
         "arm": "hybrid_archive" if supplement is not None else "rule",
+        "terminal_enabled": terminal_polish,
+        "terminal": terminal,
         "counts": dict(counts),
         "initial_sources": dict(initial),
         "operator_stats": {name: dict(ops[name]) for name, _ in OPERATORS},

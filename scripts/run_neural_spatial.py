@@ -1,4 +1,4 @@
-"""Run one budgeted Step 3 research arm on signed public-development inputs."""
+"""Run one research arm on hash-pinned validation inputs."""
 
 from __future__ import annotations
 
@@ -97,6 +97,11 @@ def main() -> None:
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--arm", choices=("rule", "hybrid_archive"), required=True)
+    parser.add_argument(
+        "--terminal-polish",
+        action="store_true",
+        help="Reserve the last 5%% for exact timing-only archive refinement",
+    )
     parser.add_argument("--seconds", type=float, help="Explicit short-budget development override")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--checkpoint-sha256")
@@ -131,7 +136,13 @@ def main() -> None:
         dump(args.out / "status.json", row)
 
     result = search_spatial(
-        problem, args.seed, seconds, supplement=serve, started_at=started, on_progress=progress
+        problem,
+        args.seed,
+        seconds,
+        supplement=serve,
+        started_at=started,
+        on_progress=progress,
+        terminal_polish=args.terminal_polish,
     )
     repo = Path(__file__).resolve().parents[1]
     command = ["git", "-C", str(repo)]
@@ -153,6 +164,7 @@ def main() -> None:
             [*command, "status", "--porcelain"], text=True
         ).strip(),
         "mode": "development_short" if args.seconds is not None else "default_budget",
+        "terminal_polish": args.terminal_polish,
         "learned_slots": list(NEURAL_SLOTS) if serve is not None else [],
         "device": args.device if serve is not None else None,
         "ended_utc": datetime.now(timezone.utc).isoformat(),

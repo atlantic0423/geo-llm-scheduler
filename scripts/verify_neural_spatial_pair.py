@@ -11,12 +11,14 @@ from typing import Any
 
 from run_neural_spatial import instance_spec
 
-from geo_llm_scheduler.domain.models import Candidate, Genotype, Schedule
+from geo_llm_scheduler.archive.pareto import dominates
+from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.experiments.metrics import hypervolume
 from geo_llm_scheduler.experiments.stress_v2.ledger import dump
 from geo_llm_scheduler.io.loaders import load_instance
 from geo_llm_scheduler.neural_timing.curve_union import Frame, Point, local_front
+from geo_llm_scheduler.utils.numeric import TOL, close, identity
 
 
 def _sha(path: Path) -> str:
@@ -35,25 +37,29 @@ def _load(folder: Path) -> dict[str, Any]:
     stat = json.loads((folder / "status.json").read_bytes())
     assert stat["state"] == r["state"] == "complete"
     assert stat["result_sha256"] == _sha(p)
-    assert r["stop"] == "budget" and r["elapsed_s"] >= r["budget_s"]
+    assert r["stop"] == "budget"
+    if r.get("terminal_enabled"):
+        assert r["terminal"] is not None
+        assert r["elapsed_s"] >= r["terminal"]["finished_s"] >= 0.95 * r["budget_s"]
+    else:
+        assert r["elapsed_s"] >= r["budget_s"]
     assert len(r["initialization"]) == len(r["library"]) == 16
     return r
 
 
-def _score(
-    data: Path, result: dict[str, Any], frame: Frame, initial_flow_floor: float
-) -> dict[str, Any]:
-    from geo_llm_scheduler.archive.pareto import dominates
-    from geo_llm_scheduler.utils.numeric import TOL, close, identity
-
-    cfg = result["manifest"]
+def _problem(data: Path, cfg: dict[str, Any]) -> ProblemInstance:
     path, entry = instance_spec(data, cfg["index_sha256"], cfg["jobs"], cfg["case_index"])
     assert entry["sha256"] == cfg["input_sha256"]
-    problem = load_instance(path)
-    candidates = []
-    error = {"flow": 0.0, "bill": 0.0, "tou": 0.0, "demand": 0.0}
+    return load_instance(path)
+
+
+def _exact_archive(
+    problem: ProblemInstance, rows: list[dict[str, Any]]
+) -> tuple[list[Candidate], dict[str, float]]:
+    candidates: list[Candidate] = []
+    error = dict.fromkeys(("flow", "bill", "tou", "demand"), 0.0)
     os = tuple(i for i in range(len(problem.jobs)) for _ in range(2))
-    for row in result["archive"]:
+    for row in rows:
         g = Genotype(tuple(row["ms"]), os)
         s = Schedule(tuple(row["starts"]))
         actual = evaluate(problem, g, s)
@@ -78,6 +84,14 @@ def _score(
         for j, b in enumerate(candidates)
         if i != j
     )
+    return candidates, error
+
+
+def _score(
+    data: Path, result: dict[str, Any], frame: Frame, initial_flow_floor: float
+) -> dict[str, Any]:
+    problem = _problem(data, result["manifest"])
+    candidates, error = _exact_archive(problem, result["archive"])
     measured = [c.evaluation.objectives for c in candidates]
     latest = [tuple(x) for x in result["history"][-1]["front"]]
     assert local_front(measured) == tuple(latest)
@@ -97,7 +111,10 @@ def _score(
     assert m.get("archive_attempts_learned", 0) == (
         7 * n if result["arm"] == "hybrid_archive" else 0
     )
-    assert result["archive_totals"]["attempts"] == m["committed_slots"]
+    terminal = (result.get("terminal") or {}).get("counts", {})
+    assert result["archive_totals"]["attempts"] == m["committed_slots"] + terminal.get(
+        "archive_attempts", 0
+    )
     assert (
         sum(m.get(f"archive_attempts_{name}", 0) for name in ("est", "rule", "learned"))
         == m["committed_slots"]
@@ -108,7 +125,9 @@ def _score(
         "initialization_s": result["initialization_s"],
         "evaluated_skeletons": n,
         "committed_slots": m["committed_slots"],
-        "exact_audits": m["python_exact_checks"] + m["bill4_exact_trials"],
+        "exact_audits": m["python_exact_checks"]
+        + m["bill4_exact_trials"]
+        + terminal.get("exact_checks", 0),
         "archive_size": len(candidates),
         "learned_in_final_archive": sum(x.origin == "learned" for x in candidates),
         "final_hv": last,
@@ -125,6 +144,7 @@ def _score(
 def verify_pair(data: Path, rule_dir: Path, hybrid_dir: Path) -> dict[str, Any]:
     """Exact-check both archives, shared parent traces, accounting, and pair metrics."""
     left, right = _load(rule_dir), _load(hybrid_dir)
+    assert not left.get("terminal_enabled") and not right.get("terminal_enabled")
     assert left["arm"] == "rule" and right["arm"] == "hybrid_archive"
     assert left["budget_s"] == right["budget_s"] and left["seed"] == right["seed"]
     assert left["initialization"] == right["initialization"]
