@@ -9,7 +9,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
-from verify_neural_spatial_pair import _envelope, _exact_archive, _load, _problem, _score
+from verify_neural_spatial_pair import _envelope, _exact_archive, _load, _problem, _score, _sha
 
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance, Schedule
@@ -220,13 +220,108 @@ def verify_terminal_pair(data: Path, continuation: Path, polished: Path) -> dict
     }
 
 
+def verify_shared_fork(data: Path, fork: Path, est: Path | None = None) -> dict[str, Any]:
+    """Check both tails against the same signed cutoff state and optional EST control."""
+    index_file = fork / "result.json"
+    index = json.loads(index_file.read_bytes())
+    status = json.loads((fork / "status.json").read_bytes())
+    assert index["state"] == status["state"] == "complete"
+    assert status["result_sha256"] == _sha(index_file)
+    snapshot = json.loads((fork / "snapshot.json").read_bytes())
+    assert snapshot["schema"] == 1
+    encoded = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    snapshot_sha = hashlib.sha256(encoded).hexdigest()
+    assert snapshot_sha == index["snapshot_sha256"]
+    assert set(index["branch_order"]) == {"continuation", "polished"}
+    branches = {}
+    for label, checksum in index["branches"].items():
+        branch = _load(fork / label)
+        assert _sha(fork / label / "result.json") == checksum
+        assert branch["fork"]["role"] == label
+        assert branch["fork"]["snapshot_sha256"] == snapshot_sha
+        assert branch["fork"]["cutoff_s"] == snapshot["cutoff_s"]
+        assert branch["fork"]["tail_budget_s"] == snapshot["tail_budget_s"]
+        assert branch["fork"]["tail_elapsed_s"] == branch["elapsed_s"] - snapshot["cutoff_s"]
+        assert branch["budget_s"] - snapshot["cutoff_s"] == snapshot["tail_budget_s"]
+        branches[label] = branch
+    left, right = branches["continuation"], branches["polished"]
+    prefix = snapshot["prefix"]
+    for field in ("counts", "proposal_trace", "library", "search_frame", "initialization"):
+        assert right[field] == prefix[field], field
+    count = len(prefix["history"])
+    assert left["history"][:count] == prefix["history"] == right["history"][:count]
+    assert all(h["elapsed_s"] < snapshot["cutoff_s"] for h in prefix["history"])
+    before = right["terminal"]["before"]
+    assert before["archive"] == prefix["archive"]
+    assert snapshot["prefix_elapsed_s"] >= before["cutoff_s"] == snapshot["cutoff_s"]
+    pending = snapshot["pending"]
+    complete = len(prefix["proposal_trace"]) - int(pending is not None)
+    assert left["proposal_trace"][:complete] == prefix["proposal_trace"][:complete]
+    if pending is not None:
+        trace = prefix["proposal_trace"][-1]
+        assert trace["outcome"] == "unfinished"
+        child = hashlib.sha256(
+            json.dumps(pending["ms"], separators=(",", ":")).encode()
+        ).hexdigest()
+        assert pending["ms"] in snapshot["seen"] and trace["child"] == child
+        replay = left["proposal_trace"][complete]
+        assert all(replay[k] == trace[k] for k in ("parent", "child", "operator", "empty"))
+    checked = _problem(data, right["manifest"])
+    sources, _ = _exact_archive(checked, prefix["archive"])
+    for c, raw in zip(sources, snapshot["exact_archive"], strict=True):
+        assert raw["schedule"]["starts"] == list(c.schedule.starts)
+        assert raw["genotype"]["ms"] == list(c.genotype.ms)
+        assert raw["genotype"]["os"] == list(c.genotype.os)
+        assert raw["evaluation"]["windows"] == [list(values) for values in c.evaluation.windows]
+    pair = verify_terminal_pair(data, fork / "continuation", fork / "polished")
+    assert pair["continuation_95pct_hv"] == pair["polished_before_hv"]
+    pair["shared_snapshot_sha256"] = snapshot_sha
+    pair["shared_prefix_elapsed_s"] = snapshot["prefix_elapsed_s"]
+    pair["shared_completed_prefix_proposals"] = complete
+    pair["pending_replayed"] = pending is not None
+    pair["branch_order"] = index["branch_order"]
+    if est is not None:
+        control = _load(est)
+        assert control["arm"] == "est" and control["terminal_enabled"]
+        for field in ("instance", "input_sha256", "index_sha256", "source_commit", "native_sha256"):
+            assert control["manifest"][field] == right["manifest"][field]
+        for field in ("seed", "budget_s"):
+            assert control[field] == right[field]
+        for a, b in zip(control["initialization"], right["initialization"], strict=True):
+            assert a["ms"] == b["ms"] and a["source"] == b["source"]
+        _replay(checked, control)
+        group = {"est_polished": control, "rule_polished": right, "rule_continuation": left}
+        frame = Frame.fit([(c["flow"], c["bill"]) for r in group.values() for c in r["archive"]])
+        cap = pair["common_flow_cap_s"]
+        pair["three_arm"] = {
+            name: _score(data, result, frame, cap) for name, result in group.items()
+        }
+        pair["three_arm_frame"] = {
+            "ideal": frame.low,
+            "span": frame.span,
+            "reference": frame.reference,
+        }
+    return pair
+
+
 def main() -> None:
-    """Write an independent pair replay and equal-wall metrics file."""
+    """Write an independent replay for a legacy pairing or a common-state fork."""
     parser = argparse.ArgumentParser()
-    for name in ("data", "continuation", "polished", "out"):
-        parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--data", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--continuation", type=Path)
+    parser.add_argument("--polished", type=Path)
+    parser.add_argument("--fork", type=Path)
+    parser.add_argument("--est", type=Path)
     args = parser.parse_args()
-    result = verify_terminal_pair(args.data, args.continuation, args.polished)
+    if args.fork:
+        if args.continuation or args.polished:
+            parser.error("--fork replaces --continuation and --polished")
+        result = verify_shared_fork(args.data, args.fork, args.est)
+    elif args.continuation and args.polished and not args.est:
+        result = verify_terminal_pair(args.data, args.continuation, args.polished)
+    else:
+        parser.error("Supply --fork or both legacy arm paths")
     dump(args.out, result)
     print(json.dumps(result, ensure_ascii=False), flush=True)
 

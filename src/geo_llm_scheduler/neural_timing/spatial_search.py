@@ -77,24 +77,40 @@ def search_spatial(
     max_proposals: int | None = None,
     on_progress: Callable[[dict[str, Any]], None] | None = None,
     terminal_polish: bool = False,
+    terminal_fork: bool = False,
+    polish_first: bool = False,
+    est_only: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
     The clock starts before initialization. Only complete transactions admitted
     before the spatial cutoff contribute to the final archive and parent library.
-    When enabled, the last 5% can improve the exact archive with frozen MS only.
+    An optional fork computes that prefix once and runs two independently
+    timed suffixes. A partially evaluated proposal is resumed from scratch
+    in the continuation suffix without drawing a new proposal.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
     if max_proposals is not None and max_proposals < 0:
         raise ValueError("Proposal cap must be nonnegative")
+    if terminal_fork and terminal_polish:
+        raise ValueError("Single terminal polishing and a shared-prefix fork are distinct modes")
+    if polish_first and not terminal_fork:
+        raise ValueError("Polish-first order requires a shared-prefix fork")
+    if est_only and supplement is not None:
+        raise ValueError("EST-only search does not support a learning supplement")
     began = clock() if started_at is None else started_at
     spatial_cutoff = (
-        budget_seconds * _SPATIAL_BUDGET_FRACTION if terminal_polish else budget_seconds
+        budget_seconds * _SPATIAL_BUDGET_FRACTION
+        if terminal_polish or terminal_fork
+        else budget_seconds
     )
 
+    tail_started: float | None = None
+    tail_offset = 0.0
+
     def elapsed() -> float:
-        return clock() - began
+        return clock() - began if tail_started is None else tail_offset + (clock() - tail_started)
 
     def check() -> None:
         if elapsed() >= spatial_cutoff:
@@ -111,6 +127,7 @@ def search_spatial(
     seed_rows: list[dict[str, Any]] = []
     proposal_rows: list[dict[str, Any]] = []
     seen: set[MS] = set()
+    pending: Mutation | None = None
     stopped = "budget"
     stage = "initialization"
     initial_elapsed: float | None = None
@@ -141,17 +158,30 @@ def search_spatial(
         nonlocal archive, members, frame
         check()
         counts["est_calls"] += 1
-        group = engine.extract_est_features(ms)
+        group = engine.build_witnesses(ms) if est_only else engine.extract_est_features(ms)
         check()
-        if group.fastest is None:
+        witness = group.fastest
+        if witness is None:
             counts["no_est_witness"] += 1
             return False, None
-        rules = rule_curve(engine, group)
-        assert len(rules["starts"]) == 20
-        counts["rule_expanded_slots"] += 20
-        counts["rule_fallback_slots"] += sum(bool(x) for x in rules["fell_back"])
+        if est_only:
+            counts["est_expanded_slots"] += 1
+            rules = {
+                "starts": [witness["starts"]],
+                "flows": [witness["flow"]],
+                "bills": [witness["bill"]],
+                "feasible": [True],
+                "commit_orders": [witness["order"]],
+                "fell_back": [False],
+            }
+            pieces = [(rules, "est")]
+        else:
+            rules = rule_curve(engine, group)
+            assert len(rules["starts"]) == 20
+            counts["rule_expanded_slots"] += 20
+            counts["rule_fallback_slots"] += sum(bool(x) for x in rules["fell_back"])
+            pieces = [(rules, "rule")]
         check()
-        pieces = [(rules, "rule")]
         if supplement is not None:
             learned = supplement(engine, group)
             assert len(learned["starts"]) == 7
@@ -169,10 +199,9 @@ def search_spatial(
             for row, starts in enumerate(raw["starts"]):
                 check()
                 key = tuple(map(float, starts))
-                label = "est" if via == "rule" and row == 0 else via
+                label = "est" if row == 0 and via != "learned" else via
                 if key not in physical:
-                    proof = engine.certify_row(group, raw, row)
-                    physical[key] = proof
+                    physical[key] = engine.certify_row(group, raw, row)
                     counts["python_exact_checks"] += 1
                 candidate = physical[key]
                 objective = candidate.evaluation.objectives
@@ -184,7 +213,7 @@ def search_spatial(
                         "Native objective differs from the independent exact scorer"
                     )
                 check()
-                if via == "rule":
+                if via != "learned":
                     points.append(objective)
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
@@ -239,6 +268,66 @@ def search_spatial(
         heartbeat()
         return retained, _digest(removed)
 
+    def finish_proposal(attempt: Mutation, trace: dict[str, Any]) -> None:
+        nonlocal pending
+        prior = counts["evaluated_skeletons"]
+        kept, evicted = transaction(attempt.ms, attempt.operator, attempt)
+        trace["outcome"] = (
+            ("retained" if kept else "rejected")
+            if counts["evaluated_skeletons"] > prior
+            else "no_witness"
+        )
+        trace["evicted"] = evicted
+        pending = None
+
+    def spatial_loop() -> None:
+        nonlocal stopped, pending
+        while True:
+            check()
+            if pending is not None:
+                finish_proposal(pending, proposal_rows[-1])
+                continue
+            if max_proposals is not None and counts["proposal_draws"] >= max_proposals:
+                stopped = "proposal_limit"
+                break
+            parent = members[proposal_rng.randrange(len(members))].ms
+            attempt, empty = domain.propose(parent, proposal_rng)
+            counts["proposal_draws"] += 1
+            for op in empty:
+                ops[op]["empty"] += 1
+            trace: dict[str, Any] = {
+                "parent": _digest(parent),
+                "empty": empty,
+                "operator": attempt.operator if attempt else None,
+                "child": _digest(attempt.ms) if attempt else None,
+            }
+            proposal_rows.append(trace)
+            if attempt is None:
+                counts["empty_draws"] += 1
+                trace["outcome"] = "empty"
+                if len(members) == 1 or not domain.active:
+                    stopped = "no_moves"
+                    break
+                heartbeat()
+                continue
+            k = attempt.operator
+            if not domain.valid(attempt.ms):
+                raise AssertionError("Operator emitted an illegal machine pair")
+            ops[k]["proposed"] += 1
+            ops[k]["moved_jobs"] += len(attempt.touched)
+            trace["size"] = len(attempt.touched)
+            trace["kv_delta_seconds"] = attempt.kv_delta_seconds
+            if attempt.ms in seen:
+                ops[k]["duplicate"] += 1
+                counts["duplicate_proposals"] += 1
+                trace["outcome"] = "duplicate"
+                heartbeat()
+                continue
+            seen.add(attempt.ms)
+            trace["outcome"] = "unfinished"
+            pending = attempt
+            finish_proposal(attempt, trace)
+
     reached_cutoff = False
     try:
         check()
@@ -257,63 +346,15 @@ def search_spatial(
             initial_frame = Frame.fit([p for c in members for p in c.points])
             frame = initial_frame
             stage = "search"
-            while True:
-                check()
-                if max_proposals is not None and counts["proposal_draws"] >= max_proposals:
-                    stopped = "proposal_limit"
-                    break
-                parent = members[proposal_rng.randrange(len(members))].ms
-                attempt, empty = domain.propose(parent, proposal_rng)
-                counts["proposal_draws"] += 1
-                for op in empty:
-                    ops[op]["empty"] += 1
-                trace: dict[str, Any] = {
-                    "parent": _digest(parent),
-                    "empty": empty,
-                    "operator": attempt.operator if attempt else None,
-                    "child": _digest(attempt.ms) if attempt else None,
-                }
-                proposal_rows.append(trace)
-                if attempt is None:
-                    counts["empty_draws"] += 1
-                    trace["outcome"] = "empty"
-                    if len(members) == 1 or not domain.active:
-                        stopped = "no_moves"
-                        break
-                    heartbeat()
-                    continue
-                k = attempt.operator
-                if not domain.valid(attempt.ms):
-                    raise AssertionError("Operator emitted an illegal machine pair")
-                ops[k]["proposed"] += 1
-                ops[k]["moved_jobs"] += len(attempt.touched)
-                trace["size"] = len(attempt.touched)
-                trace["kv_delta_seconds"] = attempt.kv_delta_seconds
-                if attempt.ms in seen:
-                    ops[k]["duplicate"] += 1
-                    counts["duplicate_proposals"] += 1
-                    trace["outcome"] = "duplicate"
-                    heartbeat()
-                    continue
-                seen.add(attempt.ms)
-                prior = counts["evaluated_skeletons"]
-                trace["outcome"] = "unfinished"
-                kept, evicted = transaction(attempt.ms, k, attempt)
-                trace["outcome"] = (
-                    ("retained" if kept else "rejected")
-                    if counts["evaluated_skeletons"] > prior
-                    else "no_witness"
-                )
-                trace["evicted"] = evicted
+            spatial_loop()
     except _Deadline:
         counts["deadline_stops"] += 1
         reached_cutoff = True
-    terminal = None
-    if terminal_polish and reached_cutoff and archive.members:
-        stage = "terminal"
-        before = {
-            "cutoff_s": spatial_cutoff,
-            "observed_transition_s": elapsed(),
+
+    def describe_before(cutoff_s: float, observed_s: float) -> dict[str, Any]:
+        return {
+            "cutoff_s": cutoff_s,
+            "observed_transition_s": observed_s,
             "archive": [_serialize(c) for c in archive.members],
             "archive_attempts": archive.attempts,
             "archive_insertions": archive.insertions,
@@ -322,35 +363,140 @@ def search_spatial(
                 json.dumps([asdict(c) for c in members], separators=(",", ":")).encode()
             ).hexdigest(),
         }
+
+    def payload(terminal: dict[str, Any] | None, polished: bool) -> dict[str, Any]:
+        return {
+            "state": "complete" if archive.members else "no_result",
+            "seed": seed,
+            "budget_s": budget_seconds,
+            "elapsed_s": elapsed(),
+            "initialization_s": initial_elapsed,
+            "stop": stopped,
+            "arm": "est" if est_only else "hybrid_archive" if supplement is not None else "rule",
+            "terminal_enabled": polished,
+            "terminal": terminal,
+            "counts": dict(counts),
+            "initial_sources": dict(initial),
+            "operator_stats": {name: dict(ops[name]) for name, _ in OPERATORS},
+            "initialization": seed_rows,
+            "proposal_trace": proposal_rows,
+            "history": history,
+            "initial_frame": asdict(initial_frame) if initial_frame else None,
+            "search_frame": asdict(frame) if frame else None,
+            "library": [asdict(c) for c in members],
+            "archive": [_serialize(c) for c in archive.members],
+            "archive_totals": {
+                "attempts": archive.attempts,
+                "insertions": archive.insertions,
+                "peak": archive.peak_size,
+            },
+        }
+
+    if terminal_fork:
+        if not reached_cutoff or stage != "search" or len(members) != capacity:
+            raise ValueError(
+                "A shared prefix must reach the cutoff with a full initialized library"
+            )
+        observed = elapsed()
+        branch_cutoff = spatial_cutoff
+        prefix = copy.deepcopy(payload(None, False))
+        prefix_archive = archive
+        before = describe_before(branch_cutoff, branch_cutoff)
+        proposal_state = proposal_rng.getstate()
+        terminal_seed = derive(seed, "step4-terminal")
+        terminal_state = random.Random(terminal_seed).getstate()
+        snapshot = {
+            "schema": 1,
+            "prefix_elapsed_s": observed,
+            "cutoff_s": branch_cutoff,
+            "tail_budget_s": budget_seconds - branch_cutoff,
+            "prefix": prefix,
+            "exact_archive": [asdict(c) for c in archive.members],
+            "seen": sorted(seen),
+            "proposal_rng_state": proposal_state,
+            "terminal_rng_state": terminal_state,
+            "pending": asdict(pending) if pending is not None else None,
+        }
+        snapshot_sha = hashlib.sha256(
+            json.dumps(snapshot, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        ).hexdigest()
+
+        def start_suffix(label: str) -> None:
+            nonlocal stage, tail_started, tail_offset, last_report
+            stage = label
+            tail_offset = branch_cutoff
+            last_report = float("-inf")
+            tail_started = clock()
+            heartbeat()
+
+        def polish_suffix() -> dict[str, Any]:
+            start_suffix("fork-polish")
+            rng = random.Random(terminal_seed)
+            rng.setstate(terminal_state)
+            refined, terminal, updates = refine_archive(
+                problem, prefix_archive, rng, elapsed, budget_seconds
+            )
+            terminal["before"] = before
+            return {
+                **prefix,
+                "terminal_enabled": True,
+                "terminal": terminal,
+                "elapsed_s": elapsed(),
+                "history": [*prefix["history"], *updates],
+                "archive": [_serialize(c) for c in refined.members],
+                "archive_totals": {
+                    "attempts": refined.attempts,
+                    "insertions": refined.insertions,
+                    "peak": refined.peak_size,
+                },
+            }
+
+        def continuation_suffix() -> dict[str, Any]:
+            nonlocal spatial_cutoff
+            spatial_cutoff = budget_seconds
+            proposal_rng.setstate(proposal_state)
+            start_suffix("fork-continuation")
+            try:
+                spatial_loop()
+            except _Deadline:
+                counts["deadline_stops"] += 1
+            return payload(None, False)
+
+        order = (
+            (("polished", polish_suffix), ("continuation", continuation_suffix))
+            if polish_first
+            else (("continuation", continuation_suffix), ("polished", polish_suffix))
+        )
+        branches = {}
+        for label, run_suffix in order:
+            result = run_suffix()
+            result["fork"] = {
+                "role": label,
+                "snapshot_sha256": snapshot_sha,
+                "cutoff_s": branch_cutoff,
+                "tail_budget_s": snapshot["tail_budget_s"],
+                "tail_elapsed_s": result["elapsed_s"] - branch_cutoff,
+            }
+            branches[label] = result
+        return {
+            "state": "complete",
+            "arm": prefix["arm"],
+            "stop": "shared_prefix_complete",
+            "snapshot": snapshot,
+            "snapshot_sha256": snapshot_sha,
+            "branch_order": list(branches),
+            "branches": branches,
+            "elapsed_s": clock() - began,
+        }
+
+    terminal = None
+    if terminal_polish and reached_cutoff and archive.members:
+        stage = "terminal"
+        before = describe_before(spatial_cutoff, elapsed())
         heartbeat()
         archive, terminal, updates = refine_archive(
             problem, archive, random.Random(derive(seed, "step4-terminal")), elapsed, budget_seconds
         )
         terminal["before"] = before
         history.extend(updates)
-    return {
-        "state": "complete" if archive.members else "no_result",
-        "seed": seed,
-        "budget_s": budget_seconds,
-        "elapsed_s": elapsed(),
-        "initialization_s": initial_elapsed,
-        "stop": stopped,
-        "arm": "hybrid_archive" if supplement is not None else "rule",
-        "terminal_enabled": terminal_polish,
-        "terminal": terminal,
-        "counts": dict(counts),
-        "initial_sources": dict(initial),
-        "operator_stats": {name: dict(ops[name]) for name, _ in OPERATORS},
-        "initialization": seed_rows,
-        "proposal_trace": proposal_rows,
-        "history": history,
-        "initial_frame": asdict(initial_frame) if initial_frame else None,
-        "search_frame": asdict(frame) if frame else None,
-        "library": [asdict(c) for c in members],
-        "archive": [_serialize(c) for c in archive.members],
-        "archive_totals": {
-            "attempts": archive.attempts,
-            "insertions": archive.insertions,
-            "peak": archive.peak_size,
-        },
-    }
+    return payload(terminal, terminal_polish)

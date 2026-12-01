@@ -160,3 +160,67 @@ def test_search_freezes_spatial_library_at_95_percent(monkeypatch: pytest.Monkey
     assert run["proposal_trace"][0]["outcome"] == "unfinished"
     assert run["terminal"]["before"]["cutoff_s"] == run["terminal"]["started_s"] == 95.0
     assert run["archive"] == run["terminal"]["before"]["archive"]
+
+
+@pytest.mark.parametrize("polish_first", [False, True])
+def test_shared_fork_retries_the_pending_draw_without_changing_the_prefix(
+    monkeypatch: pytest.MonkeyPatch, polish_first: bool
+) -> None:
+    pytest.importorskip("_neural_timing")
+    now = 0.0
+    draws = 0
+    original = SpatialDomain.propose
+
+    def expire_after_draw(self, parent, rng):
+        nonlocal now, draws
+        draws += 1
+        now += 95.0 if draws == 1 else 5.0
+        child, empty = original(self, parent, rng)
+        assert child is not None
+        return child, empty
+
+    def expire_terminal(*_):
+        nonlocal now
+        now += 5.0
+        return ProposalBatch()
+
+    monkeypatch.setattr(SpatialDomain, "propose", expire_after_draw)
+    monkeypatch.setattr(terminal_refine, "_OPERATORS", (("right_shift", expire_terminal),))
+    pair = search_spatial(
+        make_problem(),
+        31001,
+        100.0,
+        clock=lambda: now,
+        terminal_fork=True,
+        polish_first=polish_first,
+    )
+    head = pair["snapshot"]
+    baseline, refined = (pair["branches"][key] for key in ("continuation", "polished"))
+    assert head["cutoff_s"] == 95.0 and head["tail_budget_s"] == 5.0
+    assert baseline["fork"]["tail_elapsed_s"] == refined["fork"]["tail_elapsed_s"] == 5.0
+    assert baseline["fork"]["snapshot_sha256"] == refined["fork"]["snapshot_sha256"]
+    assert refined["counts"]["evaluated_skeletons"] == 16
+    assert baseline["counts"]["evaluated_skeletons"] == 17
+    assert refined["proposal_trace"] == head["prefix"]["proposal_trace"]
+    assert refined["archive"] == head["prefix"]["archive"]
+    assert refined["library"] == head["prefix"]["library"]
+    before = head["prefix"]["proposal_trace"][0]
+    after = baseline["proposal_trace"][0]
+    assert before["outcome"] == "unfinished" and after["outcome"] in {"retained", "rejected"}
+    assert after["child"] == before["child"]
+    assert pair["branch_order"][0] == ("polished" if polish_first else "continuation")
+    monkeypatch.setattr(SpatialDomain, "propose", original)
+    reference = search_spatial(make_problem(), 31001, 100.0, clock=lambda: 0, max_proposals=1)
+    assert baseline["proposal_trace"][:1] == reference["proposal_trace"]
+    assert baseline["library"] == reference["library"]
+    assert baseline["archive"] == reference["archive"]
+
+
+def test_est_mode_commits_only_one_exact_archive_slot_per_skeleton() -> None:
+    pytest.importorskip("_neural_timing")
+    result = search_spatial(make_problem(), 31001, 20.0, est_only=True, max_proposals=4)
+    n = result["counts"]["evaluated_skeletons"]
+    assert result["arm"] == "est"
+    assert result["counts"]["archive_attempts_est"] == result["counts"]["committed_slots"] == n
+    assert result["counts"]["python_exact_checks"] == n
+    assert all(len(r["rule_points"]) == 1 for r in result["initialization"])

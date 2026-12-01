@@ -9,7 +9,7 @@ import math
 from pathlib import Path
 from typing import Any
 
-from run_neural_spatial import instance_spec
+from run_neural_spatial import dev_instance_spec, instance_spec
 
 from geo_llm_scheduler.archive.pareto import dominates
 from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance, Schedule
@@ -48,7 +48,10 @@ def _load(folder: Path) -> dict[str, Any]:
 
 
 def _problem(data: Path, cfg: dict[str, Any]) -> ProblemInstance:
-    path, entry = instance_spec(data, cfg["index_sha256"], cfg["jobs"], cfg["case_index"])
+    if cfg.get("dev_case"):
+        path, entry = dev_instance_spec(data, cfg["index_sha256"], cfg["jobs"], cfg["dev_case"])
+    else:
+        path, entry = instance_spec(data, cfg["index_sha256"], cfg["jobs"], cfg["case_index"])
     assert entry["sha256"] == cfg["input_sha256"]
     return load_instance(path)
 
@@ -107,7 +110,8 @@ def _score(
     assert math.isclose(last, _envelope(measured, frame), rel_tol=1e-9, abs_tol=1e-12)
     m = result["counts"]
     n = m["evaluated_skeletons"]
-    assert m["archive_attempts_est"] == n and m["archive_attempts_rule"] == 19 * n
+    assert m["archive_attempts_est"] == n
+    assert m.get("archive_attempts_rule", 0) == (0 if result["arm"] == "est" else 19 * n)
     assert m.get("archive_attempts_learned", 0) == (
         7 * n if result["arm"] == "hybrid_archive" else 0
     )

@@ -22,6 +22,7 @@ from geo_llm_scheduler.neural_timing.spatial_search import Supplement, search_sp
 
 BUDGET = {50: 600, 100: 1200, 200: 2400}
 NEURAL_SLOTS = (0, 3, 6, 9, 12, 15, 18)
+DEV_CASES = ("F05_200", "F06_200", "F09_200", "F10_200")
 
 
 def digest(path: Path) -> str:
@@ -87,26 +88,74 @@ def instance_spec(
     return path, entry
 
 
+def dev_instance_spec(
+    data: Path, manifest_sha256: str, jobs: int, case: str
+) -> tuple[Path, dict[str, Any]]:
+    """Resolve a preregistered public-Dev case through its pinned manifest."""
+    if jobs != 200 or case not in DEV_CASES:
+        raise ValueError("This Dev screening protocol allows four 200-job cases only")
+    manifest = data / "manifest.json"
+    if digest(manifest) != manifest_sha256:
+        raise ValueError("Public Dev manifest SHA256 mismatch")
+    rel = f"dev_30/{case}.json"
+    values = json.loads(manifest.read_bytes())
+    declared = values["inputs"][rel]
+    path = (data / rel).resolve()
+    if not path.is_relative_to((data / "dev_30").resolve()) or digest(path) != declared:
+        raise ValueError("Public Dev instance failed its pinned manifest check")
+    return path, {"opaque": case, "sha256": declared}
+
+
+def _write_arm(out: Path, result: dict[str, Any], manifest: dict[str, Any]) -> str:
+    out.mkdir(parents=True, exist_ok=True)
+    result["manifest"] = {**manifest, "terminal_polish": result.get("terminal_enabled", False)}
+    result_file = out / "result.json"
+    dump(result_file, result)
+    checksum = digest(result_file)
+    dump(
+        out / "status.json",
+        {
+            "state": result["state"],
+            "stop": result["stop"],
+            "result_sha256": checksum,
+            "counts": result.get("counts", {}),
+            "archive_size": len(result.get("archive", ())),
+            "branch_archive_sizes": result.get("branch_archive_sizes", {}),
+            "elapsed_s": result["elapsed_s"],
+        },
+    )
+    return checksum
+
+
 def main() -> None:
     """Run a single rule or hybrid-archive experiment and save auditable results."""
     parser = argparse.ArgumentParser()
     parser.add_argument("--data", type=Path, required=True)
     parser.add_argument("--index-sha256", required=True)
     parser.add_argument("--jobs", type=int, choices=tuple(BUDGET), required=True)
-    parser.add_argument("--case-index", type=int, required=True)
+    panel = parser.add_mutually_exclusive_group(required=True)
+    panel.add_argument("--case-index", type=int)
+    panel.add_argument("--dev-case", choices=DEV_CASES)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--arm", choices=("rule", "hybrid_archive"), required=True)
-    parser.add_argument(
+    parser.add_argument("--arm", choices=("rule", "hybrid_archive", "est"), required=True)
+    ending = parser.add_mutually_exclusive_group()
+    ending.add_argument(
         "--terminal-polish",
         action="store_true",
         help="Reserve the last 5%% for exact timing-only archive refinement",
     )
+    ending.add_argument("--terminal-fork", action="store_true")
+    parser.add_argument("--polish-first", action="store_true")
     parser.add_argument("--seconds", type=float, help="Explicit short-budget development override")
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--checkpoint-sha256")
     parser.add_argument("--device", default="cuda:0")
     args = parser.parse_args()
+    if args.polish_first and not args.terminal_fork:
+        parser.error("--polish-first requires --terminal-fork")
+    if args.dev_case and args.arm == "hybrid_archive":
+        parser.error("The public Dev screening runs only the two rule-based conditions")
     if args.arm == "hybrid_archive":
         if args.jobs != 200 or not args.checkpoint or not args.checkpoint_sha256:
             parser.error("The approved learning arm needs 200 jobs and a SHA-pinned checkpoint")
@@ -122,7 +171,10 @@ def main() -> None:
     args.out.mkdir(parents=True)
     initial = {"state": "initializing", "budget_s": seconds, "arm": args.arm}
     dump(args.out / "status.json", initial)
-    path, entry = instance_spec(args.data, args.index_sha256, args.jobs, args.case_index)
+    if args.dev_case:
+        path, entry = dev_instance_spec(args.data, args.index_sha256, args.jobs, args.dev_case)
+    else:
+        path, entry = instance_spec(args.data, args.index_sha256, args.jobs, args.case_index)
     problem = load_instance(path)
     if len(problem.jobs) != args.jobs:
         raise ValueError("Indexed job count does not match the domain instance")
@@ -143,6 +195,9 @@ def main() -> None:
         started_at=started,
         on_progress=progress,
         terminal_polish=args.terminal_polish,
+        terminal_fork=args.terminal_fork,
+        polish_first=args.polish_first,
+        est_only=args.arm == "est",
     )
     repo = Path(__file__).resolve().parents[1]
     command = ["git", "-C", str(repo)]
@@ -152,6 +207,7 @@ def main() -> None:
         "seed": args.seed,
         "jobs": args.jobs,
         "case_index": args.case_index,
+        "dev_case": args.dev_case,
         "instance": entry["opaque"],
         "input_sha256": entry["sha256"],
         "index_sha256": args.index_sha256,
@@ -164,25 +220,21 @@ def main() -> None:
             [*command, "status", "--porcelain"], text=True
         ).strip(),
         "mode": "development_short" if args.seconds is not None else "default_budget",
-        "terminal_polish": args.terminal_polish,
+        "terminal_fork": args.terminal_fork,
         "learned_slots": list(NEURAL_SLOTS) if serve is not None else [],
         "device": args.device if serve is not None else None,
         "ended_utc": datetime.now(timezone.utc).isoformat(),
     }
-    result["manifest"] = manifest
-    dump(args.out / "result.json", result)
-    digest_result = digest(args.out / "result.json")
-    dump(
-        args.out / "status.json",
-        {
-            "state": result["state"],
-            "stop": result["stop"],
-            "result_sha256": digest_result,
-            "archive_size": len(result["archive"]),
-            "counts": result["counts"],
-            "elapsed_s": result["elapsed_s"],
-        },
-    )
+    if args.terminal_fork:
+        dump(args.out / "snapshot.json", result.pop("snapshot"))
+        result["branch_archive_sizes"] = {
+            label: len(arm["archive"]) for label, arm in result["branches"].items()
+        }
+        result["branches"] = {
+            label: _write_arm(args.out / label, arm, manifest)
+            for label, arm in result["branches"].items()
+        }
+    digest_result = _write_arm(args.out, result, manifest)
     print(
         json.dumps(
             {
@@ -190,7 +242,8 @@ def main() -> None:
                 "arm": args.arm,
                 "instance": entry["opaque"],
                 "elapsed_s": result["elapsed_s"],
-                "archive_size": len(result["archive"]),
+                "archive_size": len(result.get("archive", ())),
+                "branch_archive_sizes": result.get("branch_archive_sizes", {}),
                 "result_sha256": digest_result,
             }
         ),
