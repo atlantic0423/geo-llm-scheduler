@@ -99,3 +99,57 @@ def test_logical_exact_budget_matches_original_prefix_and_isolates_reclaim() -> 
     assert tail["reclaimed_exact"] > 0
     assert tail["reclaimed_prefix_exact"] == 65
     assert all(row["elapsed_s"] < tail["deadline_s"] for row in resumed["history"])
+
+
+def test_state_guard_blocks_only_macro_parent_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("_neural_timing")
+    from geo_llm_scheduler.neural_timing import spatial_search
+    from geo_llm_scheduler.neural_timing.curve_union import LibraryChoice, update_library
+    from geo_llm_scheduler.neural_timing.space_policy import SpaceState
+
+    class ProbeOnce:
+        def choose(self, state: SpaceState) -> MacroAction | None:
+            return MacroAction(0) if state.draws == 0 else None
+
+    def run(protect: bool):
+        calls = 0
+
+        def force_first_tie(members, child, frame, capacity):
+            nonlocal calls
+            observed = update_library(members, child, frame, capacity)
+            calls += 1
+            if calls == 1:
+                assert len(members) == capacity
+                return LibraryChoice(
+                    (*members[1:], child),
+                    observed.frame,
+                    members[0].ms,
+                    (*observed.contributions[:-1], 0.0),
+                    (1,),
+                )
+            return observed
+
+        monkeypatch.setattr(spatial_search, "update_library", force_first_tie)
+        return search_spatial(
+            make_problem(),
+            817,
+            15.0,
+            capacity=4,
+            max_proposals=1,
+            est_only=True,
+            terminal_polish=True,
+            spatial_exact_limit=100,
+            macro_selector=ProbeOnce(),
+            protect_macro_parent_slots=protect,
+        )
+
+    baseline, guarded = run(False), run(True)
+    first = baseline["proposal_trace"][0]
+    probe = guarded["proposal_trace"][0]
+    assert first["family"] == probe["family"] == "macro"
+    assert first["child"] == probe["child"]
+    assert first["outcome"] == "retained"
+    assert probe["outcome"] == "rejected" and probe["parent_guard_rejected"]
+    assert guarded["archive"] == baseline["archive"]
+    assert guarded["search_frame"] == baseline["search_frame"]
+    assert guarded["library"] != baseline["library"]

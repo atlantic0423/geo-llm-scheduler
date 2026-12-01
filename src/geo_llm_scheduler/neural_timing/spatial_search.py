@@ -123,8 +123,8 @@ def search_spatial(
 
     An EST diagnostic can stop the prefix at a logical exact count, including
     initialization, then reserve a fixed wall-clock window for the usual tail.
-    The state selector and the optional zero-contribution macro admissions
-    guard are separate interventions for this diagnostic.
+    The optional zero-contribution parent guard applies only to macro proposals
+    from either selector. Every evaluated candidate still competes for the archive.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
@@ -154,8 +154,10 @@ def search_spatial(
         raise ValueError("An exact-budget diagnostic requires an EST prefix and a positive tail")
     if macro_selector is not None and (spatial_proposer is not None or spatial_exact_limit is None):
         raise ValueError("A state selector requires an exact budget and exclusive action selection")
-    if protect_macro_parent_slots and (spatial_proposer is None or spatial_exact_limit is None):
-        raise ValueError("The parent guard is a separate intervention for fixed macro proposals")
+    if protect_macro_parent_slots and (
+        (spatial_proposer is None and macro_selector is None) or spatial_exact_limit is None
+    ):
+        raise ValueError("The parent guard requires an exact-budget macro policy")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
     extended_trace = extended_trace or spatial_exact_limit is not None
     began = clock() if started_at is None else started_at
