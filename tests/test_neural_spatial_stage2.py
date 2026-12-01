@@ -101,7 +101,10 @@ def test_logical_exact_budget_matches_original_prefix_and_isolates_reclaim() -> 
     assert all(row["elapsed_s"] < tail["deadline_s"] for row in resumed["history"])
 
 
-def test_state_guard_blocks_only_macro_parent_replacement(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("exact_limit", [100, None])
+def test_state_guard_blocks_only_macro_parent_replacement(
+    monkeypatch: pytest.MonkeyPatch, exact_limit: int | None
+) -> None:
     pytest.importorskip("_neural_timing")
     from geo_llm_scheduler.neural_timing import spatial_search
     from geo_llm_scheduler.neural_timing.curve_union import LibraryChoice, update_library
@@ -138,7 +141,7 @@ def test_state_guard_blocks_only_macro_parent_replacement(monkeypatch: pytest.Mo
             max_proposals=1,
             est_only=True,
             terminal_polish=True,
-            spatial_exact_limit=100,
+            spatial_exact_limit=exact_limit,
             macro_selector=ProbeOnce(),
             protect_macro_parent_slots=protect,
         )

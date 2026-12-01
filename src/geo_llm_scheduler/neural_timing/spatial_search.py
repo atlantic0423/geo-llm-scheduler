@@ -138,7 +138,12 @@ def search_spatial(
         raise ValueError("EST-only search does not support a learning supplement")
     if selective_k4 and (est_only or supplement is not None or terminal_fork):
         raise ValueError("Selective K4 requires its own rule-only search arm")
-    if (spatial_proposer is not None or terminal_pass is not None or reclaim_tail) and (
+    if (
+        spatial_proposer is not None
+        or macro_selector is not None
+        or terminal_pass is not None
+        or reclaim_tail
+    ) and (
         not est_only
         or terminal_fork
         or ((terminal_pass is not None or reclaim_tail) and not terminal_polish)
@@ -152,14 +157,15 @@ def search_spatial(
         or diagnostic_tail_seconds <= 0
     ):
         raise ValueError("An exact-budget diagnostic requires an EST prefix and a positive tail")
-    if macro_selector is not None and (spatial_proposer is not None or spatial_exact_limit is None):
-        raise ValueError("A state selector requires an exact budget and exclusive action selection")
-    if protect_macro_parent_slots and (
-        (spatial_proposer is None and macro_selector is None) or spatial_exact_limit is None
-    ):
-        raise ValueError("The parent guard requires an exact-budget macro policy")
+    if macro_selector is not None and spatial_proposer is not None:
+        raise ValueError("A state selector requires exclusive action selection")
+    if protect_macro_parent_slots and spatial_proposer is None and macro_selector is None:
+        raise ValueError("The parent guard requires a macro policy")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
-    extended_trace = extended_trace or spatial_exact_limit is not None
+    policy_trace = (
+        spatial_exact_limit is not None or macro_selector is not None or protect_macro_parent_slots
+    )
+    extended_trace = extended_trace or policy_trace
     began = clock() if started_at is None else started_at
     spatial_cutoff = (
         budget_seconds * _SPATIAL_BUDGET_FRACTION
@@ -429,7 +435,7 @@ def search_spatial(
             attempt.ms,
             attempt.operator,
             attempt,
-            trace if spatial_exact_limit is not None else None,
+            trace if policy_trace else None,
         )
         trace["outcome"] = (
             ("retained" if kept else "rejected")
@@ -442,11 +448,12 @@ def search_spatial(
             family["evaluated"] += counts["evaluated_skeletons"] - prior
             family["retained"] += int(kept)
             family["archive_insertions"] += archive.insertions - prev_insertions
-            if spatial_exact_limit is not None:
+            if policy_trace:
                 trace["archive_insertions"] = archive.insertions - prev_insertions
+                family["parent_guard_rejected"] += int(trace.get("parent_guard_rejected", False))
             if trace["family"] == "macro":
                 trace["archive_insertions"] = archive.insertions - prev_insertions
-                if spatial_exact_limit is None:
+                if not policy_trace:
                     trace["exact"] = exact_index()
                     trace["elapsed_s"] = elapsed()
                 regional = dict.fromkeys(domain.routing_regions, 0.0)
@@ -509,7 +516,7 @@ def search_spatial(
             if extended_trace:
                 trace["family"] = family_name
                 families[family_name]["draws"] += 1
-            if spatial_exact_limit is not None:
+            if policy_trace:
                 if proposal is not None and family_name == "macro":
                     trace["template"] = proposal.template
                     trace["receiver_region"] = proposal.receiver
@@ -645,7 +652,7 @@ def search_spatial(
             ),
             **(
                 {"regional_signals": [asdict(signal) for signal in regional_signals(domain)]}
-                if spatial_exact_limit is not None and initial_frame is not None
+                if policy_trace and initial_frame is not None
                 else {}
             ),
         }
@@ -778,7 +785,7 @@ def search_spatial(
                 counts["custom_tail_exact"] += local_index
             terminal["prefix_exact"] = before_exact
         history.extend(updates)
-        if spatial_exact_limit is not None:
+        if spatial_exact_limit is not None or reclaim_tail:
             terminal["deadline_s"] = tail_deadline
             terminal["after"] = describe_before(tail_deadline, elapsed())
         if reclaim_tail and elapsed() < tail_deadline:
