@@ -15,6 +15,7 @@ from typing import Any
 
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
+from geo_llm_scheduler.neural_timing.actions import FLOW_WEIGHTS
 from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
 from geo_llm_scheduler.neural_timing.curve_union import (
     Frame,
@@ -36,6 +37,10 @@ from geo_llm_scheduler.utils.numeric import TOL, close
 
 Supplement = Callable[[BatchEngine, NativeWitnesses], dict[str, Any]]
 _SPATIAL_BUDGET_FRACTION = 0.95
+K4_SLOTS = (0, 1, 10, 19)
+K4_INTERVAL = 16
+K4_FLOW_RATIO = 1.02
+K4_BILL_RATIO = 1.02
 
 
 class _Deadline(TimeoutError):
@@ -65,6 +70,14 @@ def _objectives(archive: Archive) -> list[tuple[float, float]]:
     return list(local_front([c.evaluation.objectives for c in archive.members]))
 
 
+def _competitive_est(
+    points: list[tuple[float, float]], flow: float, bill: float
+) -> tuple[bool, float | None]:
+    cap = K4_FLOW_RATIO * flow
+    lower = min((b for f, b in points if f <= cap + TOL.time), default=None)
+    return lower is None or bill <= K4_BILL_RATIO * lower + TOL.cost, lower
+
+
 def search_spatial(
     problem: ProblemInstance,
     seed: int,
@@ -80,6 +93,7 @@ def search_spatial(
     terminal_fork: bool = False,
     polish_first: bool = False,
     est_only: bool = False,
+    selective_k4: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -99,6 +113,8 @@ def search_spatial(
         raise ValueError("Polish-first order requires a shared-prefix fork")
     if est_only and supplement is not None:
         raise ValueError("EST-only search does not support a learning supplement")
+    if selective_k4 and (est_only or supplement is not None or terminal_fork):
+        raise ValueError("Selective K4 requires its own rule-only search arm")
     began = clock() if started_at is None else started_at
     spatial_cutoff = (
         budget_seconds * _SPATIAL_BUDGET_FRACTION
@@ -120,12 +136,15 @@ def search_spatial(
     initial: Counter[str] = Counter()
     ops: dict[str, Counter[str]] = defaultdict(Counter)
     archive = Archive()
+    archive_front: list[tuple[float, float]] = []
     members: tuple[SkeletonCurve, ...] = ()
     frame: Frame | None = None
     initial_frame: Frame | None = None
     history: list[dict[str, Any]] = []
     seed_rows: list[dict[str, Any]] = []
     proposal_rows: list[dict[str, Any]] = []
+    k4_events: list[dict[str, Any]] = []
+    k4_weights = FLOW_WEIGHTS[list(K4_SLOTS)] if selective_k4 else None
     seen: set[MS] = set()
     pending: Mutation | None = None
     stopped = "budget"
@@ -155,16 +174,20 @@ def search_spatial(
         check()
 
     def transaction(ms: MS, source: str, move: Mutation | None) -> tuple[bool, str | None]:
-        nonlocal archive, members, frame
+        nonlocal archive, archive_front, members, frame
         check()
         counts["est_calls"] += 1
-        group = engine.build_witnesses(ms) if est_only else engine.extract_est_features(ms)
+        group = (
+            engine.build_witnesses(ms)
+            if est_only or selective_k4
+            else engine.extract_est_features(ms)
+        )
         check()
         witness = group.fastest
         if witness is None:
             counts["no_est_witness"] += 1
             return False, None
-        if est_only:
+        if est_only or selective_k4:
             counts["est_expanded_slots"] += 1
             rules = {
                 "starts": [witness["starts"]],
@@ -174,13 +197,13 @@ def search_spatial(
                 "commit_orders": [witness["order"]],
                 "fell_back": [False],
             }
-            pieces = [(rules, "est")]
+            pieces = [(rules, "est", 0)]
         else:
             rules = rule_curve(engine, group)
             assert len(rules["starts"]) == 20
             counts["rule_expanded_slots"] += 20
             counts["rule_fallback_slots"] += sum(bool(x) for x in rules["fell_back"])
-            pieces = [(rules, "rule")]
+            pieces = [(rules, "rule", 0)]
         check()
         if supplement is not None:
             learned = supplement(engine, group)
@@ -188,17 +211,49 @@ def search_spatial(
             counts["learned_expanded_slots"] += 7
             counts["learned_fallback_slots"] += sum(bool(x) for x in learned["fell_back"])
             check()
-            pieces.append((learned, "learned"))
+            pieces.append((learned, "learned", 0))
         staged = copy.copy(archive)
         staged.members = list(archive.members)
         physical: dict[tuple[float, ...], Candidate] = {}
+        k4_event = None
+        next_index = counts["evaluated_skeletons"] + 1
+        last_k4 = k4_events[-1]["skeleton_index"] if k4_events else 0
+        if k4_weights is not None and move is not None and next_index - last_k4 >= K4_INTERVAL:
+            base = engine.certify_row(group, rules, 0)
+            counts["python_exact_checks"] += 1
+            physical[base.schedule.starts] = base
+            check()
+            flow, bill = base.evaluation.objectives
+            eligible, incumbent = _competitive_est(archive_front, flow, bill)
+            counts["k4_gate_checks"] += 1
+            if eligible:
+                counts["k4_started"] += 1
+                features = engine.extract_est_features(ms)
+                check()
+                expanded = rule_curve(engine, features, weights=k4_weights)
+                assert len(expanded["starts"]) == 4
+                assert tuple(expanded["starts"][0]) == base.schedule.starts
+                counts["k4_native_slots"] += 4
+                counts["k4_fallback_slots"] += sum(bool(x) for x in expanded["fell_back"][1:])
+                check()
+                # The endpoint is already certified and competes exactly once.
+                pieces.append((expanded, "k4", 1))
+                k4_event = {
+                    "skeleton_index": next_index,
+                    "fingerprint": _digest(ms),
+                    "est_flow": flow,
+                    "est_bill": bill,
+                    "incumbent_bill": incumbent,
+                }
+            else:
+                counts["k4_gate_rejected"] += 1
         attempted: Counter[str] = Counter()
         inserted: Counter[str] = Counter()
         points = []
-        for raw, via in pieces:
-            for row, starts in enumerate(raw["starts"]):
+        for raw, via, first in pieces:
+            for row in range(first, len(raw["starts"])):
                 check()
-                key = tuple(map(float, starts))
+                key = tuple(map(float, raw["starts"][row]))
                 label = "est" if row == 0 and via != "learned" else via
                 if key not in physical:
                     physical[key] = engine.certify_row(group, raw, row)
@@ -236,6 +291,16 @@ def search_spatial(
         archive, members, frame = staged, next_members, next_frame
         counts["evaluated_skeletons"] += 1
         counts["committed_slots"] += sum(attempted.values())
+        if k4_event is not None:
+            counts["k4_committed"] += 1
+            k4_events.append(
+                {
+                    **k4_event,
+                    "elapsed_s": completion,
+                    "retained_in_library": retained,
+                    "archive_insertions": inserted["k4"],
+                }
+            )
         for label in attempted:
             counts[f"archive_attempts_{label}"] += attempted[label]
             counts[f"archive_insertions_{label}"] += inserted[label]
@@ -262,6 +327,7 @@ def search_spatial(
                     outcome.contributions[index] > 1e-12
                 )
         if shape is not None:
+            archive_front = shape
             history.append(
                 {"elapsed_s": completion, "front": shape, "archive_attempts": archive.attempts}
             )
@@ -372,7 +438,16 @@ def search_spatial(
             "elapsed_s": elapsed(),
             "initialization_s": initial_elapsed,
             "stop": stopped,
-            "arm": "est" if est_only else "hybrid_archive" if supplement is not None else "rule",
+            "arm": (
+                "selective_k4"
+                if selective_k4
+                else "est"
+                if est_only
+                else "hybrid_archive"
+                if supplement is not None
+                else "rule"
+            ),
+            "k4_events": k4_events,
             "terminal_enabled": polished,
             "terminal": terminal,
             "counts": dict(counts),

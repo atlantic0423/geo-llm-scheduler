@@ -138,7 +138,9 @@ def main() -> None:
     panel.add_argument("--dev-case", choices=DEV_CASES)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--arm", choices=("rule", "hybrid_archive", "est"), required=True)
+    parser.add_argument(
+        "--arm", choices=("rule", "hybrid_archive", "est", "selective_k4"), required=True
+    )
     ending = parser.add_mutually_exclusive_group()
     ending.add_argument(
         "--terminal-polish",
@@ -155,7 +157,7 @@ def main() -> None:
     if args.polish_first and not args.terminal_fork:
         parser.error("--polish-first requires --terminal-fork")
     if args.dev_case and args.arm == "hybrid_archive":
-        parser.error("The public Dev screening runs only the two rule-based conditions")
+        parser.error("The public Dev screening excludes the learned supplement")
     if args.arm == "hybrid_archive":
         if args.jobs != 200 or not args.checkpoint or not args.checkpoint_sha256:
             parser.error("The approved learning arm needs 200 jobs and a SHA-pinned checkpoint")
@@ -198,6 +200,7 @@ def main() -> None:
         terminal_fork=args.terminal_fork,
         polish_first=args.polish_first,
         est_only=args.arm == "est",
+        selective_k4=args.arm == "selective_k4",
     )
     repo = Path(__file__).resolve().parents[1]
     command = ["git", "-C", str(repo)]

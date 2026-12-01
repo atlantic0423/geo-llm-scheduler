@@ -144,12 +144,15 @@ def rule_curve(
     *,
     workers: int = 1,
     verify: str = "none",
+    weights: np.ndarray = FLOW_WEIGHTS,
 ) -> dict[str, Any]:
-    """Evaluate K preference slots with the shared frozen EST endpoint."""
+    """Evaluate the selected preference slots, starting with the frozen EST endpoint."""
+    if weights.ndim != 1 or len(weights) == 0 or weights[0] != 1.0:
+        raise ValueError("Rule weights must start with the EST endpoint")
     best = group.fastest
     assert best is not None
     options = catalogue(group)
-    ids = rule_actions(group)
+    ids = rule_actions(group, weights)
     chosen = np.where(
         ids == 0, np.asarray(best["starts"]), options.starts[np.arange(ids.shape[1]), ids]
     )

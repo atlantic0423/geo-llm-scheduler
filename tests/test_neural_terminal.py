@@ -224,3 +224,46 @@ def test_est_mode_commits_only_one_exact_archive_slot_per_skeleton() -> None:
     assert result["counts"]["archive_attempts_est"] == result["counts"]["committed_slots"] == n
     assert result["counts"]["python_exact_checks"] == n
     assert all(len(r["rule_points"]) == 1 for r in result["initialization"])
+
+
+def test_selective_k4_preserves_shared_est_and_charges_three_extra_slots(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pytest.importorskip("_neural_timing")
+    from geo_llm_scheduler.neural_timing import spatial_search
+
+    original = spatial_search.rule_curve
+    expanded = []
+
+    def observe(engine, group, **kwargs):
+        expanded.append(tuple(kwargs["weights"]))
+        partial = original(engine, group, **kwargs)
+        full = original(engine, group)
+        for i, j in enumerate(spatial_search.K4_SLOTS):
+            assert tuple(partial["starts"][i]) == tuple(full["starts"][j])
+            assert partial["flows"][i] == full["flows"][j]
+            assert partial["bills"][i] == full["bills"][j]
+        return partial
+
+    monkeypatch.setattr(spatial_search, "rule_curve", observe)
+    monkeypatch.setattr(spatial_search, "_competitive_est", lambda *_: (True, None))
+    p = make_problem()
+    control = search_spatial(p, 31001, 20.0, max_proposals=40, est_only=True)
+    test = search_spatial(p, 31001, 20.0, max_proposals=40, selective_k4=True)
+    assert control["initialization"] == test["initialization"]
+    counts = test["counts"]
+    events = [r["skeleton_index"] for r in test["k4_events"]]
+    assert events == [17, 33, 49]
+    assert len(expanded) == counts["k4_committed"] == len(events)
+    assert counts["archive_attempts_k4"] == 3 * len(events)
+    assert counts["archive_attempts_est"] == counts["evaluated_skeletons"]
+    assert counts["committed_slots"] == counts["evaluated_skeletons"] + 3 * len(events)
+
+
+def test_selective_k4_gate_uses_the_flow_comparable_archive() -> None:
+    from geo_llm_scheduler.neural_timing.spatial_search import _competitive_est
+
+    points = [(101.0, 20.0), (103.0, 10.0)]
+    assert _competitive_est(points, 100.0, 20.35) == (True, 20.0)
+    assert _competitive_est(points, 100.0, 20.5) == (False, 20.0)
+    assert _competitive_est(points, 98.0, 40.0) == (True, None)

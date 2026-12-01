@@ -111,7 +111,9 @@ def _score(
     m = result["counts"]
     n = m["evaluated_skeletons"]
     assert m["archive_attempts_est"] == n
-    assert m.get("archive_attempts_rule", 0) == (0 if result["arm"] == "est" else 19 * n)
+    assert m.get("archive_attempts_rule", 0) == (
+        0 if result["arm"] in ("est", "selective_k4") else 19 * n
+    )
     assert m.get("archive_attempts_learned", 0) == (
         7 * n if result["arm"] == "hybrid_archive" else 0
     )
@@ -120,7 +122,7 @@ def _score(
         "archive_attempts", 0
     )
     assert (
-        sum(m.get(f"archive_attempts_{name}", 0) for name in ("est", "rule", "learned"))
+        sum(m.get(f"archive_attempts_{name}", 0) for name in ("est", "rule", "learned", "k4"))
         == m["committed_slots"]
     )
     return {
