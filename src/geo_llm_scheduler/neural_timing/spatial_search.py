@@ -19,6 +19,8 @@ from geo_llm_scheduler.neural_timing.actions import FLOW_WEIGHTS
 from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
 from geo_llm_scheduler.neural_timing.curve_union import (
     Frame,
+    LibraryChoice,
+    Point,
     SkeletonCurve,
     local_front,
     update_library,
@@ -41,7 +43,7 @@ from geo_llm_scheduler.neural_timing.spatial_moves import (
 )
 from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive
 from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
-from geo_llm_scheduler.utils.numeric import TOL, close
+from geo_llm_scheduler.utils.numeric import TOL, close, less
 
 Supplement = Callable[[BatchEngine, NativeWitnesses], dict[str, Any]]
 TerminalPass = Callable[
@@ -53,6 +55,8 @@ K4_SLOTS = (0, 1, 10, 19)
 K4_INTERVAL = 16
 K4_FLOW_RATIO = 1.02
 K4_BILL_RATIO = 1.02
+_OS_PROBE_INTERVAL = 8
+_PRESCREEN_AUDIT_INTERVAL = 32
 
 
 class _Deadline(TimeoutError):
@@ -93,6 +97,35 @@ def _competitive_est(
     return lower is None or bill <= K4_BILL_RATIO * lower + TOL.cost, lower
 
 
+def _strictly_better(left: Point, right: Point) -> bool:
+    # Require separation in both units, including around archive tolerance ties.
+    return less(left[0], right[0], TOL.time) and less(left[1], right[1], TOL.cost)
+
+
+def _prescreen_library_rejection(
+    members: tuple[SkeletonCurve, ...], child: SkeletonCurve, frame: Frame, capacity: int
+) -> LibraryChoice | None:
+    point = child.points[0]
+    projected = frame.project(point)
+    if len(members) < capacity or not all(
+        less(x, ref, TOL.scalar) for x, ref in zip(projected, frame.reference, strict=True)
+    ):
+        return None
+    # Two distinct owners already cover the point. It cannot change either
+    # minimum in the HV sweep, even if its objectives move within tolerance.
+    first = (m for m in members if any(_strictly_better(p, point) for p in m.points))
+    if next(first, None) is None or next(first, None) is None:
+        return None
+    choice = update_library(members, child, frame, capacity, vectorized_distance=True)
+    if (
+        choice.removed == child.ms
+        and choice.frame == frame
+        and len(members) not in choice.protected
+    ):
+        return choice
+    return None
+
+
 def search_spatial(
     problem: ProblemInstance,
     seed: int,
@@ -118,6 +151,8 @@ def search_spatial(
     protect_macro_parent_slots: bool = False,
     optimize_est: bool = False,
     extra_os: bool = False,
+    native_prescreen: bool = False,
+    selective_os: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -133,6 +168,8 @@ def search_spatial(
     from either selector. Every evaluated candidate still competes for the archive.
     The EST optimization defers wait diagnostics and vectorizes library ties.
     Extra OS witnesses join the archive and the MS curve after frozen initialization.
+    Selective OS only competes for the archive on a fixed sparse cadence.
+    Native screening only skips strict rejections, keeping logical evaluation counts.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
@@ -171,6 +208,8 @@ def search_spatial(
         raise ValueError("The parent guard requires a macro policy")
     if (optimize_est or extra_os) and (not est_only or terminal_fork):
         raise ValueError("Optimized scoring and extra OS witnesses require the EST research path")
+    if (native_prescreen or selective_os) and (not optimize_est or extra_os):
+        raise ValueError("The independent switches require optimized single-EST search")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
     policy_trace = (
         spatial_exact_limit is not None or macro_selector is not None or protect_macro_parent_slots
@@ -224,6 +263,7 @@ def search_spatial(
             counts["bill4_exact_trials"]
             + counts["python_exact_checks"]
             + counts["custom_tail_exact"]
+            + counts["native_prescreen_skipped"]
         )
 
     def heartbeat() -> None:
@@ -252,7 +292,12 @@ def search_spatial(
         check()
         evaluation_start = perf_counter() if trace is not None else 0.0
         counts["est_calls"] += 1
-        if extra_os and move is not None:
+        evaluated = counts["evaluated_skeletons"] - len(seed_rows)
+        probe_os = selective_os and move is not None and evaluated % _OS_PROBE_INTERVAL == 0
+        if probe_os:
+            counts["selective_os_probes"] += 1
+            group = engine.build_witnesses(ms, paired_os=True)
+        elif extra_os and move is not None:
             group = engine.build_witnesses(ms, extra_os=True)
         elif est_only or selective_k4:
             group = engine.build_witnesses(ms)
@@ -347,12 +392,38 @@ def search_spatial(
         attempted: Counter[str] = Counter()
         inserted: Counter[str] = Counter()
         points = []
+        prescreen_choice = None
         for raw, via, first in pieces:
             for row in range(first, len(raw["starts"])):
                 check()
                 key = tuple(map(float, raw["starts"][row]))
                 is_os = via.startswith("os_ssgs:")
                 label = "est" if row == 0 and via in ("est", "rule") else via
+                native_row = witness if not is_os else None
+                native_point = (float(raw["flows"][row]), float(raw["bills"][row]))
+                if (
+                    native_prescreen
+                    and move is not None
+                    and any(
+                        _strictly_better(c.evaluation.objectives, native_point)
+                        for c in staged.members
+                    )
+                ):
+                    if not is_os and frame is not None:
+                        prescreen_choice = _prescreen_library_rejection(
+                            members, SkeletonCurve(ms, (native_point,)), frame, capacity
+                        )
+                    if is_os or prescreen_choice is not None:
+                        counts["native_prescreen_eligible"] += 1
+                        if counts["native_prescreen_eligible"] % _PRESCREEN_AUDIT_INTERVAL:
+                            counts["native_prescreen_skipped"] += 1
+                            counts["prescreen_skipped_" + ("os" if is_os else "est")] += 1
+                            if not is_os:
+                                points.append(native_point)
+                            attempted[label] += 1
+                            staged.attempts += 1
+                            continue
+                        counts["native_prescreen_audits"] += 1
                 if key not in physical:
                     if optimize_est or is_os:
                         physical[key] = engine.certify_row(
@@ -380,8 +451,26 @@ def search_spatial(
                     )
                 ):
                     raise AssertionError("Native OS energy decomposition differs from exact")
+                if native_prescreen:
+                    source_rows = (
+                        raw
+                        if native_row is None
+                        else {
+                            "tous": [witness["tou"]],
+                            "demands": [witness["demand"]],
+                        }
+                    )
+                    if (
+                        objective != native_point
+                        or candidate.evaluation.tou != float(source_rows["tous"][row])
+                        or candidate.evaluation.demand
+                        != tuple(map(float, source_rows["demands"][row]))
+                    ):
+                        raise AssertionError(
+                            "Native prescreen requires bit-exact objective decomposition"
+                        )
                 check()
-                if via != "learned":
+                if via != "learned" and not (selective_os and is_os):
                     points.append(objective)
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
@@ -395,11 +484,12 @@ def search_spatial(
             next_members, next_frame, removed = (*members, child), None, None
             retained = True
         else:
-            outcome = (
-                update_library(members, child, frame, capacity, vectorized_distance=True)
-                if optimize_est
-                else update_library(members, child, frame, capacity)
-            )
+            if prescreen_choice is not None:
+                outcome = prescreen_choice
+            elif optimize_est:
+                outcome = update_library(members, child, frame, capacity, vectorized_distance=True)
+            else:
+                outcome = update_library(members, child, frame, capacity)
             next_members, next_frame, removed = outcome.members, outcome.frame, outcome.removed
             retained = removed != ms
             if (
@@ -429,15 +519,18 @@ def search_spatial(
             trace["exact"] = exact_index()
             trace["elapsed_s"] = completion
             trace["est_objectives"] = points[0] if extra_os else child.points[0]
-            if extra_os:
+            if extra_os or selective_os:
                 trace["curve_points"] = child.points
                 trace["os_ssgs_insertions"] = sum(
                     n for label, n in inserted.items() if label.startswith("os_ssgs:")
                 )
             trace["front_changed"] = shape is not None and shape != archive_front
-            trace["exact_work_windows"] = sum(
-                map(len, next(iter(physical.values())).evaluation.windows)
+            trace["exact_work_windows"] = (
+                sum(map(len, witness["windows"]))
+                if native_prescreen
+                else sum(map(len, next(iter(physical.values())).evaluation.windows))
             )
+            trace["search_reference"] = next_frame.reference if next_frame is not None else None
         archive, members, frame = staged, next_members, next_frame
         counts["evaluated_skeletons"] += 1
         counts["committed_slots"] += sum(attempted.values())

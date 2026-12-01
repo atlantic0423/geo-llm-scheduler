@@ -97,17 +97,23 @@ class BatchEngine:
         )
 
     def build_witnesses(
-        self, ms: Sequence[int], *, features: bool = False, extra_os: bool = False
+        self,
+        ms: Sequence[int],
+        *,
+        features: bool = False,
+        extra_os: bool = False,
+        paired_os: bool = False,
     ) -> NativeWitnesses:
-        """Construct the EST frontier, optionally with separate research-only OS witnesses."""
+        """Construct the EST frontier with optional phase-first and paired OS witnesses."""
         key = tuple(ms)
         if any(type(m) is not int for m in key):
             raise ValueError("MS indices must be integers")
-        data = (
-            self._engine.prepare(key, features, True)
-            if extra_os
-            else self._engine.prepare(key, features)
-        )
+        if paired_os:
+            data = self._engine.prepare(key, features, False, True)
+        elif extra_os:
+            data = self._engine.prepare(key, features, True)
+        else:
+            data = self._engine.prepare(key, features)
         return NativeWitnesses(
             self.problem,
             Genotype(key, tuple(o // 2 for o in range(len(key)))),

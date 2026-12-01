@@ -257,7 +257,7 @@ def _wall(
             _write(path, result)
         del result, tail
         gc.collect()
-    initial = json.dumps(runs["baseline_v2"]["initialization"])
+    initial = json.dumps(next(iter(runs.values()))["initialization"])
     assert all(json.dumps(run["initialization"]) == initial for run in runs.values())
     final_points = local_front(
         [(row["flow"], row["bill"]) for r in runs.values() for row in r["archive"]]

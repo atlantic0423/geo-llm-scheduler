@@ -413,7 +413,8 @@ public:
         }
     }
 
-    py::dict prepare(const std::vector<int>& ms, bool features, bool extra_os) const {
+    py::dict prepare(const std::vector<int>& ms, bool features, bool extra_os,
+                     bool paired_os) const {
         const auto regional = group(ms);
         std::vector<std::pair<std::string,Row>> rows, os_rows;
         std::vector<std::vector<double>> loads;
@@ -436,7 +437,7 @@ public:
                 return std::tie(a.second.bill.flow,a.second.bill.total) <
                        std::tie(b.second.bill.flow,b.second.bill.total);
             });
-            if (extra_os) {
+            if (extra_os || paired_os) {
                 std::vector<int> order;
                 order.reserve(ops.size());
                 // Phase-first SSGS with stable job index ties. Every D follows its P.
@@ -453,11 +454,30 @@ public:
                     os_rows.emplace_back(name, std::move(row));
                 };
                 add_order("all_prefill_then_decode");
-                const auto split = order.begin() + static_cast<std::ptrdiff_t>(releases.size());
-                auto longer = [&](int a, int b) { return ops[a].duration > ops[b].duration; };
-                std::stable_sort(order.begin(), split, longer);
-                std::stable_sort(split, order.end(), longer);
-                add_order("phase_lpt");
+                if (paired_os) {
+                    order.resize(releases.size());
+                    for (std::size_t j = 0; j < releases.size(); ++j)
+                        order[j] = static_cast<int>(2 * j);
+                    auto work = [&](int p) {
+                        return ops[p].duration + ops[p+1].duration
+                            + (ms[p] == ms[p+1] ? 0.0 : kv[p/2]);
+                    };
+                    std::stable_sort(order.begin(), order.end(),
+                        [&](int a, int b) { return work(a) > work(b); });
+                    order.resize(ops.size());
+                    for (std::size_t j = releases.size(); j-- > 0;) {
+                        const int p = order[j];
+                        order[2*j] = p;
+                        order[2*j+1] = p+1;
+                    }
+                    add_order("paired_job_lpt");
+                } else {
+                    const auto split = order.begin() + static_cast<std::ptrdiff_t>(releases.size());
+                    auto longer = [&](int a, int b) { return ops[a].duration > ops[b].duration; };
+                    std::stable_sort(order.begin(), split, longer);
+                    std::stable_sort(split, order.end(), longer);
+                    add_order("phase_lpt");
+                }
             }
             if (features && !rows.empty()) {
                 const auto& best=rows[0].second;
@@ -498,7 +518,7 @@ public:
         }
         auto out = py::dict("frontier"_a=frontier,"ready"_a=release,"resource_wait"_a=resource,
                             "machine_load"_a=loads,"peak_gap"_a=gaps);
-        if (extra_os) {
+        if (extra_os || paired_os) {
             py::list additional;
             for (const auto& [origin, row] : os_rows) additional.append(export_row(origin, row));
             out["os_ssgs"] = additional;
@@ -735,7 +755,8 @@ PYBIND11_MODULE(_neural_timing, module) {
                       const std::vector<std::vector<std::tuple<double,double,double>>>&,
                       std::vector<double>, std::vector<double>, std::vector<double>,
                       double, double, double>())
-        .def("prepare", &Engine::prepare, "ms"_a, "features"_a, "extra_os"_a=false)
+        .def("prepare", &Engine::prepare, "ms"_a, "features"_a,
+             "extra_os"_a=false, "paired_os"_a=false)
         .def("bill_guide", &Engine::bill_guide)
         .def("run", &Engine::run);
 }
