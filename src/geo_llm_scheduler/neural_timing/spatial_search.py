@@ -40,6 +40,7 @@ from geo_llm_scheduler.neural_timing.spatial_moves import (
     initial_skeletons,
 )
 from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive
+from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL, close
 
 Supplement = Callable[[BatchEngine, NativeWitnesses], dict[str, Any]]
@@ -66,7 +67,7 @@ def _digest(ms: MS | None) -> str | None:
 
 def _serialize(c: Candidate) -> dict[str, Any]:
     result = c.evaluation
-    return {
+    row = {
         "ms": c.genotype.ms,
         "starts": c.schedule.starts,
         "origin": c.origin,
@@ -75,6 +76,9 @@ def _serialize(c: Candidate) -> dict[str, Any]:
         "tou": result.tou,
         "demand": result.demand,
     }
+    if c.origin.startswith("os_ssgs:") or any(j != i // 2 for i, j in enumerate(c.genotype.os)):
+        row["os"] = c.genotype.os
+    return row
 
 
 def _objectives(archive: Archive) -> list[tuple[float, float]]:
@@ -112,6 +116,8 @@ def search_spatial(
     diagnostic_tail_seconds: float = 45.0,
     macro_selector: MacroSelector | None = None,
     protect_macro_parent_slots: bool = False,
+    optimize_est: bool = False,
+    extra_os: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -125,6 +131,8 @@ def search_spatial(
     initialization, then reserve a fixed wall-clock window for the usual tail.
     The optional zero-contribution parent guard applies only to macro proposals
     from either selector. Every evaluated candidate still competes for the archive.
+    The EST optimization defers wait diagnostics and vectorizes library ties.
+    Extra OS witnesses join the archive and the MS curve after frozen initialization.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
@@ -161,6 +169,8 @@ def search_spatial(
         raise ValueError("A state selector requires exclusive action selection")
     if protect_macro_parent_slots and spatial_proposer is None and macro_selector is None:
         raise ValueError("The parent guard requires a macro policy")
+    if (optimize_est or extra_os) and (not est_only or terminal_fork):
+        raise ValueError("Optimized scoring and extra OS witnesses require the EST research path")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
     policy_trace = (
         spatial_exact_limit is not None or macro_selector is not None or protect_macro_parent_slots
@@ -242,11 +252,12 @@ def search_spatial(
         check()
         evaluation_start = perf_counter() if trace is not None else 0.0
         counts["est_calls"] += 1
-        group = (
-            engine.build_witnesses(ms)
-            if est_only or selective_k4
-            else engine.extract_est_features(ms)
-        )
+        if extra_os and move is not None:
+            group = engine.build_witnesses(ms, extra_os=True)
+        elif est_only or selective_k4:
+            group = engine.build_witnesses(ms)
+        else:
+            group = engine.extract_est_features(ms)
         check()
         witness = group.fastest
         if witness is None:
@@ -263,6 +274,27 @@ def search_spatial(
                 "fell_back": [False],
             }
             pieces = [(rules, "est", 0)]
+            additional = group.payload.get("os_ssgs", ())
+            if spatial_exact_limit is not None and stage == "search":
+                additional = additional[: max(0, spatial_exact_limit - exact_index() - 1)]
+            for row in additional:
+                counts["os_ssgs_slots"] += 1
+                pieces.append(
+                    (
+                        {
+                            "starts": [row["starts"]],
+                            "flows": [row["flow"]],
+                            "bills": [row["bill"]],
+                            "tous": [row["tou"]],
+                            "demands": [row["demand"]],
+                            "feasible": [True],
+                            "commit_orders": [row["order"]],
+                            "fell_back": [False],
+                        },
+                        f"os_ssgs:{row['origin']}",
+                        0,
+                    )
+                )
         else:
             rules = rule_curve(engine, group)
             assert len(rules["starts"]) == 20
@@ -319,9 +351,15 @@ def search_spatial(
             for row in range(first, len(raw["starts"])):
                 check()
                 key = tuple(map(float, raw["starts"][row]))
-                label = "est" if row == 0 and via != "learned" else via
+                is_os = via.startswith("os_ssgs:")
+                label = "est" if row == 0 and via in ("est", "rule") else via
                 if key not in physical:
-                    physical[key] = engine.certify_row(group, raw, row)
+                    if optimize_est or is_os:
+                        physical[key] = engine.certify_row(
+                            group, raw, row, diagnostics=not optimize_est, serial_order=is_os
+                        )
+                    else:
+                        physical[key] = engine.certify_row(group, raw, row)
                     counts["python_exact_checks"] += 1
                 candidate = physical[key]
                 objective = candidate.evaluation.objectives
@@ -332,6 +370,16 @@ def search_spatial(
                     raise AssertionError(
                         "Native objective differs from the independent exact scorer"
                     )
+                if is_os and not (
+                    close(candidate.evaluation.tou, float(raw["tous"][row]), TOL.cost)
+                    and all(
+                        close(a, float(b), TOL.cost)
+                        for a, b in zip(
+                            candidate.evaluation.demand, raw["demands"][row], strict=True
+                        )
+                    )
+                ):
+                    raise AssertionError("Native OS energy decomposition differs from exact")
                 check()
                 if via != "learned":
                     points.append(objective)
@@ -347,7 +395,11 @@ def search_spatial(
             next_members, next_frame, removed = (*members, child), None, None
             retained = True
         else:
-            outcome = update_library(members, child, frame, capacity)
+            outcome = (
+                update_library(members, child, frame, capacity, vectorized_distance=True)
+                if optimize_est
+                else update_library(members, child, frame, capacity)
+            )
             next_members, next_frame, removed = outcome.members, outcome.frame, outcome.removed
             retained = removed != ms
             if (
@@ -362,6 +414,13 @@ def search_spatial(
                 next_members, removed, retained = members, child.ms, False
                 trace["parent_guard_rejected"] = True
         changed = staged.insertions != archive.insertions
+        if optimize_est and changed:
+            for i, member in enumerate(staged.members):
+                if not member.schedule.resource_wait:
+                    check()
+                    schedule = refresh_diagnostics(problem, member.genotype, member.schedule)
+                    staged.members[i] = replace(member, schedule=schedule)
+                    counts["archive_diagnostics_checks"] += 1
         shape = _objectives(staged) if changed else None
         completion = elapsed()
         if completion >= spatial_cutoff:
@@ -369,7 +428,12 @@ def search_spatial(
         if trace is not None:
             trace["exact"] = exact_index()
             trace["elapsed_s"] = completion
-            trace["est_objectives"] = child.points[0]
+            trace["est_objectives"] = points[0] if extra_os else child.points[0]
+            if extra_os:
+                trace["curve_points"] = child.points
+                trace["os_ssgs_insertions"] = sum(
+                    n for label, n in inserted.items() if label.startswith("os_ssgs:")
+                )
             trace["front_changed"] = shape is not None and shape != archive_front
             trace["exact_work_windows"] = sum(
                 map(len, next(iter(physical.values())).evaluation.windows)

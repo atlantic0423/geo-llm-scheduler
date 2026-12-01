@@ -330,6 +330,24 @@ class Engine {
         return row;
     }
 
+    Row serial_priority(const std::vector<int>& ms, const std::vector<int>& order) const {
+        Row row;
+        row.starts.resize(ops.size());
+        std::vector<Calendar> calendars(machines.size());
+        for (int o : order) {
+            const int m = ms[o];
+            const double start = earliest(calendars[m], o, m, ready(ms, row.starts, o));
+            if (start + ops[o].duration > horizon) {
+                row.fallback = true;
+                return row;
+            }
+            commit(calendars[m], o, start);
+            row.starts[o] = start;
+        }
+        row.order = order;
+        return row;
+    }
+
     // Frozen-profile diagnostics remove only the queried operation. Recompute
     // its active segments in operation order and reuse all unmodified sums.
     std::pair<std::vector<double>,std::vector<double>> waits(
@@ -395,9 +413,9 @@ public:
         }
     }
 
-    py::dict prepare(const std::vector<int>& ms, bool features) const {
+    py::dict prepare(const std::vector<int>& ms, bool features, bool extra_os) const {
         const auto regional = group(ms);
-        std::vector<std::pair<std::string,Row>> rows;
+        std::vector<std::pair<std::string,Row>> rows, os_rows;
         std::vector<std::vector<double>> loads;
         std::vector<double> gaps, release, resource;
         {
@@ -418,6 +436,29 @@ public:
                 return std::tie(a.second.bill.flow,a.second.bill.total) <
                        std::tie(b.second.bill.flow,b.second.bill.total);
             });
+            if (extra_os) {
+                std::vector<int> order;
+                order.reserve(ops.size());
+                // Phase-first SSGS with stable job index ties. Every D follows its P.
+                for (int phase : {0, 1}) {
+                    for (int o = phase; o < static_cast<int>(ops.size()); o += 2) order.push_back(o);
+                }
+                auto add_order = [&](const std::string& name) {
+                    auto row = serial_priority(ms, order);
+                    if (row.fallback || (!rows.empty() && row.starts == rows.front().second.starts)) {
+                        return;
+                    }
+                    for (const auto& entry : os_rows) if (row.starts == entry.second.starts) return;
+                    row.bill = charge(ms, row.starts, regional);
+                    os_rows.emplace_back(name, std::move(row));
+                };
+                add_order("all_prefill_then_decode");
+                const auto split = order.begin() + static_cast<std::ptrdiff_t>(releases.size());
+                auto longer = [&](int a, int b) { return ops[a].duration > ops[b].duration; };
+                std::stable_sort(order.begin(), split, longer);
+                std::stable_sort(split, order.end(), longer);
+                add_order("phase_lpt");
+            }
             if (features && !rows.empty()) {
                 const auto& best=rows[0].second;
                 std::tie(release,resource)=waits(ms,best.starts);
@@ -443,17 +484,26 @@ public:
                 }
             }
         }
+        auto export_row = [](const std::string& origin, const Row& row) {
+            return py::dict("origin"_a=origin,"starts"_a=row.starts,"order"_a=row.order,
+                "flow"_a=row.bill.flow,"bill"_a=row.bill.total,"tou"_a=row.bill.tou,
+                "demand"_a=row.bill.demands,"windows"_a=row.bill.windows,"horizon"_a=row.bill.horizon);
+        };
         py::list frontier;
         double best_bill=std::numeric_limits<double>::infinity();
         for (const auto& [origin,row]:rows) {
             if (row.bill.total>=best_bill) continue;
             best_bill=row.bill.total;
-            frontier.append(py::dict("origin"_a=origin,"starts"_a=row.starts,"order"_a=row.order,
-                "flow"_a=row.bill.flow,"bill"_a=row.bill.total,"tou"_a=row.bill.tou,
-                "demand"_a=row.bill.demands,"windows"_a=row.bill.windows,"horizon"_a=row.bill.horizon));
+            frontier.append(export_row(origin, row));
         }
-        return py::dict("frontier"_a=frontier,"ready"_a=release,"resource_wait"_a=resource,
-                        "machine_load"_a=loads,"peak_gap"_a=gaps);
+        auto out = py::dict("frontier"_a=frontier,"ready"_a=release,"resource_wait"_a=resource,
+                            "machine_load"_a=loads,"peak_gap"_a=gaps);
+        if (extra_os) {
+            py::list additional;
+            for (const auto& [origin, row] : os_rows) additional.append(export_row(origin, row));
+            out["os_ssgs"] = additional;
+        }
+        return out;
     }
 
     // BILL4 prefix path scoring. The caller supplies Python's actual
@@ -685,7 +735,7 @@ PYBIND11_MODULE(_neural_timing, module) {
                       const std::vector<std::vector<std::tuple<double,double,double>>>&,
                       std::vector<double>, std::vector<double>, std::vector<double>,
                       double, double, double>())
-        .def("prepare", &Engine::prepare)
+        .def("prepare", &Engine::prepare, "ms"_a, "features"_a, "extra_os"_a=false)
         .def("bill_guide", &Engine::bill_guide)
         .def("run", &Engine::run);
 }

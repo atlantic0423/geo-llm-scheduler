@@ -96,12 +96,18 @@ class BatchEngine:
             TOL.vram,
         )
 
-    def build_witnesses(self, ms: Sequence[int], *, features: bool = False) -> NativeWitnesses:
-        """Construct the native EST frontier for a validated spatial skeleton."""
+    def build_witnesses(
+        self, ms: Sequence[int], *, features: bool = False, extra_os: bool = False
+    ) -> NativeWitnesses:
+        """Construct the EST frontier, optionally with separate research-only OS witnesses."""
         key = tuple(ms)
         if any(type(m) is not int for m in key):
             raise ValueError("MS indices must be integers")
-        data = self._engine.prepare(key, features)
+        data = (
+            self._engine.prepare(key, features, True)
+            if extra_os
+            else self._engine.prepare(key, features)
+        )
         return NativeWitnesses(
             self.problem,
             Genotype(key, tuple(o // 2 for o in range(len(key)))),
@@ -224,8 +230,11 @@ class BatchEngine:
         witnesses: WitnessSet | NativeWitnesses,
         batch: dict[str, Any],
         row: int,
+        *,
+        diagnostics: bool = True,
+        serial_order: bool = False,
     ) -> Candidate:
-        """Materialize one native row through the exact archive gateway."""
+        """Independently score one row, optionally keeping its SSGS order and diagnostics."""
         if witnesses.problem is not self.problem:
             raise ValueError("Fallback witnesses belong to a different input")
         if not 0 <= row < len(batch["feasible"]) or not batch["feasible"][row]:
@@ -234,7 +243,14 @@ class BatchEngine:
         order = tuple(int(value) for value in batch["commit_orders"][row])
         proposal = Reservation(starts, order)
         origin = "target_cpp_fallback" if batch["fell_back"][row] else "target_cpp"
-        return certify(self.problem, witnesses.genotype, proposal, origin)
+        genotype = (
+            Genotype(witnesses.genotype.ms, tuple(i // 2 for i in order))
+            if serial_order
+            else witnesses.genotype
+        )
+        if diagnostics:
+            return certify(self.problem, genotype, proposal, origin)
+        return certify(self.problem, genotype, proposal, origin, diagnostics=False)
 
     def _verify(
         self,

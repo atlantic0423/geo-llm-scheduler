@@ -6,6 +6,8 @@ import math
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+import numpy as np
+
 from geo_llm_scheduler.neural_timing.pools import MS
 
 Point = tuple[float, float]
@@ -166,8 +168,10 @@ def update_library(
     child: SkeletonCurve,
     frame: Frame,
     capacity: int,
+    *,
+    vectorized_distance: bool = False,
 ) -> LibraryChoice:
-    """Score the full temporary union, protect endpoints, and remove a single curve."""
+    """Score the union and keep the original nearest-neighbor tie-break on job pairs."""
     if capacity < 2 or len(current) > capacity or not child.points:
         raise ValueError("Invalid library size or empty child")
     temporary = (*current, child)
@@ -193,8 +197,21 @@ def update_library(
     tied = [
         j for j in removable if math.isclose(contributions[j], minimum, rel_tol=1e-9, abs_tol=1e-12)
     ]
-    evict = min(
-        tied, key=lambda j: (_nearest_distance(temporary[j].ms, temporary), temporary[j].ms)
-    )
+    if vectorized_distance and len(child.ms) % 2 == 0 and child.ms:
+        if len(tied) == 1:
+            evict = tied[0]
+        else:
+            assignments = np.asarray([curve.ms for curve in temporary])
+            differences = assignments[tied, None, :] != assignments[None, :, :]
+            # Job distance is the count of pairs where either P or D differs.
+            # Every row has the same divisor, so integer comparison preserves ties.
+            distances = np.count_nonzero(differences[..., ::2] | differences[..., 1::2], axis=2)
+            distances[np.arange(len(tied)), tied] = len(child.ms)
+            nearest = dict(zip(tied, distances.min(axis=1), strict=True))
+            evict = min(tied, key=lambda j: (nearest[j], temporary[j].ms))
+    else:
+        evict = min(
+            tied, key=lambda j: (_nearest_distance(temporary[j].ms, temporary), temporary[j].ms)
+        )
     members = tuple(c for j, c in enumerate(temporary) if j != evict)
     return LibraryChoice(members, frame, temporary[evict].ms, contributions, protected)

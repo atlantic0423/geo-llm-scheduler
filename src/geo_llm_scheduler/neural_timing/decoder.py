@@ -131,14 +131,20 @@ def offsets_for(
 
 
 def certify(
-    problem: ProblemInstance, genotype: Genotype, reservation: Reservation, origin: str
+    problem: ProblemInstance,
+    genotype: Genotype,
+    reservation: Reservation,
+    origin: str,
+    *,
+    diagnostics: bool = True,
 ) -> Candidate:
-    """Return an exact-certified candidate with full diagnostics for its actual starts."""
+    """Score exact starts and optionally reconstruct their resource-wait diagnostics."""
     if reservation.reason is not None:
         raise ValueError(f"Cannot certify a rejected reservation: {reservation.reason}")
     schedule = Schedule(reservation.starts)
     result = evaluate(problem, genotype, schedule)
     if not result.feasible:
         raise AssertionError(f"Reservation failed exact: {result.violations}")
-    diagnostics = refresh_diagnostics(problem, genotype, schedule)
-    return Candidate(genotype, diagnostics, result, origin)
+    if diagnostics:
+        schedule = refresh_diagnostics(problem, genotype, schedule)
+    return Candidate(genotype, schedule, result, origin)
