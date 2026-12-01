@@ -26,6 +26,7 @@ from geo_llm_scheduler.neural_timing.curve_union import (
 from geo_llm_scheduler.neural_timing.data import derive
 from geo_llm_scheduler.neural_timing.pools import MS
 from geo_llm_scheduler.neural_timing.rule_curve import rule_curve
+from geo_llm_scheduler.neural_timing.space_policy import SpatialProposer
 from geo_llm_scheduler.neural_timing.spatial_moves import (
     OPERATORS,
     Mutation,
@@ -36,6 +37,10 @@ from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive
 from geo_llm_scheduler.utils.numeric import TOL, close
 
 Supplement = Callable[[BatchEngine, NativeWitnesses], dict[str, Any]]
+TerminalPass = Callable[
+    [ProblemInstance, Archive, random.Random, Callable[[], float], float],
+    tuple[Archive, dict[str, Any], list[dict[str, Any]]],
+]
 _SPATIAL_BUDGET_FRACTION = 0.95
 K4_SLOTS = (0, 1, 10, 19)
 K4_INTERVAL = 16
@@ -94,6 +99,9 @@ def search_spatial(
     polish_first: bool = False,
     est_only: bool = False,
     selective_k4: bool = False,
+    spatial_proposer: SpatialProposer | None = None,
+    terminal_pass: TerminalPass | None = None,
+    reclaim_tail: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -115,6 +123,13 @@ def search_spatial(
         raise ValueError("EST-only search does not support a learning supplement")
     if selective_k4 and (est_only or supplement is not None or terminal_fork):
         raise ValueError("Selective K4 requires its own rule-only search arm")
+    if (spatial_proposer is not None or terminal_pass is not None or reclaim_tail) and (
+        not est_only
+        or terminal_fork
+        or ((terminal_pass is not None or reclaim_tail) and not terminal_polish)
+    ):
+        raise ValueError("Space policy and custom tail require a compatible EST search")
+    extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
     began = clock() if started_at is None else started_at
     spatial_cutoff = (
         budget_seconds * _SPATIAL_BUDGET_FRACTION
@@ -135,6 +150,7 @@ def search_spatial(
     counts: Counter[str] = Counter()
     initial: Counter[str] = Counter()
     ops: dict[str, Counter[str]] = defaultdict(Counter)
+    families: dict[str, Counter[str]] = defaultdict(Counter)
     archive = Archive()
     archive_front: list[tuple[float, float]] = []
     members: tuple[SkeletonCurve, ...] = ()
@@ -153,6 +169,14 @@ def search_spatial(
     last_report = float("-inf")
     proposal_rng = random.Random(derive(seed, "step3-proposals"))
     init_rng = random.Random(derive(seed, "step3-initialization"))
+    macro_rng = random.Random(derive(seed, "spatial-macro-proposals"))
+
+    def exact_index() -> int:
+        return (
+            counts["bill4_exact_trials"]
+            + counts["python_exact_checks"]
+            + counts["custom_tail_exact"]
+        )
 
     def heartbeat() -> None:
         nonlocal last_report
@@ -318,6 +342,8 @@ def search_spatial(
             assert outcome is not None
             ops[source]["evaluated"] += 1
             ops[source]["retained"] += int(retained)
+            if extended_trace:
+                ops[source]["archive_insertions"] += sum(inserted.values())
             counts["library_updates"] += int(retained)
             counts["reference_expansions"] += int(old_frame != frame)
             counts["zero_contribution_children"] += int(outcome.contributions[-1] <= 1e-12)
@@ -328,15 +354,21 @@ def search_spatial(
                 )
         if shape is not None:
             archive_front = shape
-            history.append(
-                {"elapsed_s": completion, "front": shape, "archive_attempts": archive.attempts}
-            )
+            event: dict[str, Any] = {
+                "elapsed_s": completion,
+                "front": shape,
+                "archive_attempts": archive.attempts,
+            }
+            if extended_trace:
+                event["exact"] = exact_index()
+            history.append(event)
         heartbeat()
         return retained, _digest(removed)
 
     def finish_proposal(attempt: Mutation, trace: dict[str, Any]) -> None:
         nonlocal pending
         prior = counts["evaluated_skeletons"]
+        prev_insertions = archive.insertions
         kept, evicted = transaction(attempt.ms, attempt.operator, attempt)
         trace["outcome"] = (
             ("retained" if kept else "rejected")
@@ -344,6 +376,20 @@ def search_spatial(
             else "no_witness"
         )
         trace["evicted"] = evicted
+        if extended_trace:
+            family = families[trace["family"]]
+            family["evaluated"] += counts["evaluated_skeletons"] - prior
+            family["retained"] += int(kept)
+            family["archive_insertions"] += archive.insertions - prev_insertions
+            if trace["family"] == "macro":
+                trace["archive_insertions"] = archive.insertions - prev_insertions
+                trace["exact"] = exact_index()
+                trace["elapsed_s"] = elapsed()
+                regional = dict.fromkeys(domain.routing_regions, 0.0)
+                for j, m in enumerate(attempt.ms[::2]):
+                    job = problem.jobs[j]
+                    regional[domain.regions[m]] += job.prefill.duration + job.decode.duration
+                trace["regional_work_s"] = regional
         pending = None
 
     def spatial_loop() -> None:
@@ -356,8 +402,16 @@ def search_spatial(
             if max_proposals is not None and counts["proposal_draws"] >= max_proposals:
                 stopped = "proposal_limit"
                 break
-            parent = members[proposal_rng.randrange(len(members))].ms
-            attempt, empty = domain.propose(parent, proposal_rng)
+            if spatial_proposer is None:
+                parent = members[proposal_rng.randrange(len(members))].ms
+                attempt, empty = domain.propose(parent, proposal_rng)
+                family_name = "micro"
+            else:
+                proposal = spatial_proposer(
+                    domain, members, counts["proposal_draws"], proposal_rng, macro_rng
+                )
+                parent, attempt, empty = proposal.parent.ms, proposal.mutation, proposal.empty
+                family_name = proposal.family
             counts["proposal_draws"] += 1
             for op in empty:
                 ops[op]["empty"] += 1
@@ -367,11 +421,16 @@ def search_spatial(
                 "operator": attempt.operator if attempt else None,
                 "child": _digest(attempt.ms) if attempt else None,
             }
+            if extended_trace:
+                trace["family"] = family_name
+                families[family_name]["draws"] += 1
             proposal_rows.append(trace)
             if attempt is None:
+                if extended_trace:
+                    families[family_name]["empty"] += 1
                 counts["empty_draws"] += 1
                 trace["outcome"] = "empty"
-                if len(members) == 1 or not domain.active:
+                if family_name == "micro" and (len(members) == 1 or not domain.active):
                     stopped = "no_moves"
                     break
                 heartbeat()
@@ -384,6 +443,8 @@ def search_spatial(
             trace["size"] = len(attempt.touched)
             trace["kv_delta_seconds"] = attempt.kv_delta_seconds
             if attempt.ms in seen:
+                if extended_trace:
+                    families[family_name]["duplicates"] += 1
                 ops[k]["duplicate"] += 1
                 counts["duplicate_proposals"] += 1
                 trace["outcome"] = "duplicate"
@@ -452,7 +513,10 @@ def search_spatial(
             "terminal": terminal,
             "counts": dict(counts),
             "initial_sources": dict(initial),
-            "operator_stats": {name: dict(ops[name]) for name, _ in OPERATORS},
+            "operator_stats": {
+                name: dict(ops[name])
+                for name in dict.fromkeys([*(name for name, _ in OPERATORS), *ops.keys()])
+            },
             "initialization": seed_rows,
             "proposal_trace": proposal_rows,
             "history": history,
@@ -465,6 +529,14 @@ def search_spatial(
                 "insertions": archive.insertions,
                 "peak": archive.peak_size,
             },
+            **(
+                {
+                    "action_families": {name: dict(row) for name, row in families.items()},
+                    "exact_scoring_count": exact_index(),
+                }
+                if extended_trace
+                else {}
+            ),
         }
 
     if terminal_fork:
@@ -569,9 +641,38 @@ def search_spatial(
         stage = "terminal"
         before = describe_before(spatial_cutoff, elapsed())
         heartbeat()
-        archive, terminal, updates = refine_archive(
+        before_exact = exact_index()
+        archive, terminal, updates = (terminal_pass or refine_archive)(
             problem, archive, random.Random(derive(seed, "step4-terminal")), elapsed, budget_seconds
         )
         terminal["before"] = before
+        if extended_trace:
+            if terminal_pass is not None:
+                for item in updates:
+                    item["exact"] += before_exact
+                counts["custom_tail_exact"] += terminal["exact"]
+            else:
+                local_index = 0
+                success = iter(updates)
+                for call in terminal["calls"]:
+                    for row in call["candidates"]:
+                        local_index += 1
+                        if row["outcome"] == "inserted":
+                            next(success)["exact"] = before_exact + local_index
+                assert next(success, None) is None
+                counts["custom_tail_exact"] += local_index
+            terminal["prefix_exact"] = before_exact
         history.extend(updates)
+        if reclaim_tail and elapsed() < budget_seconds:
+            stage = "reclaimed-search"
+            terminal["reclaimed_start_s"] = elapsed()
+            terminal["reclaimed_prefix_exact"] = exact_index()
+            archive_front = _objectives(archive)
+            spatial_cutoff = budget_seconds
+            try:
+                spatial_loop()
+            except _Deadline:
+                counts["deadline_stops"] += 1
+            terminal["reclaimed_exact"] = exact_index() - terminal["reclaimed_prefix_exact"]
+            terminal["reclaimed_end_s"] = elapsed()
     return payload(terminal, terminal_polish)

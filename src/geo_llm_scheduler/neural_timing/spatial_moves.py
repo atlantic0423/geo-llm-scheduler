@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import random
 from collections import Counter
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 
 from geo_llm_scheduler.domain.models import ProblemInstance
@@ -31,6 +31,20 @@ class Mutation:
     kv_delta_seconds: float
 
 
+def apply_moves(
+    problem: ProblemInstance, parent: MS, operator: str, moves: Mapping[int, Pair]
+) -> Mutation | None:
+    """Apply non-overlapping job routes and record the change in KV delay."""
+    if not moves:
+        return None
+    proposal = list(parent)
+    delta = 0.0
+    for j, (p, d) in moves.items():
+        delta += ((p != d) - (parent[2 * j] != parent[2 * j + 1])) * problem.jobs[j].kv_delay
+        proposal[2 * j : 2 * j + 2] = (p, d)
+    return Mutation(tuple(proposal), operator, tuple(sorted(moves)), delta)
+
+
 class SpatialDomain:
     """Instance-local legal route tables and deterministic proposal support."""
 
@@ -42,6 +56,12 @@ class SpatialDomain:
         regions = tuple(machine.region for machine in problem.instances)
         self.regions = regions
         self.groups = tuple(self._group(pairs) for pairs in self.routes)
+        self.routing_regions = tuple(sorted({r for row in self.groups for r in row}))
+        self.region_tariff_proxy = {
+            r: sum((t.end - t.start) * t.price for t in data.tariffs)
+            / sum(t.end - t.start for t in data.tariffs)
+            for r, data in enumerate(problem.regions)
+        }
         self.active = tuple(i for i, routes in enumerate(self.routes) if len(routes) > 1)
         self.machine_count = Counter(regions)
         self.vram_scale = max(1.0, *(machine.vram for machine in problem.instances))
@@ -206,14 +226,7 @@ class SpatialDomain:
                 empty.append(kind)
                 remaining = [(k, w) for k, w in remaining if k != kind]
                 continue
-            proposal = list(parent)
-            delta = 0.0
-            for j, (p, d) in moves.items():
-                delta += ((p != d) - (parent[2 * j] != parent[2 * j + 1])) * self.problem.jobs[
-                    j
-                ].kv_delay
-                proposal[2 * j : 2 * j + 2] = (p, d)
-            return Mutation(tuple(proposal), kind, tuple(sorted(moves)), delta), tuple(empty)
+            return apply_moves(self.problem, parent, kind, moves), tuple(empty)
         return None, tuple(empty)
 
 
