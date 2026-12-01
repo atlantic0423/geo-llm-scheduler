@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+from collections import deque
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -19,6 +20,8 @@ class SpatialProposal:
     family: str
     mutation: Mutation | None
     empty: tuple[str, ...] = ()
+    receiver: int | None = None
+    template: int | None = None
 
 
 class SpatialProposer(Protocol):
@@ -58,6 +61,17 @@ class RegionTransfer:
             move, empty = domain.propose(parent.ms, rng)
             return SpatialProposal(parent, "micro", move, empty)
         phase = (draws // self.interval) % 6
+        return self.macro(domain, members, MacroAction(phase), macro_rng)
+
+    def macro(
+        self,
+        domain: SpatialDomain,
+        members: Sequence[SkeletonCurve],
+        action: MacroAction,
+        macro_rng: random.Random,
+    ) -> SpatialProposal:
+        """Materialize a shared macro action with an optional exact receiver choice."""
+        phase = action.phase
         order = sorted(members, key=lambda c: (min(b for _, b in c.points), c.ms))
         parent = (
             order[0]
@@ -65,17 +79,24 @@ class RegionTransfer:
             else macro_rng.choice(order[: max(1, len(order) // 2)])
         )
         op = "regional_evacuation" if phase == 5 else "regional_concentration"
-        moves = self._transfer(domain, parent, macro_rng, phase)
+        moves = self._transfer(domain, parent, macro_rng, phase, action.receiver)
+        receiver = domain.regions[next(iter(moves.values()))[0]] if moves else None
         return SpatialProposal(
             parent,
             "macro",
             apply_moves(domain.problem, parent.ms, op, moves),
             () if moves else (op,),
+            receiver,
+            phase,
         )
 
     @staticmethod
     def _transfer(
-        domain: SpatialDomain, parent: SkeletonCurve, rng: random.Random, phase: int
+        domain: SpatialDomain,
+        parent: SkeletonCurve,
+        rng: random.Random,
+        phase: int,
+        receiver: int | None = None,
     ) -> dict[int, Pair]:
         regions = domain.problem.regions
         if len(regions) < 2:
@@ -97,7 +118,7 @@ class RegionTransfer:
         )
         if phase == 3 and len(sinks) > 1:
             sinks[0], sinks[1] = sinks[1], sinks[0]
-        for sink in sinks:
+        for sink in sinks if receiver is None else [r for r in sinks if r == receiver]:
             donors = {
                 r: [j for j in jobs if sink in domain.groups[j]]
                 for r, jobs in assigned.items()
@@ -153,3 +174,146 @@ class RegionTransfer:
                 work[d] += job.decode.compute * job.decode.duration
             return moves
         return {}
+
+
+@dataclass(frozen=True)
+class MacroAction:
+    """Select a regional-transfer template and optionally its legal receiving region."""
+
+    phase: int
+    receiver: int | None = None
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.phase < 6:
+            raise ValueError("Unknown regional-transfer template")
+
+
+@dataclass(frozen=True)
+class RegionSignal:
+    """Cheap physical features available before choosing a proposal."""
+
+    region: int
+    mean_tou: float
+    offpeak_discount: float
+    demand_rate: float
+    active_demand_cny: float
+
+
+def regional_signals(domain: SpatialDomain) -> tuple[RegionSignal, ...]:
+    """Summarize tariffs and the active-over-idle demand exposure of each legal region."""
+    exposure = dict.fromkeys(domain.routing_regions, 0.0)
+    for machine in domain.problem.instances:
+        if machine.region in exposure:
+            exposure[machine.region] += machine.active_kw - machine.idle_kw
+    result = []
+    for r in domain.routing_regions:
+        region = domain.problem.regions[r]
+        upper = max(t.price for t in region.tariffs)
+        lower = min(t.price for t in region.tariffs)
+        result.append(
+            RegionSignal(
+                r,
+                domain.region_tariff_proxy[r],
+                (upper - lower) / upper if upper > 0.0 else 0.0,
+                region.demand_rate,
+                exposure[r] * region.demand_rate,
+            )
+        )
+    return tuple(result)
+
+
+@dataclass(frozen=True)
+class SpaceState:
+    """Observable decision state before a macro or ordinary proposal is drawn."""
+
+    draws: int
+    exact: int
+    stagnant_exact: int
+    draws_since_macro: int
+    macro_draws: int
+    recent_macro_front_changes: int
+    recent_macro_draws: int
+    consecutive_macro_misses: int
+    exact_work_ratio: float
+    micro_evaluation_s: float
+    macro_evaluation_s: float
+    regions: tuple[RegionSignal, ...]
+
+
+class MacroSelector(Protocol):
+    """Return a macro action from observable search state or delegate to the micro path."""
+
+    def choose(self, state: SpaceState) -> MacroAction | None: ...
+
+
+@dataclass(frozen=True)
+class StateTrigger:
+    """Probe high tariff contrast early and back off after unproductive or expensive draws."""
+
+    def choose(self, state: SpaceState) -> MacroAction | None:
+        """Use exact progress and work counts so measured CPU jitter cannot change the path."""
+        if len(state.regions) < 2 or not any(r.active_demand_cny > 0.0 for r in state.regions):
+            return None
+        if state.draws == 0 and max(r.offpeak_discount for r in state.regions) >= 0.75:
+            return MacroAction(0)
+        productive = (
+            state.recent_macro_front_changes > 0
+            and 4 * state.recent_macro_front_changes >= state.recent_macro_draws
+        )
+        work = max(1, min(4, round(state.exact_work_ratio)))
+        backoff = 32 if productive else 128 * 2 ** min(4, state.consecutive_macro_misses)
+        if state.draws_since_macro < backoff * work:
+            return None
+        if state.stagnant_exact < (32 if productive else 128):
+            return None
+        return MacroAction(state.macro_draws % 6)
+
+
+class SpatialFeedback:
+    """Maintain the search-context measurements used by a stateful macro selector."""
+
+    def __init__(self) -> None:
+        self.last_progress = 0
+        self.last_macro = 0
+        self.macro_draws = 0
+        self.misses = 0
+        self.recent: deque[bool] = deque(maxlen=8)
+        self.micro_cost: deque[tuple[int, float]] = deque(maxlen=32)
+        self.macro_cost: deque[tuple[int, float]] = deque(maxlen=8)
+        self.regions: tuple[RegionSignal, ...] = ()
+
+    def update(
+        self, draw: int, exact: int, family: str, changed: bool, windows: int, seconds: float
+    ) -> None:
+        """Observe a completed action, including an empty or duplicate macro attempt."""
+        if changed:
+            self.last_progress = exact
+        if family == "macro":
+            self.last_macro = draw
+            self.macro_draws += 1
+            self.misses = 0 if changed else self.misses + 1
+            self.recent.append(changed)
+        if windows:
+            estimates = self.macro_cost if family == "macro" else self.micro_cost
+            estimates.append((windows, seconds))
+
+    def state(self, draws: int, exact: int) -> SpaceState:
+        """Build the snapshot before the next proposal without consuming RNG."""
+        micro = self.micro_cost
+        macro = self.macro_cost
+        micro_work = sum(w for w, _ in micro) / len(micro) if micro else 1.0
+        macro_work = sum(w for w, _ in macro) / len(macro) if macro else micro_work
+        return SpaceState(
+            draws,
+            exact,
+            exact - self.last_progress,
+            draws - self.last_macro,
+            self.macro_draws,
+            sum(self.recent),
+            len(self.recent),
+            self.misses,
+            macro_work / micro_work,
+            sum(t for _, t in micro) / len(micro) if micro else 0.0,
+            sum(t for _, t in macro) / len(macro) if macro else 0.0,
+            self.regions,
+        )

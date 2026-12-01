@@ -26,7 +26,13 @@ from geo_llm_scheduler.neural_timing.curve_union import (
 from geo_llm_scheduler.neural_timing.data import derive
 from geo_llm_scheduler.neural_timing.pools import MS
 from geo_llm_scheduler.neural_timing.rule_curve import rule_curve
-from geo_llm_scheduler.neural_timing.space_policy import SpatialProposer
+from geo_llm_scheduler.neural_timing.space_policy import (
+    MacroSelector,
+    RegionTransfer,
+    SpatialFeedback,
+    SpatialProposer,
+    regional_signals,
+)
 from geo_llm_scheduler.neural_timing.spatial_moves import (
     OPERATORS,
     Mutation,
@@ -102,6 +108,10 @@ def search_spatial(
     spatial_proposer: SpatialProposer | None = None,
     terminal_pass: TerminalPass | None = None,
     reclaim_tail: bool = False,
+    spatial_exact_limit: int | None = None,
+    diagnostic_tail_seconds: float = 45.0,
+    macro_selector: MacroSelector | None = None,
+    protect_macro_parent_slots: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -110,6 +120,11 @@ def search_spatial(
     An optional fork computes that prefix once and runs two independently
     timed suffixes. A partially evaluated proposal is resumed from scratch
     in the continuation suffix without drawing a new proposal.
+
+    An EST diagnostic can stop the prefix at a logical exact count, including
+    initialization, then reserve a fixed wall-clock window for the usual tail.
+    The state selector and the optional zero-contribution macro admissions
+    guard are separate interventions for this diagnostic.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
@@ -129,7 +144,20 @@ def search_spatial(
         or ((terminal_pass is not None or reclaim_tail) and not terminal_polish)
     ):
         raise ValueError("Space policy and custom tail require a compatible EST search")
+    if spatial_exact_limit is not None and (
+        spatial_exact_limit <= capacity
+        or not est_only
+        or not terminal_polish
+        or not math.isfinite(diagnostic_tail_seconds)
+        or diagnostic_tail_seconds <= 0
+    ):
+        raise ValueError("An exact-budget diagnostic requires an EST prefix and a positive tail")
+    if macro_selector is not None and (spatial_proposer is not None or spatial_exact_limit is None):
+        raise ValueError("A state selector requires an exact budget and exclusive action selection")
+    if protect_macro_parent_slots and (spatial_proposer is None or spatial_exact_limit is None):
+        raise ValueError("The parent guard is a separate intervention for fixed macro proposals")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
+    extended_trace = extended_trace or spatial_exact_limit is not None
     began = clock() if started_at is None else started_at
     spatial_cutoff = (
         budget_seconds * _SPATIAL_BUDGET_FRACTION
@@ -170,6 +198,8 @@ def search_spatial(
     proposal_rng = random.Random(derive(seed, "step3-proposals"))
     init_rng = random.Random(derive(seed, "step3-initialization"))
     macro_rng = random.Random(derive(seed, "spatial-macro-proposals"))
+    feedback = SpatialFeedback() if macro_selector is not None else None
+    transfers = RegionTransfer() if feedback is not None else None
 
     def exact_index() -> int:
         return (
@@ -197,9 +227,12 @@ def search_spatial(
         counts["bill4_exact_trials"] += 1
         check()
 
-    def transaction(ms: MS, source: str, move: Mutation | None) -> tuple[bool, str | None]:
+    def transaction(
+        ms: MS, source: str, move: Mutation | None, trace: dict[str, Any] | None = None
+    ) -> tuple[bool, str | None]:
         nonlocal archive, archive_front, members, frame
         check()
+        evaluation_start = perf_counter() if trace is not None else 0.0
         counts["est_calls"] += 1
         group = (
             engine.build_witnesses(ms)
@@ -297,6 +330,8 @@ def search_spatial(
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
         check()
+        if trace is not None:
+            trace["evaluation_s"] = perf_counter() - evaluation_start
         child = SkeletonCurve(ms, local_front(points))
         old_frame = frame
         outcome = None
@@ -307,11 +342,30 @@ def search_spatial(
             outcome = update_library(members, child, frame, capacity)
             next_members, next_frame, removed = outcome.members, outcome.frame, outcome.removed
             retained = removed != ms
+            if (
+                protect_macro_parent_slots
+                and trace is not None
+                and trace["family"] == "macro"
+                and len(members) == capacity
+                and retained
+                and outcome.contributions[-1] <= 1e-12
+                and len(members) not in outcome.protected
+            ):
+                next_members, removed, retained = members, child.ms, False
+                trace["parent_guard_rejected"] = True
         changed = staged.insertions != archive.insertions
         shape = _objectives(staged) if changed else None
         completion = elapsed()
         if completion >= spatial_cutoff:
             raise _Deadline
+        if trace is not None:
+            trace["exact"] = exact_index()
+            trace["elapsed_s"] = completion
+            trace["est_objectives"] = child.points[0]
+            trace["front_changed"] = shape is not None and shape != archive_front
+            trace["exact_work_windows"] = sum(
+                map(len, next(iter(physical.values())).evaluation.windows)
+            )
         archive, members, frame = staged, next_members, next_frame
         counts["evaluated_skeletons"] += 1
         counts["committed_slots"] += sum(attempted.values())
@@ -369,7 +423,12 @@ def search_spatial(
         nonlocal pending
         prior = counts["evaluated_skeletons"]
         prev_insertions = archive.insertions
-        kept, evicted = transaction(attempt.ms, attempt.operator, attempt)
+        kept, evicted = transaction(
+            attempt.ms,
+            attempt.operator,
+            attempt,
+            trace if spatial_exact_limit is not None else None,
+        )
         trace["outcome"] = (
             ("retained" if kept else "rejected")
             if counts["evaluated_skeletons"] > prior
@@ -381,15 +440,27 @@ def search_spatial(
             family["evaluated"] += counts["evaluated_skeletons"] - prior
             family["retained"] += int(kept)
             family["archive_insertions"] += archive.insertions - prev_insertions
+            if spatial_exact_limit is not None:
+                trace["archive_insertions"] = archive.insertions - prev_insertions
             if trace["family"] == "macro":
                 trace["archive_insertions"] = archive.insertions - prev_insertions
-                trace["exact"] = exact_index()
-                trace["elapsed_s"] = elapsed()
+                if spatial_exact_limit is None:
+                    trace["exact"] = exact_index()
+                    trace["elapsed_s"] = elapsed()
                 regional = dict.fromkeys(domain.routing_regions, 0.0)
                 for j, m in enumerate(attempt.ms[::2]):
                     job = problem.jobs[j]
                     regional[domain.regions[m]] += job.prefill.duration + job.decode.duration
                 trace["regional_work_s"] = regional
+        if feedback is not None:
+            feedback.update(
+                counts["proposal_draws"] - 1,
+                exact_index(),
+                trace["family"],
+                trace.get("front_changed", False),
+                trace.get("exact_work_windows", 0),
+                trace.get("evaluation_s", 0.0),
+            )
         pending = None
 
     def spatial_loop() -> None:
@@ -402,14 +473,26 @@ def search_spatial(
             if max_proposals is not None and counts["proposal_draws"] >= max_proposals:
                 stopped = "proposal_limit"
                 break
-            if spatial_proposer is None:
+            if spatial_exact_limit is not None and stage == "search":
+                if exact_index() >= spatial_exact_limit:
+                    stopped = "exact_limit"
+                    break
+            proposal = None
+            state = None
+            if macro_selector is not None and feedback is not None and transfers is not None:
+                state = feedback.state(counts["proposal_draws"], exact_index())
+                action = macro_selector.choose(state)
+                if action is not None:
+                    proposal = transfers.macro(domain, members, action, macro_rng)
+            elif spatial_proposer is not None:
+                proposal = spatial_proposer(
+                    domain, members, counts["proposal_draws"], proposal_rng, macro_rng
+                )
+            if proposal is None:
                 parent = members[proposal_rng.randrange(len(members))].ms
                 attempt, empty = domain.propose(parent, proposal_rng)
                 family_name = "micro"
             else:
-                proposal = spatial_proposer(
-                    domain, members, counts["proposal_draws"], proposal_rng, macro_rng
-                )
                 parent, attempt, empty = proposal.parent.ms, proposal.mutation, proposal.empty
                 family_name = proposal.family
             counts["proposal_draws"] += 1
@@ -424,8 +507,20 @@ def search_spatial(
             if extended_trace:
                 trace["family"] = family_name
                 families[family_name]["draws"] += 1
+            if spatial_exact_limit is not None:
+                if proposal is not None and family_name == "macro":
+                    trace["template"] = proposal.template
+                    trace["receiver_region"] = proposal.receiver
+                if state is not None and (family_name == "macro" or state.draws % 64 == 0):
+                    logged_state = asdict(state)
+                    logged_state.pop("regions")
+                    trace["decision_state"] = logged_state
             proposal_rows.append(trace)
             if attempt is None:
+                if feedback is not None and family_name == "macro":
+                    feedback.update(
+                        counts["proposal_draws"] - 1, exact_index(), "macro", False, 0, 0.0
+                    )
                 if extended_trace:
                     families[family_name]["empty"] += 1
                 counts["empty_draws"] += 1
@@ -443,6 +538,10 @@ def search_spatial(
             trace["size"] = len(attempt.touched)
             trace["kv_delta_seconds"] = attempt.kv_delta_seconds
             if attempt.ms in seen:
+                if feedback is not None and family_name == "macro":
+                    feedback.update(
+                        counts["proposal_draws"] - 1, exact_index(), "macro", False, 0, 0.0
+                    )
                 if extended_trace:
                     families[family_name]["duplicates"] += 1
                 ops[k]["duplicate"] += 1
@@ -467,11 +566,16 @@ def search_spatial(
             if len(members) == capacity:
                 break
         initial_elapsed = elapsed()
+        if spatial_exact_limit is not None and exact_index() >= spatial_exact_limit:
+            raise ValueError("Exact budget must exceed realized initialization evaluations")
         if not members:
             stopped = "no_feasible_seed"
         else:
             initial_frame = Frame.fit([p for c in members for p in c.points])
             frame = initial_frame
+            if feedback is not None:
+                feedback.last_progress = exact_index()
+                feedback.regions = regional_signals(domain)
             stage = "search"
             spatial_loop()
     except _Deadline:
@@ -535,6 +639,11 @@ def search_spatial(
                     "exact_scoring_count": exact_index(),
                 }
                 if extended_trace
+                else {}
+            ),
+            **(
+                {"regional_signals": [asdict(signal) for signal in regional_signals(domain)]}
+                if spatial_exact_limit is not None and initial_frame is not None
                 else {}
             ),
         }
@@ -637,13 +746,17 @@ def search_spatial(
         }
 
     terminal = None
-    if terminal_polish and reached_cutoff and archive.members:
+    tail_deadline = budget_seconds
+    if stopped == "exact_limit":
+        spatial_cutoff = elapsed()
+        tail_deadline = min(budget_seconds, spatial_cutoff + diagnostic_tail_seconds)
+    if terminal_polish and (reached_cutoff or stopped == "exact_limit") and archive.members:
         stage = "terminal"
         before = describe_before(spatial_cutoff, elapsed())
         heartbeat()
         before_exact = exact_index()
         archive, terminal, updates = (terminal_pass or refine_archive)(
-            problem, archive, random.Random(derive(seed, "step4-terminal")), elapsed, budget_seconds
+            problem, archive, random.Random(derive(seed, "step4-terminal")), elapsed, tail_deadline
         )
         terminal["before"] = before
         if extended_trace:
@@ -663,12 +776,15 @@ def search_spatial(
                 counts["custom_tail_exact"] += local_index
             terminal["prefix_exact"] = before_exact
         history.extend(updates)
-        if reclaim_tail and elapsed() < budget_seconds:
+        if spatial_exact_limit is not None:
+            terminal["deadline_s"] = tail_deadline
+            terminal["after"] = describe_before(tail_deadline, elapsed())
+        if reclaim_tail and elapsed() < tail_deadline:
             stage = "reclaimed-search"
             terminal["reclaimed_start_s"] = elapsed()
             terminal["reclaimed_prefix_exact"] = exact_index()
             archive_front = _objectives(archive)
-            spatial_cutoff = budget_seconds
+            spatial_cutoff = tail_deadline
             try:
                 spatial_loop()
             except _Deadline:
