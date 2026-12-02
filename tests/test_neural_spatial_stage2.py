@@ -59,7 +59,14 @@ def test_logical_exact_budget_matches_original_prefix_and_isolates_reclaim() -> 
     pytest.importorskip("_neural_timing")
     problem = make_problem()
 
-    def run(*, exact: int | None = None, draws: int | None = None, reclaim: bool = False):
+    def run(
+        *,
+        exact: int | None = None,
+        draws: int | None = None,
+        reclaim: bool = False,
+        compact: bool = False,
+        on_change=None,
+    ):
         ticks = iter(range(10_000_000))
 
         def clock():
@@ -82,6 +89,8 @@ def test_logical_exact_budget_matches_original_prefix_and_isolates_reclaim() -> 
             max_proposals=draws,
             diagnostic_tail_seconds=0.15,
             reclaim_tail=reclaim,
+            compact_seen=compact,
+            on_front_change=on_change,
         )
 
     capped = run(exact=65)
@@ -99,6 +108,14 @@ def test_logical_exact_budget_matches_original_prefix_and_isolates_reclaim() -> 
     assert tail["reclaimed_exact"] > 0
     assert tail["reclaimed_prefix_exact"] == 65
     assert all(row["elapsed_s"] < tail["deadline_s"] for row in resumed["history"])
+    streamed = []
+    compact = run(exact=65, reclaim=True, compact=True, on_change=streamed.append)
+    assert compact["history"] == []
+    assert streamed == resumed["history"]
+    for key in ("archive", "library", "initialization", "counts", "action_families", "terminal"):
+        assert compact[key] == resumed[key]
+    for a, b in zip(compact["proposal_trace"], resumed["proposal_trace"], strict=True):
+        assert (a["child"], a["outcome"]) == (b["child"], b["outcome"])
 
 
 @pytest.mark.parametrize("exact_limit", [100, None])

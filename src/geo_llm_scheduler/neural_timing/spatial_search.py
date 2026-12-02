@@ -10,6 +10,7 @@ import random
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from dataclasses import asdict, replace
+from struct import Struct
 from time import perf_counter
 from typing import Any
 
@@ -156,6 +157,8 @@ def search_spatial(
     on_proposal: Callable[[dict[str, Any], list[Point]], None] | None = None,
     retain_proposal_trace: bool = True,
     defer_archive_diagnostics: bool = False,
+    on_front_change: Callable[[dict[str, Any]], None] | None = None,
+    compact_seen: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -176,6 +179,8 @@ def search_spatial(
     Extra OS witnesses join the archive and the MS curve after frozen initialization.
     Selective OS only competes for the archive on a fixed sparse cadence.
     Native screening only skips strict rejections, keeping logical evaluation counts.
+    A front-change callback streams exact history instead of retaining it.
+    Compact deduplication preserves exact equality with reversible packed machine IDs.
     """
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
@@ -220,6 +225,8 @@ def search_spatial(
         raise ValueError("Deferred diagnostics require optimized EST and a compatible custom tail")
     if (native_prescreen or selective_os) and (not optimize_est or extra_os):
         raise ValueError("The independent switches require optimized single-EST search")
+    if terminal_fork and (on_front_change is not None or compact_seen):
+        raise ValueError("The shared-prefix fork requires materialized history and skeletons")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
     policy_trace = (
         spatial_exact_limit is not None or macro_selector is not None or protect_macro_parent_slots
@@ -252,11 +259,19 @@ def search_spatial(
     frame: Frame | None = None
     initial_frame: Frame | None = None
     history: list[dict[str, Any]] = []
+    record_front = history.append if on_front_change is None else on_front_change
     seed_rows: list[dict[str, Any]] = []
     proposal_rows: list[dict[str, Any]] = []
     k4_events: list[dict[str, Any]] = []
     k4_weights = FLOW_WEIGHTS[list(K4_SLOTS)] if selective_k4 else None
-    seen: set[MS] = set()
+    seen: set[MS | bytes] = set()
+    machine_count = len(problem.instances)
+    storage = "B" if machine_count <= 256 else ("H" if machine_count <= 65536 else "I")
+    packed = Struct(f"<{problem.operation_count}{storage}") if compact_seen else None
+
+    def seen_key(ms: MS) -> MS | bytes:
+        return ms if packed is None else packed.pack(*ms)
+
     pending: Mutation | None = None
     stopped = "budget"
     stage = "initialization"
@@ -596,7 +611,7 @@ def search_spatial(
             }
             if extended_trace:
                 event["exact"] = exact_index()
-            history.append(event)
+            record_front(event)
         heartbeat()
         return retained, _digest(removed)
 
@@ -727,7 +742,8 @@ def search_spatial(
             ops[k]["moved_jobs"] += len(attempt.touched)
             trace["size"] = len(attempt.touched)
             trace["kv_delta_seconds"] = attempt.kv_delta_seconds
-            if attempt.ms in seen:
+            key = seen_key(attempt.ms)
+            if key in seen:
                 if feedback is not None and family_name == "macro":
                     feedback.update(
                         counts["proposal_draws"] - 1, exact_index(), "macro", False, 0, 0.0
@@ -741,7 +757,7 @@ def search_spatial(
                     on_proposal(trace, archive_front)
                 heartbeat()
                 continue
-            seen.add(attempt.ms)
+            seen.add(key)
             trace["outcome"] = "unfinished"
             if on_proposal is not None:
                 trace["reward_exact_before"] = exact_index()
@@ -755,7 +771,7 @@ def search_spatial(
         engine = BatchEngine(problem)
         heartbeat()
         for entry in initial_skeletons(domain, engine, init_rng, check, count_bill_exact):
-            seen.add(entry.ms)
+            seen.add(seen_key(entry.ms))
             transaction(entry.ms, entry.source, None)
             if len(members) == capacity:
                 break
@@ -969,7 +985,8 @@ def search_spatial(
                 assert next(success, None) is None
                 counts["custom_tail_exact"] += local_index
             terminal["prefix_exact"] = before_exact
-        history.extend(updates)
+        for item in updates:
+            record_front(item)
         if spatial_exact_limit is not None or reclaim_tail:
             terminal["deadline_s"] = tail_deadline
             terminal["after"] = describe_before(tail_deadline, elapsed())
