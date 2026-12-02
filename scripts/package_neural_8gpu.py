@@ -105,13 +105,13 @@ def main() -> None:
     license_entry = next(
         file for file in binding.files or () if file.as_posix().endswith("/licenses/LICENSE")
     )
-    vendored["vendor/pybind11/LICENSE"] = Path(binding.locate_file(license_entry))
+    vendored["vendor/pybind11/LICENSE"] = Path(str(binding.locate_file(license_entry)))
     archive = out / "neural_8gpu_offline.tar.gz"
     tmp = archive.with_suffix(".tmp")
     expected: dict[str, str] = {}
     with (
         tmp.open("wb") as stream,
-        gzip.GzipFile(fileobj=stream, mtime=0, filename="", compresslevel=4) as zipped,
+        gzip.GzipFile(mode="wb", fileobj=stream, mtime=0, filename="", compresslevel=4) as zipped,
         tarfile.open(None, mode="w|", fileobj=cast(BinaryIO, zipped)) as tar,
     ):
 
