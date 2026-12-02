@@ -76,6 +76,36 @@ def test_t1_checks_exact_and_respects_common_deadline() -> None:
     assert ledger["exact"] == 0 and ledger["expansion"] == []
 
 
+@pytest.mark.parametrize("tail_seconds", [30.0, 60.0, 120.0])
+def test_t1_leaves_half_the_tail_to_refinement(tail_seconds: float) -> None:
+    pytest.importorskip("_neural_timing")
+    from geo_llm_scheduler.neural_timing.batch import BatchEngine
+    from geo_llm_scheduler.neural_timing.rule_curve import rule_curve
+
+    problem = make_problem()
+    engine = BatchEngine(problem)
+    group = engine.extract_est_features((0, 0) * len(problem.jobs))
+    archive = Archive()
+    archive.consider(engine.certify_row(group, rule_curve(engine, group), 0))
+    start = 300.0
+    now = start
+
+    def prepare():
+        def expand(batch_engine, witnesses):
+            nonlocal now
+            now = start + tail_seconds * 0.5
+            return rule_curve(batch_engine, witnesses)
+
+        return expand
+
+    _, ledger, _ = neural_terminal(
+        problem, archive, Random(4), lambda: now, start + tail_seconds, prepare
+    )
+    assert ledger["expansion_cutoff_s"] == start + tail_seconds * 0.5
+    assert ledger["expansion_exact"] == 0
+    assert ledger["polish"]["calls"][0]["started_s"] == ledger["expansion_cutoff_s"]
+
+
 def test_unused_tail_resumes_the_same_search_and_keeps_one_clock() -> None:
     pytest.importorskip("_neural_timing")
     taps = iter(range(1, 20_000))

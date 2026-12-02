@@ -42,9 +42,9 @@ def neural_terminal(
     cutoff_s: float,
     prepare: Callable[[], Expander],
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
-    """Apply T1 to snapshot MS, then refine once under a common wall deadline."""
+    """Give T1 half the remaining wall budget, then refine until the deadline."""
     started = elapsed()
-    expansion_cutoff = min(cutoff_s, started + 60.0)
+    expansion_cutoff = cutoff_s - max(0.0, cutoff_s - started) * 0.5
     expander = prepare()
     engine = BatchEngine(problem)
     prepared = elapsed()
