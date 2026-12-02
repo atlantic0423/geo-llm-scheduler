@@ -98,21 +98,39 @@ def guarded_search(
 
 
 def front_scores(frame: Frame, front: Sequence[Point], fastest: float) -> tuple[float, float]:
-    """Compute fixed-reference HV and negative mean normalized capped bill."""
+    """Compute fixed-reference HV and tight bills, including gains below the initial ideal."""
     rx, ry = frame.reference
+    # Near-degenerate initial fronts still use a physical scale for improvements.
+    sx = max(frame.span[0], 0.01 * max(1.0, abs(frame.low[0])))
+    sy = max(frame.span[1], 0.01 * max(1.0, abs(frame.low[1])))
     floor = ry
     hv = 0.0
     for flow, bill in local_front(front):
-        x = max(0.0, (flow - frame.low[0]) / frame.span[0])
-        y = max(0.0, (bill - frame.low[1]) / frame.span[1])
+        x = (flow - frame.low[0]) / sx
+        y = (bill - frame.low[1]) / sy
         if x < rx and y < floor:
             hv += (rx - x) * (floor - y)
             floor = y
     costs = []
     for multiplier in (1.02, 1.05, 1.10):
         bill = min((b for f, b in front if f <= fastest * multiplier + 1e-9), default=math.inf)
-        costs.append(min(ry, max(0.0, (bill - frame.low[1]) / frame.span[1])))
+        costs.append(min(ry, (bill - frame.low[1]) / sy))
     return hv / (rx * ry), -sum(costs) / len(costs)
+
+
+def block_reward(
+    previous: tuple[float, float],
+    current: tuple[float, float],
+    counts: Sequence[int],
+    invalid: int,
+    scale: WorkScale,
+) -> float:
+    """Score an exact block improvement per unit of deterministic work."""
+    gain = current[0] - previous[0] + 0.25 * (current[1] - previous[1])
+    weight = sum(a * b for a, b in zip(scale.coefficients, counts, strict=True))
+    return (
+        min(1.0, max(0.0, gain / max(1.0, weight / scale.reference))) - 0.02 * invalid / counts[0]
+    )
 
 
 def rollout(
@@ -191,11 +209,7 @@ def rollout(
     rewards = []
     for counts, front, bad in zip(work, ends, invalid, strict=True):
         next_score = front_scores(frame, front, initial[0][0])
-        gain = next_score[0] - last[0] + 0.25 * (next_score[1] - last[1])
-        weight = sum(a * b for a, b in zip(scale.coefficients, counts, strict=True))
-        rewards.append(
-            min(1.0, max(0.0, gain / max(1.0, weight / scale.reference))) - 0.02 * bad / counts[0]
-        )
+        rewards.append(block_reward(last, next_score, counts, bad, scale))
         last = next_score
     audited = 0
     if audit:

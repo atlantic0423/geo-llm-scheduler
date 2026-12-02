@@ -5,7 +5,8 @@
   "physical_cores": 48,
   "threads": 96,
   "nodes": 2,
-  "min_mem_available_gib": 200,
+  "min_mem_available_gib": 180,
+  "emergency_mem_available_gib": 24,
   "tmp_min_gib": 10,
   "persistent_min_gib": 5,
   "lanes": [

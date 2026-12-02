@@ -27,7 +27,9 @@ BLOCK = 32
 REGIONS = 16
 HEADS = (5, 8, REGIONS, REGIONS, 3)
 WIDTH = sum(HEADS)
-FEATURES = 23 + 5 * REGIONS
+GLOBAL_FEATURES = 23
+REGION_FEATURES = 6
+FEATURES = GLOBAL_FEATURES + REGION_FEATURES * REGIONS
 EPSILON = 0.15
 SPLITS = tuple(np.cumsum(HEADS)[:-1])
 KINDS = (
@@ -282,9 +284,10 @@ class MSProposer:
                         signals[r].active_demand_cny,
                         signals[r].demand_rate,
                         sum(r in g for g in domain.groups) / len(domain.groups),
+                        0.0,
                     )
                 )
-            self.static.extend([0.0] * (5 * REGIONS - len(self.static)))
+            self.static.extend([0.0] * (REGION_FEATURES * REGIONS - len(self.static)))
         if members is not self.previous:
             self.geometry = _geometry(members)
             self.previous = members
@@ -337,7 +340,7 @@ class MSProposer:
                 regional_load[region] += w / total
         regional = list(self.static)
         for i, r in enumerate(self.regions):
-            regional[5 * i] += regional_load[r]
+            regional[REGION_FEATURES * i + REGION_FEATURES - 1] = regional_load[r]
         features = np.asarray([*stats, *regional], dtype=np.float64)
         self.scores = list(np.split(self.scorer(features), SPLITS))
         if self.collect:

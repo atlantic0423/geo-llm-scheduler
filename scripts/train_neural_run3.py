@@ -7,6 +7,7 @@ import hashlib
 import json
 from collections import OrderedDict
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import torch
@@ -28,9 +29,9 @@ from geo_llm_scheduler.neural_timing.data import derive, indexed_entries
 OLD = {50: 1, 100: 2}
 
 
-def stage_cap(jobs: int, expanded: bool, epoch: int) -> int:
-    """Use one epoch at four moves before widening to eight."""
-    return (4 if epoch == 0 else 8) if expanded else OLD[jobs]
+def stage_cap(jobs: int, expanded: bool, epoch: int, warmup_epochs: int = 1) -> int:
+    """Use the configured four-move warmup before widening to eight."""
+    return (4 if epoch < warmup_epochs else 8) if expanded else OLD[jobs]
 
 
 class BoundedInputs(InputCache):
@@ -91,10 +92,15 @@ def main() -> None:
     parser.add_argument("--device", choices=("cpu", "cuda:0"), default="cuda:0")
     parser.add_argument("--epochs", type=int, default=6)
     parser.add_argument("--steps", type=int, default=96)
+    parser.add_argument("--warmup-epochs", type=int, default=1)
     parser.add_argument("--cpp-workers", type=int, default=3)
     args = parser.parse_args()
     if min(args.epochs, args.steps, args.cpp_workers) < 1:
         parser.error("Training limits must be positive")
+    if args.warmup_epochs < 0 or (
+        args.expanded and not args.smoke and args.warmup_epochs >= args.epochs
+    ):
+        parser.error("The expanded curriculum must include at least one eight-move epoch")
     if args.stop_after is not None and (not args.smoke or args.stop_after < 1):
         parser.error("--stop-after is only for positive-step local smoke interruption")
     device = torch.device(args.device)
@@ -126,6 +132,7 @@ def main() -> None:
         seed=seed,
         epochs=2 if args.smoke else args.epochs,
         steps=2 if args.smoke else args.steps,
+        warmup_epochs=1 if args.smoke else args.warmup_epochs,
         smoke=args.smoke,
         gamma=calibration["gamma"],
         fallback_penalty=calibration["fallback_penalty"],
@@ -161,8 +168,9 @@ def main() -> None:
     status = args.out / "status.json"
     try:
         while state["phase_epoch"] < settings["epochs"] and state["stale"] < 3:
+            epoch_started = perf_counter()
             epoch = state["phase_epoch"]
-            cap = stage_cap(jobs, args.expanded, epoch)
+            cap = stage_cap(jobs, args.expanded, epoch, settings["warmup_epochs"])
             batches = size_batches(
                 {jobs: len(train.entries[jobs])}, jobs, 2 if args.smoke else 8, seed, epoch
             )
@@ -187,7 +195,9 @@ def main() -> None:
                 if state["global_step"] == args.stop_after:
                     dump(status, dict(state="smoke_interrupted", global_step=state["global_step"]))
                     return
+            validation_started = perf_counter()
             stats = validate(model, valid, device, jobs, cap)
+            validation_seconds = perf_counter() - validation_started
             comparable = not args.expanded or cap == 8
             if comparable:
                 if state["best"] is None or stats["mean"] > state["best"] + 0.00005:
@@ -195,9 +205,18 @@ def main() -> None:
                     checkpoint(args.out / f"best_{jobs}.pt", model, optim, state)
                 else:
                     state["stale"] += 1
-            dump(args.out / f"validation_{epoch + 1}.json", dict(cap=cap, **stats))
             state.update(phase_epoch=epoch + 1, step=0)
             checkpoint(latest, model, optim, state)
+            dump(
+                args.out / f"validation_{epoch + 1}.json",
+                dict(
+                    cap=cap,
+                    steps=len(batches),
+                    epoch_seconds=perf_counter() - epoch_started,
+                    validation_seconds=validation_seconds,
+                    **stats,
+                ),
+            )
         dump(status, dict(state="training_complete", global_step=state["global_step"]))
     except BaseException as error:
         dump(status, dict(state="failed", error=repr(error), global_step=state["global_step"]))

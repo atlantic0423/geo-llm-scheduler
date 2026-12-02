@@ -10,6 +10,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor
 from multiprocessing import get_context
 from pathlib import Path
+from time import perf_counter
 from typing import Any
 
 import torch
@@ -176,6 +177,7 @@ def main() -> None:
 
     try:
         for index in range(state["global_step"], total):
+            tick = perf_counter()
             pretrain = index < settings["bc_updates"]
             round_id = index if pretrain else index - settings["bc_updates"]
             if not pretrain and state["phase"] == "bc":
@@ -188,12 +190,14 @@ def main() -> None:
                 "train",
                 "teacher" if pretrain else "actor",
             )
+            rollout_s = perf_counter() - tick
             batch = Batch(episodes, device, labels=pretrain)
             metrics = (
                 {"loss_bc": bc_step(model, optim, batch)}
                 if pretrain
                 else ppo_update(model, optim, batch, settings["ppo_epochs"])
             )
+            optimization_s = perf_counter() - tick - rollout_s
             outcomes: Counter[str] = Counter()
             coverage: Counter[str] = Counter()
             for episode in episodes:
@@ -232,9 +236,12 @@ def main() -> None:
                 outcomes=dict(outcomes),
                 teacher=dict(coverage) if pretrain else {},
                 exact_archive_audits=sum(ep.audited for ep in episodes),
+                rollout_seconds=rollout_s,
+                ppo_opt_seconds=optimization_s,
                 **metrics,
             )
             if not pretrain and ((round_id + 1) % 5 == 0 or index + 1 == total):
+                before_validation = perf_counter()
                 val = collect(
                     _sample_rows(validation, args.seed, 0, 1 if args.smoke else 4),
                     derive(args.seed, "fixed-validation"),
@@ -243,12 +250,14 @@ def main() -> None:
                 )
                 value = sum(sum(ep.rewards) for ep in val) / len(val)
                 detail["validation_return"] = value
+                detail["validation_seconds"] = perf_counter() - before_validation
                 if state["best"] is None or value > state["best"]:
                     state["best"] = value
                     save_checkpoint(args.out / "best.pt", model, optim, state)
             if refresh:
                 save_checkpoint(args.out / "healthy.pt", model, optim, state)
             save_checkpoint(latest, model, optim, state)
+            detail["iteration_seconds"] = perf_counter() - tick
             emit(log, status, detail)
             if state["global_step"] == args.stop_after:
                 dump(status, dict(state="smoke_interrupted", global_step=state["global_step"]))
