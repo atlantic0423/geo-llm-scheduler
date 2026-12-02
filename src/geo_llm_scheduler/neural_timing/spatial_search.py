@@ -153,6 +153,9 @@ def search_spatial(
     extra_os: bool = False,
     native_prescreen: bool = False,
     selective_os: bool = False,
+    on_proposal: Callable[[dict[str, Any], list[Point]], None] | None = None,
+    retain_proposal_trace: bool = True,
+    defer_archive_diagnostics: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -164,6 +167,9 @@ def search_spatial(
 
     An EST diagnostic can stop the prefix at a logical exact count, including
     initialization, then reserve a fixed wall-clock window for the usual tail.
+    on_proposal receives the completed draw and current exact front.
+    Disable retain_proposal_trace to stream instead of retaining draw records.
+    An explicit deferred diagnostics flag leaves materialization to the custom tail.
     The optional zero-contribution parent guard applies only to macro proposals
     from either selector. Every evaluated candidate still competes for the archive.
     The EST optimization defers wait diagnostics and vectorizes library ties.
@@ -208,6 +214,10 @@ def search_spatial(
         raise ValueError("The parent guard requires a macro policy")
     if (optimize_est or extra_os) and (not est_only or terminal_fork):
         raise ValueError("Optimized scoring and extra OS witnesses require the EST research path")
+    if defer_archive_diagnostics and (
+        not optimize_est or (terminal_polish and terminal_pass is None)
+    ):
+        raise ValueError("Deferred diagnostics require optimized EST and a compatible custom tail")
     if (native_prescreen or selective_os) and (not optimize_est or extra_os):
         raise ValueError("The independent switches require optimized single-EST search")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
@@ -475,6 +485,9 @@ def search_spatial(
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
         check()
+        if trace is not None and on_proposal is not None:
+            trace["reward_library_points"] = len(members) + 1
+            trace["reward_archive_points"] = len(archive.members) * sum(attempted.values())
         if trace is not None:
             trace["evaluation_s"] = perf_counter() - evaluation_start
         child = SkeletonCurve(ms, local_front(points))
@@ -504,13 +517,16 @@ def search_spatial(
                 next_members, removed, retained = members, child.ms, False
                 trace["parent_guard_rejected"] = True
         changed = staged.insertions != archive.insertions
-        if optimize_est and changed:
+        diagnostic_before = counts["archive_diagnostics_checks"] if on_proposal else 0
+        if optimize_est and not defer_archive_diagnostics and changed:
             for i, member in enumerate(staged.members):
                 if not member.schedule.resource_wait:
                     check()
                     schedule = refresh_diagnostics(problem, member.genotype, member.schedule)
                     staged.members[i] = replace(member, schedule=schedule)
                     counts["archive_diagnostics_checks"] += 1
+        if trace is not None and on_proposal is not None:
+            trace["reward_diagnostics"] = counts["archive_diagnostics_checks"] - diagnostic_before
         shape = _objectives(staged) if changed else None
         completion = elapsed()
         if completion >= spatial_cutoff:
@@ -627,6 +643,9 @@ def search_spatial(
                 trace.get("exact_work_windows", 0),
                 trace.get("evaluation_s", 0.0),
             )
+        if on_proposal is not None:
+            trace["reward_exact"] = exact_index() - trace.pop("reward_exact_before")
+            on_proposal(trace, archive_front)
         pending = None
 
     def spatial_loop() -> None:
@@ -681,7 +700,10 @@ def search_spatial(
                     logged_state = asdict(state)
                     logged_state.pop("regions")
                     trace["decision_state"] = logged_state
-            proposal_rows.append(trace)
+            if retain_proposal_trace:
+                proposal_rows.append(trace)
+            else:
+                proposal_rows[:] = [trace]
             if attempt is None:
                 if feedback is not None and family_name == "macro":
                     feedback.update(
@@ -691,6 +713,8 @@ def search_spatial(
                     families[family_name]["empty"] += 1
                 counts["empty_draws"] += 1
                 trace["outcome"] = "empty"
+                if on_proposal is not None:
+                    on_proposal(trace, archive_front)
                 if family_name == "micro" and (len(members) == 1 or not domain.active):
                     stopped = "no_moves"
                     break
@@ -713,10 +737,14 @@ def search_spatial(
                 ops[k]["duplicate"] += 1
                 counts["duplicate_proposals"] += 1
                 trace["outcome"] = "duplicate"
+                if on_proposal is not None:
+                    on_proposal(trace, archive_front)
                 heartbeat()
                 continue
             seen.add(attempt.ms)
             trace["outcome"] = "unfinished"
+            if on_proposal is not None:
+                trace["reward_exact_before"] = exact_index()
             pending = attempt
             finish_proposal(attempt, trace)
 

@@ -86,6 +86,8 @@ def refine_archive(
     rng: Random,
     elapsed: Callable[[], float],
     cutoff_s: float,
+    *,
+    deferred_sources: bool = False,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Spend the remaining common wall budget on exact terminal archive admission.
 
@@ -105,6 +107,11 @@ def refine_archive(
             stop = "deadline"
             break
         incumbent = sources[index]
+        if deferred_sources and not incumbent.schedule.resource_wait:
+            incumbent = replace(
+                incumbent,
+                schedule=refresh_diagnostics(problem, incumbent.genotype, incumbent.schedule),
+            )
         # Vary which operator gets the first chance when the remaining budget is small.
         offset = rank % len(_OPERATORS)
         for name, propose in (*_OPERATORS[offset:], *_OPERATORS[:offset]):
