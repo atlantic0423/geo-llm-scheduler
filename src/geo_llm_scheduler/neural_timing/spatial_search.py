@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import asdict, replace
 from struct import Struct
 from time import perf_counter
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
@@ -45,6 +45,13 @@ from geo_llm_scheduler.neural_timing.spatial_moves import (
 from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive
 from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL, close, less
+
+if TYPE_CHECKING:
+    from geo_llm_scheduler.neural_timing.upper_v2_snapshot import (
+        Boundary,
+        SearchSnapshot,
+        SpatialHooks,
+    )
 
 Supplement = Callable[[BatchEngine, NativeWitnesses], dict[str, Any]]
 TerminalPass = Callable[
@@ -159,6 +166,8 @@ def search_spatial(
     defer_archive_diagnostics: bool = False,
     on_front_change: Callable[[dict[str, Any]], None] | None = None,
     compact_seen: bool = False,
+    upper_hooks: SpatialHooks | None = None,
+    resume: SearchSnapshot | None = None,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -181,7 +190,29 @@ def search_spatial(
     Native screening only skips strict rejections, keeping logical evaluation counts.
     A front-change callback streams exact history instead of retaining it.
     Compact deduplication preserves exact equality with reversible packed machine IDs.
+    Upper-v2 hooks opt into block-head decisions and a typed spatial snapshot.
+    Capture mode pauses before terminal work. Resume uses the saved logical clock.
     """
+    controller = None if upper_hooks is None else upper_hooks.controller
+    active_controller = (
+        controller if upper_hooks is not None and not upper_hooks.observe_only else None
+    )
+    traced_observation = on_proposal is not None or upper_hooks is not None
+    if resume is not None and upper_hooks is None:
+        raise ValueError("Resume requires explicit spatial boundary hooks")
+    if upper_hooks is not None:
+        if upper_hooks.future_seed is not None and upper_hooks.forced is None:
+            raise ValueError("A future replica seed requires a forced block head")
+        if upper_hooks.capture_reclaimed and (not upper_hooks.capture or not reclaim_tail):
+            raise ValueError("A reclaimed snapshot requires capture and tail reclamation")
+        if not est_only or terminal_fork or extra_os or selective_os or native_prescreen:
+            raise ValueError("Upper-v2 hooks require the single-EST research path")
+        if spatial_proposer is not None or (macro_selector is not None and active_controller):
+            raise ValueError("Upper-v2 hooks do not replace another active proposer")
+        if active_controller is None and (
+            upper_hooks.prepared is not None or upper_hooks.forced is not None
+        ):
+            raise ValueError("A forced or prepared head requires an active upper-v2 controller")
     if not math.isfinite(budget_seconds) or budget_seconds <= 0 or not 2 <= capacity <= 16:
         raise ValueError("Positive finite budget and pool capacity from 2 to 16 required")
     if max_proposals is not None and max_proposals < 0:
@@ -215,7 +246,12 @@ def search_spatial(
         raise ValueError("An exact-budget diagnostic requires an EST prefix and a positive tail")
     if macro_selector is not None and spatial_proposer is not None:
         raise ValueError("A state selector requires exclusive action selection")
-    if protect_macro_parent_slots and spatial_proposer is None and macro_selector is None:
+    if (
+        protect_macro_parent_slots
+        and spatial_proposer is None
+        and macro_selector is None
+        and active_controller is None
+    ):
         raise ValueError("The parent guard requires a macro policy")
     if (optimize_est or extra_os) and (not est_only or terminal_fork):
         raise ValueError("Optimized scoring and extra OS witnesses require the EST research path")
@@ -231,6 +267,7 @@ def search_spatial(
     policy_trace = (
         spatial_exact_limit is not None or macro_selector is not None or protect_macro_parent_slots
     )
+    policy_trace = policy_trace or upper_hooks is not None
     extended_trace = extended_trace or policy_trace
     began = clock() if started_at is None else started_at
     spatial_cutoff = (
@@ -242,8 +279,13 @@ def search_spatial(
     tail_started: float | None = None
     tail_offset = 0.0
 
+    resume_offset = 0.0
+
     def elapsed() -> float:
-        return clock() - began if tail_started is None else tail_offset + (clock() - tail_started)
+        if tail_started is not None:
+            return tail_offset + (clock() - tail_started)
+        now = clock() - began
+        return now if resume is None else resume_offset + now
 
     def check() -> None:
         if elapsed() >= spatial_cutoff:
@@ -290,6 +332,155 @@ def search_spatial(
             + counts["custom_tail_exact"]
             + counts["native_prescreen_skipped"]
         )
+
+    if upper_hooks is not None:
+        from geo_llm_scheduler.neural_timing.upper_v2_snapshot import (
+            SCHEMA,
+            Boundary,
+            Commit,
+            EventCursor,
+            SearchLayout,
+            SearchSnapshot,
+            physical_fingerprint,
+        )
+
+        cursor = EventCursor()
+        hook_start_draw = -1
+        if upper_hooks.capture or resume is not None:
+            layout = SearchLayout(
+                physical_fingerprint(problem),
+                seed,
+                capacity,
+                tuple(
+                    dict(
+                        est_only=est_only,
+                        optimize_est=optimize_est,
+                        protect=protect_macro_parent_slots,
+                        defer=defer_archive_diagnostics,
+                        trace=retain_proposal_trace,
+                        terminal=terminal_polish,
+                        terminal_pass=terminal_pass is not None,
+                        diagnostic_tail=diagnostic_tail_seconds,
+                        reclaim=reclaim_tail,
+                        macro_selector=repr(macro_selector),
+                        controller=active_controller is not None,
+                        sink=on_front_change is not None,
+                        progress=on_progress is not None,
+                        proposal_callback=on_proposal is not None,
+                    ).items()
+                ),
+                upper_hooks.source,
+                packed.format if packed is not None else None,
+                problem.operation_count,
+                machine_count,
+            )
+        prior_terminal = None
+        if resume is not None:
+            same_layout = resume.layout == layout
+            if (
+                not same_layout
+                and active_controller is not None
+                and upper_hooks.future_seed is not None
+            ):
+                old_flags, new_flags = dict(resume.layout.flags), dict(layout.flags)
+                # A passive v2fast snapshot can explicitly fork into the upper-v2 policy.
+                change_policy = (
+                    old_flags.pop("controller") is False
+                    and new_flags.pop("controller") is True
+                    and old_flags.pop("macro_selector") != "None"
+                    and new_flags.pop("macro_selector") == "None"
+                )
+                same_layout = (
+                    change_policy
+                    and old_flags == new_flags
+                    and replace(resume.layout, flags=layout.flags) == layout
+                )
+            if resume.schema != SCHEMA or not same_layout:
+                raise ValueError("Incompatible search snapshot")
+            if resume.stage not in ("search", "reclaimed-search"):
+                raise ValueError("Snapshot is outside a resumable spatial phase")
+            if resume.spatial_exact_limit != spatial_exact_limit:
+                raise ValueError("Cannot change the saved logical exact limit")
+            if max_proposals is None:
+                max_proposals = resume.max_proposals
+            if max_proposals is not None and max_proposals < resume.counts["proposal_draws"]:
+                raise ValueError("Resume draw cap precedes the saved state")
+            if resume.stopped in ("no_moves", "no_feasible_seed"):
+                raise ValueError("Cannot resume an absorbing spatial stop")
+            if resume.pending is not None and (
+                not resume.proposal_rows
+                or resume.proposal_rows[-1]["outcome"] != "unfinished"
+                or "reward_exact_before" not in resume.proposal_rows[-1]
+                or seen_key(resume.pending.ms) not in resume.seen
+            ):
+                raise ValueError("Incomplete pending transaction in spatial snapshot")
+            saved = resume.clone()
+            archive, archive_front, members, frame, initial_frame = (
+                saved.archive,
+                saved.archive_front,
+                saved.members,
+                saved.frame,
+                saved.initial_frame,
+            )
+            counts, initial, ops, families = saved.counts, saved.initial, saved.ops, saved.families
+            seen, pending = saved.seen, saved.pending
+            history, seed_rows, proposal_rows, k4_events = (
+                saved.history,
+                saved.seed_rows,
+                saved.proposal_rows,
+                saved.k4_events,
+            )
+            record_front = history.append if on_front_change is None else on_front_change
+            init_rng.setstate(saved.init_rng)
+            proposal_rng.setstate(saved.proposal_rng)
+            macro_rng.setstate(saved.macro_rng)
+            feedback = saved.feedback if macro_selector is not None else None
+            cursor = saved.sink
+            stage, initial_elapsed, last_report = (
+                saved.stage,
+                saved.initial_elapsed,
+                saved.last_report,
+            )
+            if budget_seconds == saved.tail_deadline:
+                spatial_cutoff = saved.spatial_cutoff
+            elif stage == "reclaimed-search":
+                spatial_cutoff = budget_seconds
+            resume_offset = saved.elapsed
+            prior_terminal = saved.terminal
+            if controller is not None and saved.controller is not None:
+                controller.restore(
+                    problem, saved.controller, counterfactual=upper_hooks.future_seed is not None
+                )
+            elif controller is not None or saved.controller is not None:
+                raise ValueError("Snapshot/controller mismatch")
+
+    def view() -> Boundary:
+        assert frame is not None and initial_frame is not None
+        return Boundary(
+            members,
+            tuple(archive_front),
+            frame,
+            initial_frame,
+            counts["proposal_draws"],
+            exact_index(),
+        )
+
+    def observe_draw(trace: dict[str, Any]) -> None:
+        assert upper_hooks is not None
+        d = counts["proposal_draws"]
+        if controller is not None:
+            controller.observations.commit(d, members, trace)
+            if upper_hooks.future_seed is not None and d == hook_start_draw + 1:
+                controller.rekey(upper_hooks.future_seed)
+        if upper_hooks.on_commit is not None:
+            upper_hooks.on_commit(
+                Commit(view(), trace["outcome"] == "retained", trace["outcome"], trace["operator"])
+            )
+
+    def emit_front(event: dict[str, Any]) -> None:
+        record_front(event)
+        if upper_hooks is not None:
+            cursor.advance(event, event.get("exact", exact_index()))
 
     def heartbeat() -> None:
         nonlocal last_report
@@ -500,7 +691,7 @@ def search_spatial(
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
         check()
-        if trace is not None and on_proposal is not None:
+        if trace is not None and traced_observation:
             trace["reward_library_points"] = len(members) + 1
             trace["reward_archive_points"] = len(archive.members) * sum(attempted.values())
         if trace is not None:
@@ -532,7 +723,7 @@ def search_spatial(
                 next_members, removed, retained = members, child.ms, False
                 trace["parent_guard_rejected"] = True
         changed = staged.insertions != archive.insertions
-        diagnostic_before = counts["archive_diagnostics_checks"] if on_proposal else 0
+        diagnostic_before = counts["archive_diagnostics_checks"] if traced_observation else 0
         if optimize_est and not defer_archive_diagnostics and changed:
             for i, member in enumerate(staged.members):
                 if not member.schedule.resource_wait:
@@ -540,7 +731,7 @@ def search_spatial(
                     schedule = refresh_diagnostics(problem, member.genotype, member.schedule)
                     staged.members[i] = replace(member, schedule=schedule)
                     counts["archive_diagnostics_checks"] += 1
-        if trace is not None and on_proposal is not None:
+        if trace is not None and traced_observation:
             trace["reward_diagnostics"] = counts["archive_diagnostics_checks"] - diagnostic_before
         shape = _objectives(staged) if changed else None
         completion = elapsed()
@@ -611,7 +802,12 @@ def search_spatial(
             }
             if extended_trace:
                 event["exact"] = exact_index()
-            record_front(event)
+            if upper_hooks is None:
+                record_front(event)
+            else:
+                emit_front(event)
+        if upper_hooks is not None and upper_hooks.on_certified is not None:
+            upper_hooks.on_certified(tuple(physical.values()))
         heartbeat()
         return retained, _digest(removed)
 
@@ -658,9 +854,12 @@ def search_spatial(
                 trace.get("exact_work_windows", 0),
                 trace.get("evaluation_s", 0.0),
             )
-        if on_proposal is not None:
+        if traced_observation:
             trace["reward_exact"] = exact_index() - trace.pop("reward_exact_before")
+        if on_proposal is not None:
             on_proposal(trace, archive_front)
+        if upper_hooks is not None:
+            observe_draw(trace)
         pending = None
 
     def spatial_loop() -> None:
@@ -679,7 +878,21 @@ def search_spatial(
                     break
             proposal = None
             state = None
-            if macro_selector is not None and feedback is not None and transfers is not None:
+            if upper_hooks is not None and upper_hooks.on_boundary is not None:
+                upper_hooks.on_boundary(view())
+            if active_controller is not None:
+                assert upper_hooks is not None and frame is not None
+                first = counts["proposal_draws"] == hook_start_draw
+                proposal = active_controller.propose(
+                    members,
+                    archive_front,
+                    frame,
+                    counts["proposal_draws"],
+                    exact_index(),
+                    forced=upper_hooks.forced if first else None,
+                    head=upper_hooks.prepared if first else None,
+                )
+            elif macro_selector is not None and feedback is not None and transfers is not None:
                 state = feedback.state(counts["proposal_draws"], exact_index())
                 action = macro_selector.choose(state)
                 if action is not None:
@@ -715,6 +928,15 @@ def search_spatial(
                     logged_state = asdict(state)
                     logged_state.pop("regions")
                     trace["decision_state"] = logged_state
+            if active_controller is not None and (counts["proposal_draws"] - 1) % 32 == 0:
+                decision = active_controller.latest
+                assert decision is not None
+                trace["head_action"] = (
+                    decision.action,
+                    decision.logp,
+                    decision.entropy,
+                    decision.forced,
+                )
             if retain_proposal_trace:
                 proposal_rows.append(trace)
             else:
@@ -730,6 +952,8 @@ def search_spatial(
                 trace["outcome"] = "empty"
                 if on_proposal is not None:
                     on_proposal(trace, archive_front)
+                if upper_hooks is not None:
+                    observe_draw(trace)
                 if family_name == "micro" and (len(members) == 1 or not domain.active):
                     stopped = "no_moves"
                     break
@@ -755,11 +979,13 @@ def search_spatial(
                 trace["outcome"] = "duplicate"
                 if on_proposal is not None:
                     on_proposal(trace, archive_front)
+                if upper_hooks is not None:
+                    observe_draw(trace)
                 heartbeat()
                 continue
             seen.add(key)
             trace["outcome"] = "unfinished"
-            if on_proposal is not None:
+            if traced_observation:
                 trace["reward_exact_before"] = exact_index()
             pending = attempt
             finish_proposal(attempt, trace)
@@ -769,24 +995,33 @@ def search_spatial(
         check()
         domain = SpatialDomain(problem)
         engine = BatchEngine(problem)
-        heartbeat()
-        for entry in initial_skeletons(domain, engine, init_rng, check, count_bill_exact):
-            seen.add(seen_key(entry.ms))
-            transaction(entry.ms, entry.source, None)
-            if len(members) == capacity:
-                break
-        initial_elapsed = elapsed()
-        if spatial_exact_limit is not None and exact_index() >= spatial_exact_limit:
-            raise ValueError("Exact budget must exceed realized initialization evaluations")
-        if not members:
-            stopped = "no_feasible_seed"
-        else:
-            initial_frame = Frame.fit([p for c in members for p in c.points])
-            frame = initial_frame
-            if feedback is not None:
-                feedback.last_progress = exact_index()
-                feedback.regions = regional_signals(domain)
-            stage = "search"
+        if resume is None:
+            heartbeat()
+            for entry in initial_skeletons(domain, engine, init_rng, check, count_bill_exact):
+                seen.add(seen_key(entry.ms))
+                transaction(entry.ms, entry.source, None)
+                if len(members) == capacity:
+                    break
+            initial_elapsed = elapsed()
+            if spatial_exact_limit is not None and exact_index() >= spatial_exact_limit:
+                raise ValueError("Exact budget must exceed realized initialization evaluations")
+            if not members:
+                stopped = "no_feasible_seed"
+            else:
+                initial_frame = Frame.fit([p for c in members for p in c.points])
+                frame = initial_frame
+                if feedback is not None:
+                    feedback.last_progress = exact_index()
+                    feedback.regions = regional_signals(domain)
+                if controller is not None:
+                    controller.initialize(problem, seed, members, exact_index())
+                stage = "search"
+        if members:
+            if upper_hooks is not None:
+                hook_start_draw = counts["proposal_draws"]
+                if upper_hooks.forced is not None or upper_hooks.prepared is not None:
+                    if pending is not None or hook_start_draw % 32:
+                        raise ValueError("A forced action requires a clean block boundary")
             spatial_loop()
     except _Deadline:
         counts["deadline_stops"] += 1
@@ -955,12 +1190,68 @@ def search_spatial(
             "elapsed_s": clock() - began,
         }
 
-    terminal = None
+    def export_snapshot(terminal_state: dict[str, Any] | None) -> dict[str, Any]:
+        assert upper_hooks is not None and frame is not None and initial_frame is not None
+        boundary_snapshot = SearchSnapshot(
+            SCHEMA,
+            layout,
+            stage,
+            stopped,
+            elapsed(),
+            spatial_cutoff,
+            budget_seconds,
+            max_proposals,
+            spatial_exact_limit,
+            initial_elapsed,
+            last_report,
+            archive,
+            archive_front,
+            members,
+            frame,
+            initial_frame,
+            seen,
+            pending,
+            counts,
+            initial,
+            ops,
+            families,
+            seed_rows,
+            proposal_rows,
+            history,
+            k4_events,
+            init_rng.getstate(),
+            proposal_rng.getstate(),
+            macro_rng.getstate(),
+            feedback,
+            controller.state() if controller is not None else None,
+            cursor,
+            terminal_state,
+        ).clone()
+        return {
+            **payload(terminal_state, terminal_state is not None),
+            "upper_v2_snapshot": boundary_snapshot,
+        }
+
+    if (
+        upper_hooks is not None
+        and upper_hooks.capture
+        and not upper_hooks.capture_reclaimed
+        and frame is not None
+        and initial_frame is not None
+    ):
+        return export_snapshot(prior_terminal)
+
+    terminal = prior_terminal if resume is not None else None
     tail_deadline = budget_seconds
     if stopped == "exact_limit":
         spatial_cutoff = elapsed()
         tail_deadline = min(budget_seconds, spatial_cutoff + diagnostic_tail_seconds)
-    if terminal_polish and (reached_cutoff or stopped == "exact_limit") and archive.members:
+    if (
+        terminal_polish
+        and stage != "reclaimed-search"
+        and (reached_cutoff or stopped == "exact_limit")
+        and archive.members
+    ):
         stage = "terminal"
         before = describe_before(spatial_cutoff, elapsed())
         heartbeat()
@@ -986,7 +1277,10 @@ def search_spatial(
                 counts["custom_tail_exact"] += local_index
             terminal["prefix_exact"] = before_exact
         for item in updates:
-            record_front(item)
+            if upper_hooks is None:
+                record_front(item)
+            else:
+                emit_front(item)
         if spatial_exact_limit is not None or reclaim_tail:
             terminal["deadline_s"] = tail_deadline
             terminal["after"] = describe_before(tail_deadline, elapsed())
@@ -1002,4 +1296,6 @@ def search_spatial(
                 counts["deadline_stops"] += 1
             terminal["reclaimed_exact"] = exact_index() - terminal["reclaimed_prefix_exact"]
             terminal["reclaimed_end_s"] = elapsed()
+    if upper_hooks is not None and upper_hooks.capture_reclaimed and stage == "reclaimed-search":
+        return export_snapshot(terminal)
     return payload(terminal, terminal_polish)
