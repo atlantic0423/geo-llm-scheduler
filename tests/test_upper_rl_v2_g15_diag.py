@@ -22,6 +22,12 @@ from geo_llm_scheduler.neural_timing.upper_v2_g1 import Limits, Source, _search,
 from geo_llm_scheduler.neural_timing.upper_v2_g1_data import ARMS, FAMILIES, SIZES
 from geo_llm_scheduler.neural_timing.upper_v2_g15_diag import (
     DIAG_ARMS,
+    DIAG_HORIZONS,
+    EVACUATE,
+    NO_CERT,
+    NO_MOVE,
+    _absolute_contrast,
+    _attach_common_exact,
     _BlockSteerUpperV2,
     _fork_diag_branch,
     analyze_diag_sources,
@@ -71,9 +77,7 @@ def test_select_diag_18_balance_if_manifest_present() -> None:
         sub = [r for r in chosen if r["jobs"] == size]
         assert len(sub) == 6
         assert len({r["family"] for r in sub}) == 6
-        assert {arm: sum(r["arm"] == arm for r in sub) for arm in ARMS} == {
-            arm: 2 for arm in ARMS
-        }
+        assert {arm: sum(r["arm"] == arm for r in sub) for arm in ARMS} == {arm: 2 for arm in ARMS}
     assert {r["family"] for r in chosen} == set(FAMILIES)
     assert {r["fold"] for r in chosen} == set(range(5))
 
@@ -166,6 +170,55 @@ def test_seen_filter_peak_shave_no_hidden_exact_and_rng_isolation(
         assert ev.feasible and ev == cand.evaluation
 
 
+def test_m2_replaces_only_slot_six(monkeypatch: pytest.MonkeyPatch) -> None:
+    problem = _problem_fixture()
+    norms = {"D": 64, "E": 64}
+    snap = _snapshot(
+        _search(
+            problem,
+            arm="a",
+            seed=SEED,
+            budget=1.0,
+            cap=0,
+            control=UpperV2(PurePriorA(), draw_scale=64, exact_scale=64),
+            front=lambda _: None,
+            proposal=lambda *_: None,
+            replay=True,
+            capture=True,
+        ),
+        0,
+    )
+    module = importlib.import_module(prepare_arm_head.__module__)
+    layout1: dict[str, Any] = {}
+    _, m1, _, _ = prepare_arm_head(DIAG_ARMS[1], problem, snap, norms, layout1)
+    m1_slots = dict(zip(layout1["slots"], m1.menu, strict=True))
+    assert m1_slots[6].proposal.mutation.operator == EVACUATE
+    archived = snap.archive.members[0]
+    unrelated = replace(archived, genotype=replace(archived.genotype, ms=()))
+    snap.archive.members[:] = [unrelated]
+
+    def forbidden(*_: Any) -> Any:
+        raise AssertionError("Peak construction used an unrelated certified schedule")
+
+    monkeypatch.setattr(module, "_peak_shave_move", forbidden)
+    layout2: dict[str, Any] = {}
+    _, m2, _, _ = prepare_arm_head(DIAG_ARMS[2], problem, snap, norms, layout2)
+    m2_slots = dict(zip(layout2["slots"], m2.menu, strict=True))
+    assert layout1["slots"] == layout2["slots"]
+    assert all(m1_slots[s] == m2_slots[s] for s in m1_slots if s != 6)
+    baseline = m1_slots[6].proposal.mutation
+    fallback = m2_slots[6].proposal.mutation
+    assert baseline is not None and fallback == replace(baseline, operator=NO_CERT)
+    snap.archive.members[:] = [
+        replace(archived, genotype=replace(archived.genotype, ms=m1_slots[6].proposal.parent.ms))
+    ]
+    monkeypatch.setattr(module, "_peak_shave_move", lambda *_: ({}, None))
+    _, no_move, _, _ = prepare_arm_head(DIAG_ARMS[2], problem, snap, norms)
+    assert any(
+        o.proposal.mutation and o.proposal.mutation.operator == NO_MOVE for o in no_move.menu
+    )
+
+
 def test_block32_steer_reverts_cleanly_at_block1() -> None:
     problem = _problem_fixture()
     norms = {"D": 64, "E": 64}
@@ -185,6 +238,16 @@ def test_block32_steer_reverts_cleanly_at_block1() -> None:
         0,
     )
     _, head3, _, _ = prepare_arm_head("M3_block32_steer", problem, snap, norms)
+    assert snap.controller is not None
+    frame = Frame.fit([c.points[0] for c in snap.members])
+    standard = UpperV2(PurePriorA(), draw_scale=64, exact_scale=64)
+    standard.restore(problem, snap.controller, counterfactual=True)
+    standard.rekey(SEED)
+    unconsumed = standard.continuation_rng.getstate()
+    for d in range(1, 32):
+        standard.propose(snap.members, snap.archive_front, frame, d, snap.exact)
+    matched = standard.continuation_rng.getstate()
+    assert matched != unconsumed
     ctrl = _BlockSteerUpperV2(
         PurePriorA(),
         draw_scale=norms["D"],
@@ -192,15 +255,17 @@ def test_block32_steer_reverts_cleanly_at_block1() -> None:
         steer_start=0,
         seen_set=snap.seen,
         seen_format=snap.layout.seen_format,
+        matched_continuation=matched,
     )
-    assert snap.controller is not None
     ctrl.restore(problem, snap.controller, counterfactual=True)
-    frame = Frame.fit([c.points[0] for c in snap.members])
 
     # Draw 0: forced head
     ctrl.propose(snap.members, snap.archive_front, frame, 0, snap.exact, forced=0, head=head3)
     assert ctrl.steer_parent_ms == head3.menu[0].proposal.parent.ms
     assert ctrl.steer_kind == head3.menu[0].kind
+    child = head3.menu[0].child
+    assert child is not None and snapshot_seen_key(snap, child) in ctrl._local_seen
+    ctrl.rekey(SEED)
 
     # Draw 1..31: steered without consuming global RNG
     py_rng = random.getstate()
@@ -208,11 +273,19 @@ def test_block32_steer_reverts_cleanly_at_block1() -> None:
         prop = ctrl.propose(snap.members, snap.archive_front, frame, d, snap.exact)
         if prop.mutation is not None:
             assert ctrl.candidates.domain.valid(prop.mutation.ms)
+            assert snapshot_seen_key(snap, prop.mutation.ms) in ctrl._local_seen
     assert random.getstate() == py_rng
+    assert ctrl.steering["continuation_steps"] > 0
+    assert ctrl.continuation_rng.getstate() == unconsumed
 
     # Draw 32: block 1 head cleanly delegates to standard UpperV2.propose
     p32 = ctrl.propose(snap.members, snap.archive_front, frame, 32, snap.exact)
-    assert p32.mutation is None or ctrl.candidates.domain.valid(p32.mutation.ms)
+    assert p32 == standard.propose(snap.members, snap.archive_front, frame, 32, snap.exact)
+    assert ctrl.continuation_rng.getstate() == standard.continuation_rng.getstate()
+    assert not ctrl._local_seen
+    assert ctrl.propose(
+        snap.members, snap.archive_front, frame, 33, snap.exact
+    ) == standard.propose(snap.members, snap.archive_front, frame, 33, snap.exact)
 
 
 def test_step0_telemetry_detects_forced_duplicate_vs_evaluated() -> None:
@@ -265,6 +338,8 @@ def test_diag_end_to_end_smoke_all_arms_and_telemetry() -> None:
             assert len(blob["replicas"]) == 2
             for rep in blob["replicas"]:
                 for br in rep["branches"]:
+                    assert tuple(map(int, br["horizons"])) == DIAG_HORIZONS
+                    assert br["events"][0][0] == 0
                     hd = br["head"]
                     assert {"hit_seen", "evaluated", "retained_library", "archive_inserted"} <= set(
                         hd
@@ -273,3 +348,62 @@ def test_diag_end_to_end_smoke_all_arms_and_telemetry() -> None:
     report = analyze_diag_sources([res])
     md = render_diag_report(report)
     assert "M3_block32_steer" in md and "M0_baseline" in md
+
+
+def test_cross_arm_exact_decomposition_preserves_events() -> None:
+    def branch(u: float, n: int, events: list[tuple[int, float]]) -> dict[str, Any]:
+        return {"horizons": {"32": {"U": u, "exact_delta": n}}, "events": events}
+
+    base = branch(8, 2, [(0, 0), (2, 4), (2, 8)])
+    ref = branch(10, 3, [(0, 0), (2, 9), (3, 10)])
+    winner = branch(16, 4, [(0, 0), (2, 12), (4, 16)])
+    _attach_common_exact([ref, winner], 0)
+    assert winner["events"][-1] == (4, 16)
+    zero = branch(0, 0, [(0, 0)])
+    _attach_common_exact([zero, winner], 0)
+    assert winner["horizons"]["32"]["U_common_exact"] == 0
+    arm = dict(reference=0, replicas=[{"branches": [ref, winner]}] * 2)
+    baseline = dict(reference=0, replicas=[{"branches": [base]}] * 2)
+    assert _absolute_contrast(arm, baseline, 32) == dict(
+        B_M=2.0,
+        G_M=6.0,
+        T_M=8.0,
+        B_M_eq=1.0,
+        G_M_eq=3.0,
+        T_M_eq=4.0,
+    )
+
+
+def test_diag_identity_rejects_stale_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = importlib.import_module("scripts.run_upper_rl_v2_g15_diag")
+    diag = tmp_path / "diag.py"
+    entry = tmp_path / "runner.py"
+    diag.write_bytes(b"diag")
+    entry.write_bytes(b"runner")
+    monkeypatch.setattr(runner, "DIAG_CODE", diag)
+    monkeypatch.setattr(runner, "__file__", str(entry))
+    row = {"opaque": "src", "sha256": "input"}
+
+    def identity(source_sha: str = "source") -> dict[str, Any]:
+        return dict(runner._diag_identity("m", "c", row, False, None, source_sha))
+
+    original = identity()
+    assert original["schema"] == 2 and original["protocol_version"] == "g15_v2"
+    artifact = tmp_path / "source.json.gz"
+    runner._save_artifact(artifact, original, {"test": 1})
+    assert runner._load_artifact(artifact, original) == {"test": 1}
+    revised = [identity("other-source")]
+    diag.write_bytes(b"diag changed")
+    revised.append(identity())
+    diag.write_bytes(b"diag")
+    entry.write_bytes(b"runner changed")
+    revised.append(identity())
+    entry.write_bytes(b"runner")
+    monkeypatch.setattr(runner, "PROTOCOL_VERSION", "g15_next")
+    revised.append(identity())
+    assert len({runner.encoded(x) for x in revised + [original]}) == 5
+    for expected in revised:
+        with pytest.raises(ValueError, match="provenance mismatch"):
+            runner._load_artifact(artifact, expected)
