@@ -666,6 +666,161 @@ public:
         return py::dict("ms"_a=ms,"starts"_a=starts,"reference_required"_a=false);
     }
 
+    py::dict score_orders(
+        const std::vector<int>& ms,
+        const py::array_t<std::int32_t, py::array::c_style>& orders,
+        int workers, bool return_starts
+    ) const {
+        const auto n = static_cast<py::ssize_t>(ops.size());
+        const auto regions = static_cast<py::ssize_t>(rates.size());
+        if (orders.ndim() != 2 || orders.shape(1) != n || workers < 1 || n == 0) {
+            throw std::invalid_argument("Expected nonempty [B, 2N] operation orders and positive workers");
+        }
+        const auto grouped = group(ms);
+        const auto k = orders.shape(0);
+        const auto data = orders.unchecked<2>();
+        std::vector<std::vector<int>> valid;
+        valid.reserve(k);
+        for (py::ssize_t i = 0; i < k; ++i) {
+            std::vector<bool> seen(n, false);
+            std::vector<int> row;
+            row.reserve(n);
+            for (py::ssize_t j = 0; j < n; ++j) {
+                const int op = data(i, j);
+                if (op < 0 || op >= n || seen[op] || (op % 2 && !seen[op - 1]))
+                    throw std::invalid_argument("Orders must be permutations with Prefill before Decode");
+                row.push_back(op);
+                seen[op] = true;
+            }
+            valid.push_back(std::move(row));
+        }
+        std::vector<Row> output(k);
+        const int count = static_cast<int>(std::min<py::ssize_t>(k, workers));
+        std::vector<std::exception_ptr> errors(count);
+        {
+            py::gil_scoped_release release;
+            auto process = [&](int worker) {
+                try {
+                    for (py::ssize_t i = worker; i < k; i += count) {
+                        output[i] = serial_priority(ms, valid[i]);
+                        if (!output[i].fallback)
+                            output[i].bill = charge(ms, output[i].starts, grouped);
+                    }
+                } catch (...) { errors[worker] = std::current_exception(); }
+            };
+            struct Join {
+                std::vector<std::thread> threads;
+                ~Join() { for (auto& thread : threads) thread.join(); }
+            } join;
+            join.threads.reserve(count);
+            for (int w = 1; w < count; ++w) join.threads.emplace_back(process, w);
+            if (count) process(0);
+        }
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        py::array_t<double> flows(k), bills(k), tous(k), horizons(k), demands({k, regions});
+        py::array_t<double> starts({return_starts ? k : 0, n});
+        py::array_t<bool> fell_back(k);
+        const auto inf = std::numeric_limits<double>::infinity();
+        for (py::ssize_t i = 0; i < k; ++i) {
+            const auto& row = output[i];
+            *fell_back.mutable_data(i) = row.fallback;
+            *flows.mutable_data(i) = row.fallback ? inf : row.bill.flow;
+            *bills.mutable_data(i) = row.fallback ? inf : row.bill.total;
+            *tous.mutable_data(i) = row.fallback ? inf : row.bill.tou;
+            *horizons.mutable_data(i) = row.fallback ? inf : row.bill.horizon;
+            if (row.fallback) {
+                std::fill_n(demands.mutable_data(i), regions, inf);
+                if (return_starts) std::fill_n(starts.mutable_data(i), n, inf);
+            } else {
+                std::copy(row.bill.demands.begin(), row.bill.demands.end(), demands.mutable_data(i));
+                if (return_starts)
+                    std::copy(row.starts.begin(), row.starts.end(), starts.mutable_data(i));
+            }
+        }
+        auto result = py::dict("flows"_a=flows, "bills"_a=bills, "tous"_a=tous,
+                               "demands"_a=demands, "horizons"_a=horizons, "fell_back"_a=fell_back);
+        if (return_starts) result["starts"] = starts;
+        return result;
+    }
+
+    std::optional<std::vector<int>> priority_order(
+        const std::vector<int>& ms, double alpha, int window, const std::vector<double>& bias
+    ) const {
+        if (ops.empty() || !(alpha >= 0 && alpha <= 1) || window < 0
+            || (!bias.empty() && bias.size() != ops.size())) {
+            throw std::invalid_argument("Invalid priority configuration");
+        }
+        group(ms);
+        for (double x : bias) if (!std::isfinite(x)) return std::nullopt;
+        py::gil_scoped_release release;
+        const int n = static_cast<int>(ops.size());
+        std::vector<double> durations;
+        durations.reserve(n);
+        for (const auto& op : ops) durations.push_back(op.duration);
+        std::sort(durations.begin(), durations.end());
+        const auto scale = std::max(1.0, (durations[n/2-1] + durations[n/2]) * 0.5);
+        std::vector<Calendar> calendars(machines.size());
+        std::vector<int> calendar_version(machines.size(), 0), cached_version(n, -1);
+        std::vector<double> starts(n, -1), feasible_start(n), bonus(n), remaining(n);
+        std::vector<int> order, legal;
+        order.reserve(n);
+        legal.reserve(n);
+        int open = 0;
+        for (int o = 0; o < n; ++o) {
+            double work = ops[o].duration;
+            if (!(o % 2)) work += ops[o+1].duration + (ms[o] != ms[o+1] ? kv[o/2] : 0.0);
+            remaining[o] = work / scale - (o % 2 ? 0.5 : 0.0);
+        }
+        for (int step = 0; step < n; ++step) {
+            legal.clear();
+            double earliest_any = std::numeric_limits<double>::infinity();
+            for (int o = 0; o < n; ++o) {
+                if (starts[o] >= 0 || (o % 2 ? starts[o-1] < 0 : window > 0 && open >= window))
+                    continue;
+                const int m = ms[o];
+                const auto& cal = calendars[m];
+                if (cached_version[o] != calendar_version[m]) {
+                    const auto start = earliest(cal, o, m, ready(ms, starts, o));
+                    if (!std::isfinite(start) || start + ops[o].duration > horizon)
+                        return std::nullopt;
+                    const auto boundary = std::upper_bound(cal.bounds.begin(), cal.bounds.end(), start);
+                    const auto i = boundary - cal.bounds.begin();
+                    const auto load = i ? cal.loads[i-1] : SegmentLoad{};
+                    feasible_start[o] = start;
+                    bonus[o] = 0;
+                    if (load.compute > 0 || load.memory > 0) {
+                        const auto c = load.compute + ops[o].compute;
+                        const auto v = (load.memory + ops[o].memory) / machines[m].memory;
+                        bonus[o] = 0.5 * (c + v) - 0.5 * std::abs(c - v);
+                    }
+                    cached_version[o] = calendar_version[m];
+                }
+                earliest_any = std::min(earliest_any, feasible_start[o]);
+                legal.push_back(o);
+            }
+            int choice = -1;
+            std::tuple<double, double, int> best;
+            for (int o : legal) {
+                double key = alpha * ((feasible_start[o] - earliest_any) / scale + remaining[o])
+                           - (1 - alpha) * bonus[o] + (bias.empty() ? 0.0 : bias[o]);
+                if (!std::isfinite(key)) return std::nullopt;
+                auto trial = std::make_tuple(key, feasible_start[o], o);
+                if (choice < 0 || trial < best) {
+                    best = trial;
+                    choice = o;
+                }
+            }
+            if (choice < 0) return std::nullopt;
+            const int m = ms[choice];
+            starts[choice] = feasible_start[choice];
+            commit(calendars[m], choice, starts[choice]);
+            ++calendar_version[m];
+            order.push_back(choice);
+            open += choice % 2 ? -1 : 1;
+        }
+        return order;
+    }
+
     py::dict run(const std::vector<int>& ms, const Array& actions,
                  const std::vector<double>& fallback, const std::vector<int>& fallback_order,
                  bool emit_windows, int workers, bool profiling,
@@ -771,5 +926,9 @@ PYBIND11_MODULE(_neural_timing, module) {
         .def("prepare", &Engine::prepare, "ms"_a, "features"_a,
              "extra_os"_a=false, "paired_os"_a=false, "single_os"_a=false, "work_metrics"_a=false)
         .def("bill_guide", &Engine::bill_guide)
-        .def("run", &Engine::run);
+        .def("run", &Engine::run)
+        .def("score_orders", &Engine::score_orders, "ms"_a, "orders"_a.noconvert(),
+             "workers"_a=1, "return_starts"_a=false)
+        .def("priority_order", &Engine::priority_order, "ms"_a, "alpha"_a,
+             "window"_a=0, "bias"_a=std::vector<double>{});
 }
