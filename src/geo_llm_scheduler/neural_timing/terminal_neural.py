@@ -53,6 +53,8 @@ def neural_terminal(
     dedup_terminal_sources: bool = False,
     t1_budget_share: float = 1.0 / 3.0,
     chained_scan: bool = False,
+    pass1_alternatives: int = 3,
+    alternate_peak_only: bool = False,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Expand timing witnesses and refine, optionally using a deduplicated handoff."""
     started = elapsed()
@@ -163,7 +165,10 @@ def neural_terminal(
     )
     if dedup_terminal_sources or chained_scan:
         chain_options.update(
-            dedup_terminal_sources=dedup_terminal_sources, chained_scan=chained_scan
+            dedup_terminal_sources=dedup_terminal_sources,
+            chained_scan=chained_scan,
+            pass1_alternatives=pass1_alternatives,
+            alternate_peak_only=alternate_peak_only,
         )
     checkpoint = None
     if pass1_fork_reserve_s is not None:

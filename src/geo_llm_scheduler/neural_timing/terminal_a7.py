@@ -111,7 +111,7 @@ def _starts(
     )
     for point in representatives:
         owners.setdefault(point.evaluation.objectives, point)
-    front = local_front(tuple(owners))
+    front = tuple(owners) if dedup_terminal_sources else local_front(tuple(owners))
     if not front:
         return []
     minimum = front[0][0]

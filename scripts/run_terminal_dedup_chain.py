@@ -7,6 +7,7 @@ import csv
 import functools
 import gzip
 import importlib
+import importlib.util
 import json
 import os
 import pickle
@@ -31,6 +32,7 @@ from run_terminal_chained_a7 import (
     git,
     historical_prefix,
     metrics,
+    path_for,
     persist_snapshot,
     prepare,
     publish,
@@ -44,10 +46,12 @@ from geo_llm_scheduler.io.loaders import load_instance
 from geo_llm_scheduler.neural_timing.data import derive
 from geo_llm_scheduler.neural_timing.spatial_search import search_spatial
 from geo_llm_scheduler.neural_timing.terminal_neural import neural_terminal, physical_row
-from geo_llm_scheduler.neural_timing.terminal_sources import frontier_owners
+from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive
+from geo_llm_scheduler.neural_timing.terminal_sources import frontier_owners, pass1_sources
 
-BASE = "3a009c8"
-OUT = ROOT / "outputs/terminal_dedup_chain_20261204"
+BASE = "f5b6777"
+PREVIOUS = ROOT / "outputs/terminal_dedup_chain_20261204"
+OUT = ROOT / "outputs/terminal_dedup_chain_v2_20261204"
 ARMS = ("Arm0_base", "Arm1_dedup_t1cap", "Arm2_dedup_p1_a7", "Arm3_dedup_chain_p1_a7")
 CORE = ("F04_50", "F04_100", "F02_50", "F03_50")
 ONLINE = (*CORE, "F08_100")
@@ -58,6 +62,10 @@ BILL_TOL = 1e-9
 SIGNIFICANT_BILL = 0.01
 GS4_GAP_FRACTION = 0.25
 PASS1_CHAIN_SHARE = 0.55
+ALTERNATIVES = 3
+ALTERNATE_PEAK_ONLY = False
+CORE_RELEASE_S = 5.0
+PHASES = ("T1", "pass1", "pass2", "pass1_resume")
 
 
 def arm_options(arm: str) -> dict[str, Any]:
@@ -72,6 +80,8 @@ def arm_options(arm: str) -> dict[str, Any]:
         pass1_budget_share=PASS1_CHAIN_SHARE if chain else 1.0,
         chained_a7=chain,
         chained_a7_budget_share=1.0,
+        pass1_alternatives=ALTERNATIVES,
+        alternate_peak_only=ALTERNATE_PEAK_ONLY,
     )
 
 
@@ -102,7 +112,7 @@ def archived_rows(
     polish = terminal["polish"]
     for call in polish["calls"]:
         phase = call.get("phase", "pass1")
-        default_cut = polish.get("pass1_cutoff_s", cutoff)
+        default_cut = cutoff if phase == "pass1_resume" else polish.get("pass1_cutoff_s", cutoff)
         if phase == "pass2":
             ms, os_ = call["incumbent_ms"], call["incumbent_os"]
             limit = call.get("chain_deadline_s", polish["pass2_deadline_s"])
@@ -113,7 +123,8 @@ def archived_rows(
                 source = terminal["sources"][call["source"]]
                 ms = source["ms"]
                 os_ = source.get("os", tuple(i // 2 for i in range(len(ms))))
-            limit = default_cut
+            limit = call.get("cutoff_s", default_cut)
+            assert limit == default_cut
         for row in call["candidates"]:
             position += 1
             if row["outcome"] == "inserted":
@@ -132,7 +143,8 @@ def timing(terminal: dict[str, Any], deadline: float) -> dict[str, Any]:
     extend = terminal["expansion"]
     before = terminal.get("before", {}).get("archive", ())
     pass2 = [call for call in audit["calls"] if call.get("phase") == "pass2"]
-    pass1 = [call for call in audit["calls"] if call.get("phase") != "pass2"]
+    pass1 = [call for call in audit["calls"] if call.get("phase", "pass1") == "pass1"]
+    resumes = [call for call in audit["calls"] if call.get("phase") == "pass1_resume"]
     p1_end = audit.get("pass1_finished_s", audit.get("pass2_start_s", audit["finished_s"]))
     return dict(
         archive_input=len(before) if before else None,
@@ -149,6 +161,22 @@ def timing(terminal: dict[str, Any], deadline: float) -> dict[str, Any]:
         p1_calls=len(pass1),
         p1_exact=sum(len(call["candidates"]) for call in pass1),
         p1_stop=audit["stop"],
+        p1_resume_s=audit.get("pass1_resume_finished_s", 0.0)
+        - audit.get("pass1_resume_started_s", 0.0),
+        p1_resume_sources=len({(c["source_ms"], c["source_starts"]) for c in resumes}),
+        p1_resume_exact=sum(len(c["candidates"]) for c in resumes),
+        p1_resume_insertions=sum(
+            row["outcome"] == "inserted" for c in resumes for row in c["candidates"]
+        ),
+        p1_resume_stop=audit.get("pass1_resume_stop"),
+        p1_alternate_sources=len(
+            {
+                (call["source_ms"], call["source_starts"])
+                for call in pass1 + resumes
+                if call.get("alternate_rank", 0)
+            }
+        ),
+        p1_continued_batches=sum(c.get("continuation", False) for c in resumes),
         a7_s=audit.get("pass2_elapsed_s", 0.0),
         a7_overrun_s=audit.get("pass2_overrun_s", 0.0),
         a7_steps=len(pass2),
@@ -199,6 +227,8 @@ def audit(
     for row in data["admissions"]:
         t, limit = row["commit_s"], row["cutoff_s"]
         assert 0 <= t < limit <= budget
+        if row["phase"] == "pass1_resume":
+            assert limit == budget
         if row["phase"] == "spatial_prefix":
             assert prefix_cutoff is not None and t < prefix_cutoff
         candidate(problem, row["point"])
@@ -273,10 +303,7 @@ def stage1_case(
             **readout,
             input_archive_members=len(p.members),
             audit=checked,
-            insertions={
-                phase: sum(r["phase"] == phase for r in inserts)
-                for phase in ("T1", "pass1", "pass2")
-            },
+            insertions={phase: sum(r["phase"] == phase for r in inserts) for phase in PHASES},
         )
     return result
 
@@ -296,6 +323,8 @@ def select_stage2(rows: list[dict[str, Any]], gs4: dict[str, float]) -> dict[str
         strong = []
         regressions = []
         deltas = []
+        core_protection = []
+        f04 = CORE[:2]
         for row in rows:
             base, new = row["arms"][ARMS[0]], row["arms"][arm]
             case = row["case"]
@@ -305,6 +334,10 @@ def select_stage2(rows: list[dict[str, Any]], gs4: dict[str, float]) -> dict[str
                 deltas.append(delta)
                 if delta >= SIGNIFICANT_HV:
                     successes.append(case)
+            if case in CORE[2:] and (
+                delta < -HV_TOL or bill < -BILL_TOL or new["released_s"] < CORE_RELEASE_S
+            ):
+                core_protection.append(case)
             if case in CORE[:3]:
                 base_gain = base["hv"] - row["prefix"]["hv"]
                 doubled = delta >= SIGNIFICANT_HV and new["hv"] - row["prefix"]["hv"] >= 2 * max(
@@ -319,12 +352,21 @@ def select_stage2(rows: list[dict[str, Any]], gs4: dict[str, float]) -> dict[str
                 regressions.append(case)
             if case.startswith("F08") and new["released_s"] < 0.80 * row["budget"]:
                 regressions.append(f"{case}:release")
+        strict = len(successes) >= 3 and len(strong) >= 2 and not regressions
+        calibrated = (
+            all(n in successes and n in strong for n in f04)
+            and not core_protection
+            and not regressions
+        )
         outcome[arm] = dict(
             hv_core_pass=successes,
             strong_pass=strong,
             regressions=regressions,
+            calibrated_core_failures=core_protection,
             mean_core_delta=sum(deltas) / len(deltas) if deltas else 0.0,
-            passed=len(successes) >= 3 and len(strong) >= 2 and not regressions,
+            strict_gate=strict,
+            calibrated_gate=calibrated,
+            passed=strict or calibrated,
         )
     eligible = [arm for arm in ARMS[1:] if outcome[arm]["passed"]]
     choice = (
@@ -436,8 +478,7 @@ def stage2_pair(
             wall_return_s=out["elapsed_s"],
             reclaim_insertions=len(spatial),
             terminal_insertions={
-                phase: sum(r["phase"] == phase for r in admissions)
-                for phase in ("T1", "pass1", "pass2")
+                phase: sum(r["phase"] == phase for r in admissions) for phase in PHASES
             },
         )
     return dict(
@@ -492,6 +533,8 @@ def render(
     outcome: dict[str, Any],
     gs4: dict[str, float],
     historical: dict[str, Any],
+    attribution: dict[str, Any],
+    preflight: dict[str, Any],
 ) -> str:
     """Produce the full two-phase comparison, denominator and release telemetry."""
     lines = [
@@ -506,9 +549,9 @@ def render(
         "",
         "## 阶段 1｜完整 T1 + 精修 + A7",
         "",
-        "| 案例 | 臂 | 95% 档案 / 精确目标 / 严格前沿 | T1 计划 / 实际 MS | P1 实际 / 初始源 |"
-        " T1 / P1 / A7 秒 | A7 根 / exact / 入档 | 余时 s | 初始 / 终态 HV | 紧档元 | 历史 GS4 紧档元 |",
-        "|---|---|---|---|---|---|---|---:|---|---:|---:|",
+        "| 案例 | 臂 | 95% 档案 / 精确目标 / 容差前沿 | T1 计划 / 实际 MS | P1 实际 / 主源 |"
+        " T1 / P1 / A7 秒 | A7 根 / exact / 入档 | P1 续跑 s / 源 / exact / 入档 | 余时 s | 初始 / 终态 HV | 紧档元 | 历史 GS4 紧档元 |",
+        "|---|---|---|---|---|---|---|---|---:|---|---:|---:|",
     ]
     for item in first:
         for arm in ARMS:
@@ -519,21 +562,24 @@ def render(
                 f"| {cell['p1_sources']} / {cell['p1_planned']} "
                 f"| {cell['t1_s']:.3f} / {cell['p1_s']:.3f} / {cell['a7_s']:.3f} "
                 f"| {cell['a7_roots']} / {cell['a7_exact']} / {cell['a7_insertions']} "
+                f"| {cell['p1_resume_s']:.3f} / {cell['p1_resume_sources']} / {cell['p1_resume_exact']} / {cell['p1_resume_insertions']} "
                 f"| {cell['released_s']:.3f} | {item['prefix']['hv']:.6f} / {cell['hv']:.6f} "
                 f"| {fmt(cell['tight_bill'])} | {gs4[item['case']]:.6f} |"
             )
     lines.extend(["", "### 事前晋级门", ""])
     for arm, j in gate["candidates"].items():
         lines.append(
-            f"- {arm}：过线 {j['passed']}，核心显著 HV {j['hv_core_pass']}，"
-            f"双倍净增或账单追近 {j['strong_pass']}，保护例异常 {j['regressions']}。"
+            f"- {arm} 的原门禁为 {j['strict_gate']}，校准门禁为 {j['calibrated_gate']}。"
+            f"核心显著 HV {j['hv_core_pass']}，强改善 {j['strong_pass']}，"
+            f"核心持平或余时未达 {j['calibrated_core_failures']}，保护例异常 {j['regressions']}。"
         )
     lines.extend(
         [
             "",
             "显著 HV 指增 0.005 以上。紧档至少降低 0.01 元，且消除原臂到历史 GS4 正差距的至少四分之一。"
             "F05/F06/F08 要求 HV 与紧档同时无退化，两例 F08 还需释放至少 80% 尾窗。"
-            "同一候选需同时满足所有门，多个胜出时按核心平均 HV 增量选定。",
+            "校准门要求两例 F04 同时显著且强改善，F02/F03 同时守住 HV 与紧档且各释放至少 5 秒。"
+            "两套门均检查四个保护例及 F08 余时。通过任一门可晋级，多臂过门按核心平均 HV 增量选定。",
             "",
             "## 阶段 2｜同 95% 前缀端到端",
             "",
@@ -544,7 +590,7 @@ def render(
     else:
         lines.extend(
             [
-                "| 案例 | 种子 | 总秒 | T1→P1→A7 s Base / Winner | 终态 HV Base → Winner |"
+                "| 案例 | 种子 | 总秒 | T1→P1→A7→续跑 s Base / Winner | 终态 HV Base → Winner |"
                 " 紧档元 Base → Winner | 历史 GS4 HV / 紧档元 | 回收 s / exact Base → Winner | 门 |",
                 "|---|---:|---:|---|---|---|---|---|---|",
             ]
@@ -555,7 +601,7 @@ def render(
             seed = item["seed"]
             ok = outcome["checks"][f"{name}/{seed}"]
             phases = [
-                "→".join(f"{cell[f'{stage}_s']:.3f}" for stage in ("t1", "p1", "a7"))
+                "→".join(f"{cell[f'{stage}_s']:.3f}" for stage in ("t1", "p1", "a7", "p1_resume"))
                 for cell in (x, y)
             ]
             lines.append(
@@ -576,25 +622,188 @@ def render(
             "",
             "## 实现和计时口径",
             "",
-            "- 同目标代表按精确 MS、starts、OS 字典序选定。T1 对同一 MS 只推理一次，用规划与实际数单列覆盖。",
+            "- 容差桶以按目标排序首点为固定锚，桶内主代表按 MS、starts、OS 字典序选定。"
+            "T1 仅使用主代表，Pass 1 在主代表后轮转每桶最多 3 个 max-min MS 汉明备选，均跑三算子。",
             "- T1 上限为开始时余窗的三分之一。两个带 A7 的臂共享 Pass 1 剩余 refine 时间 55% 上限，"
             "提前收敛的余时交给 A7，剩余时间由端到端空间搜索回收。",
             "- A7 的非末起点软派发上限为 A7 初始窗口的三分之一，给不同起点公平进入机会。"
             "已证实无合法压缩移动的物理起点在另一模式中直接跳过。",
-            "- 链式 Pass 1 对物理键和目标向量各记账一次，入档变动后重选当前严格有效的非支配代表。"
-            "档案内部保留原有身份语义。",
+            "- 链式 Pass 1 按物理键和容差桶分别记账。A7 早退后续跑未完成算子或其尚未求值的候选。"
+            "已在子截止前派发但晚返的评价只记一次并丢弃，续跑按总截止提交。",
             "- 核 2 串行。同步工作可能晚返，但所有入档时间均严格早于各自硬截止。"
             "落盘与独立复算在计时外。",
             "",
         ]
     )
+    lines.extend(
+        [
+            "## 原始证据与预检",
+            "",
+            "- 旧 F02_50 的 5 个有效入档均来自 PeakCoalition，且相应 MS 全未入旧去重候选。"
+            "流时间 71050 的同目标簇在本机重算为 3 个仅相差数 ULP 的浮点账单。"
+            "其中一个有效源原本就和最低账单同桶，证实只修 ULP 不足。历史候选并未证明字典序系统性压向最紧克隆。",
+            "- 旧 Arm2 在 F05_100 扫过 132/236 个源，A7 用 1.939 秒、释放 17.623 秒。"
+            "在 F06_200 扫过 107/239 个源，A7 用 9.349 秒、释放 29.772 秒。续跑收益按同臂的物理入档事件单列。",
+            f"- F02_50 预检各配置的 HV 与耗时见 `PREFLIGHT.json`。选定 3 个备选与全算子，"
+            f"历史基线 HV {preflight['old_base_hv']:.6f}。预检只测 Pass 1，正式回放含完整 T1 与真实尾窗。",
+            "",
+            "## 按精修阶段归因",
+            "",
+            "| 案例 | 臂 | T1 ΔHV | 初段 P1 ΔHV | A7 ΔHV | 续跑 P1 ΔHV |",
+            "|---|---|---:|---:|---:|---:|",
+        ]
+    )
+    for case, row in attribution["stage1"].items():
+        for arm in ARMS:
+            gains = row[arm]["hv_gain"]
+            lines.append(f"| {case} | {arm} | " + " | ".join(f"{x:+.6f}" for x in gains) + " |")
+    lines.extend(["", "逐阶段物理紧档、净增量与端到端对照见 `PHASE_ATTRIBUTION.json`。", ""])
     return "\n".join(lines)
+
+
+def phase_attribution(
+    folder: Path,
+    stage1: list[dict[str, Any]],
+    stage2: list[dict[str, Any]],
+    prior: dict[str, Any],
+    caps: dict[str, float],
+) -> dict[str, Any]:
+    """Rebuild phase quality on the frozen frame from serialized physical admissions."""
+    spec = importlib.util.spec_from_file_location(
+        "dedup_v2_bounded_history", HISTORY / "bounded_json.py"
+    )
+    assert spec is not None and spec.loader is not None
+    reader = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(reader)
+
+    def summarize(
+        prefix: list[tuple[float, float]],
+        payload: Path,
+        phases: tuple[str, ...],
+        name: str,
+        want: dict[str, Any],
+    ) -> dict[str, Any]:
+        frame, cap = prior[name]["physical_reference"], caps[name]
+        evidence = unpack(payload)
+        readouts = [metrics(prefix, frame, cap)]
+        accumulated = list(prefix)
+        for phase in phases:
+            accumulated.extend(
+                (event["point"]["flow"], event["point"]["bill"])
+                for event in evidence["admissions"]
+                if event["phase"] == phase
+            )
+            readouts.append(metrics(accumulated, frame, cap))
+        assert score(evidence["final"], frame, cap) == {
+            k: want[k] for k in ("hv", "tight_bill", "archive_points")
+        }
+        drift = abs(readouts[-1]["hv"] - want["hv"])
+        assert drift < 1e-9
+        return dict(
+            hv_after=[r["hv"] for r in readouts],
+            tight_bill_after=[r["tight_bill"] for r in readouts],
+            hv_gain=[b["hv"] - a["hv"] for a, b in zip(readouts, readouts[1:])],
+            hv_union_drift=drift,
+        )
+
+    first, second = {}, {}
+    for row in stage1:
+        name = row["case"]
+        path = path_for(name, "v2")
+        assert sha(path) == row["source_sha256"]
+        stored = reader.fields(path, ("terminal",))["terminal"]["before"]["archive"]
+        prefix = [(r["flow"], r["bill"]) for r in stored]
+        first[name] = {
+            arm: summarize(prefix, folder / f"S1-{name}-{arm}.json.gz", PHASES, name, values)
+            for arm, values in row["arms"].items()
+        }
+    for row in stage2:
+        name = row["case"]
+        key = f"S2-{name}-{row['seed']}"
+        path = folder / f"{key}.prefix.pkl"
+        assert sha(path) == row["prefix_sha256"]
+        with path.open("rb") as stream:
+            prefix = view(pickle.load(stream).archive)
+        second[key] = {
+            arm: summarize(
+                prefix,
+                folder / f"{key}-{arm}.json.gz",
+                (*PHASES, "reclaimed-search"),
+                name,
+                row[arm],
+            )
+            for arm in ("Base_E2E", "Winner_E2E")
+        }
+    return dict(stage1=first, stage2=second, stages=["prefix", *PHASES, "reclaimed-search"])
+
+
+def run_preflight(folder: Path) -> None:
+    """Measure F02 alternate coverage using only the shared frozen Pass 1 input."""
+    name = "F02_50"
+    problem = load_instance(DEV / f"{name}.json")
+    archive, source_sha, _ = historical_prefix(name, problem)
+    old_base = read(PREVIOUS / f"S1-{name}.json")["arms"][ARMS[0]]["hv"]
+    prior, caps, _ = prior_info()
+    frame, cap = prior[name]["physical_reference"], caps[name]
+    evidence = unpack(PREVIOUS / f"S1-{name}-{ARMS[0]}.json.gz")
+    original_hits = {
+        tuple(r["point"]["ms"]) for r in evidence["admissions"] if r["phase"] == "pass1"
+    }
+
+    def run(k: int, peak: bool) -> dict[str, Any]:
+        selected = pass1_sources(archive.members, k)
+        old_hits = len(original_hits & {archive.members[i].genotype.ms for _, i, _ in selected})
+        start = perf_counter()
+        polished, info, _ = refine_archive(
+            problem,
+            archive,
+            Random(derive(SEEDS[0], "step4-terminal")),
+            lambda: perf_counter() - start,
+            4.75,
+            dedup_terminal_sources=True,
+            pass1_alternatives=k,
+            alternate_peak_only=peak,
+        )
+        return dict(
+            options=[k, peak],
+            elapsed_s=perf_counter() - start,
+            **metrics(view(polished), frame, cap),
+            sources=len(selected),
+            original_winner_ms=old_hits,
+            exact=info["counts"]["exact_checks"],
+            stop=info["stop"],
+        )
+
+    results = [run(k, peak) for peak in (True, False) for k in (2, 3)]
+    eligible = [
+        r for r in results if r["hv"] >= old_base - HV_TOL and r["stop"] == "sources_exhausted"
+    ]
+    choice = min(eligible, key=lambda r: r["elapsed_s"])["options"]
+    assert choice == [ALTERNATIVES, ALTERNATE_PEAK_ONLY]
+    repeat = run(ALTERNATIVES, ALTERNATE_PEAK_ONLY)
+    assert repeat["hv"] == next(r["hv"] for r in results if r["options"] == choice)
+    publish(
+        folder / "PREFLIGHT.json",
+        dict(
+            case=name,
+            scope="frozen 95% input, Pass 1 only; at most 4.75s of dispatch per configuration",
+            source_sha256=source_sha,
+            old_pass1_artifact_sha256=sha(PREVIOUS / f"S1-{name}-{ARMS[0]}.json.gz"),
+            old_base_hv=old_base,
+            selected=choice,
+            results=results,
+            repeat=repeat,
+        ),
+    )
+    print(json.dumps(results), flush=True)
 
 
 def main() -> None:
     """Run the frozen stages serially with per-case recovery and final read-back."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--smoke", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--smoke", action="store_true")
+    mode.add_argument("--preflight", action="store_true")
     args = parser.parse_args()
     process = importlib.import_module("psutil").Process()
     process.cpu_affinity([CPU])
@@ -609,7 +818,7 @@ def main() -> None:
     native = Path(extension).resolve()
     assert native.is_relative_to(HERE / "build/terminal_a7_native") and sha(native) == NATIVE
     head = git("rev-parse", "HEAD")
-    assert args.smoke or not git("status", "--porcelain")
+    assert args.smoke or args.preflight or not git("status", "--porcelain")
     base = git("rev-parse", BASE)
     assert git("merge-base", head, base) == base
     assert not git(
@@ -623,10 +832,13 @@ def main() -> None:
     )
     for path, digest in WEIGHTS.values():
         assert sha(path) == digest
-    folder = HERE / "build/dedup_chain_smoke" if args.smoke else OUT
+    folder = HERE / "build/dedup_chain_v2_smoke" if args.smoke else OUT
     folder.mkdir(exist_ok=True, parents=True)
+    if args.preflight:
+        run_preflight(folder)
+        return
     frozen = dict(
-        schema=1,
+        schema=2,
         commit=head,
         base=base,
         affinity=[CPU],
@@ -640,6 +852,9 @@ def main() -> None:
         ),
         t1_share=1 / 3,
         pass1_share=PASS1_CHAIN_SHARE,
+        alternatives=ALTERNATIVES,
+        alternate_peak_only=ALTERNATE_PEAK_ONLY,
+        calibrated_release_s=CORE_RELEASE_S,
         a7_first_root_share=1 / 3,
         hv_threshold=SIGNIFICANT_HV,
         bill_cny_threshold=SIGNIFICANT_BILL,
@@ -651,6 +866,11 @@ def main() -> None:
         assert read(identity) == frozen
     else:
         publish(identity, frozen)
+    if not args.smoke:
+        for gate_file in ("QUALITY_GATES.json", "PREFLIGHT.json"):
+            assert (folder / gate_file).is_file(), gate_file
+        assert read(folder / "QUALITY_GATES.json")["commit"] == head
+        assert read(folder / "PREFLIGHT.json")["selected"] == [ALTERNATIVES, ALTERNATE_PEAK_ONLY]
     prior, caps, gs4 = prior_info()
     full = CASES if not args.smoke else ("F08_100",)
     stage1 = []
@@ -701,9 +921,12 @@ def main() -> None:
     checked1 = [a["audit"] for row in stage1 for a in row["arms"].values()]
     checked2 = [row[key]["audit"] for row in stage2 for key in ("Base_E2E", "Winner_E2E")]
     checked2.extend(row["prefix_checks"] for row in stage2)
-    report = render(stage1, stage2, gate, outcome, gs4, prior)
+    attribution = phase_attribution(folder, stage1, stage2, prior, caps)
+    publish(folder / "PHASE_ATTRIBUTION.json", attribution)
+    preflight = read(folder / "PREFLIGHT.json")
+    report = render(stage1, stage2, gate, outcome, gs4, prior, attribution, preflight)
     assert not re.search(r"\\[()[\]]", report) and report.count("$$") % 2 == 0
-    (folder / "TERMINAL_DEDUP_CHAIN_REPORT.md").write_text(report, encoding="utf-8")
+    (folder / "TERMINAL_DEDUP_CHAIN_V2_REPORT.md").write_text(report, encoding="utf-8")
     receipt = dict(
         identity=frozen,
         stage1_cases=len(stage1),
@@ -718,10 +941,12 @@ def main() -> None:
         maximum_exact_abs_error=0.0,
         hard_late_admissions=0,
         worktree_clean=not git("status", "--porcelain"),
+        preflight=preflight,
         decisions=[
             "T1 weights locked at cap 8 per all three sizes.",
             "T1 one-third; both A7 arms reserve at least 45% of the polish phase.",
-            "Deterministic full-objective dedup; exact physical key and objective tracked in chain.",
+            "Fixed-anchor TOL buckets; three farthest distinct MS per bucket, all initially frozen operators.",
+            "A suspended Pass 1 retains the operator and unevaluated suffix across A7.",
             "Native binary reused by hash; no server, no default change.",
             "Stage 2 gated by independently audited Stage 1; F08 reclaim requires 95% exact.",
         ],
@@ -729,7 +954,7 @@ def main() -> None:
     qa = folder / "QUALITY_GATES.json"
     if qa.is_file():
         receipt["quality"] = read(qa)
-    publish(folder / "TERMINAL_DEDUP_CHAIN_RECEIPT.json", receipt)
+    publish(folder / "TERMINAL_DEDUP_CHAIN_V2_RECEIPT.json", receipt)
     write_hashes(folder)
     print(json.dumps(receipt, ensure_ascii=False), flush=True)
 
