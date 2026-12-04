@@ -43,12 +43,18 @@ def neural_terminal(
     prepare: Callable[[], Expander],
     *,
     deferred_sources: bool = False,
+    pass1_budget_share: float = 1.0,
+    chained_a7_seconds: float | None = None,
+    pass1_fork_reserve_s: float | None = None,
     chained_a7: bool = False,
     chained_a7_budget_share: float = 0.50,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Give T1 half the remaining wall budget, then refine until the deadline."""
     started = elapsed()
     expansion_cutoff = cutoff_s - max(0.0, cutoff_s - started) * 0.5
+    # At this experimental boundary, reserve enough tail for Pass 2 and reclaim.
+    if pass1_fork_reserve_s is not None:
+        expansion_cutoff = min(expansion_cutoff, cutoff_s - pass1_fork_reserve_s - 0.65)
     expander = prepare()
     engine = BatchEngine(problem)
     prepared = elapsed()
@@ -123,6 +129,13 @@ def neural_terminal(
         if chained_a7
         else {}
     )
+    checkpoint = None
+    if pass1_fork_reserve_s is not None:
+        pass1_start = elapsed()
+        checkpoint = min(
+            pass1_start + (cutoff_s - pass1_start) * 0.5,
+            cutoff_s - pass1_fork_reserve_s - 0.35,
+        )
     archive, polish, updates = refine_archive(
         problem,
         archive,
@@ -130,10 +143,15 @@ def neural_terminal(
         elapsed,
         cutoff_s,
         deferred_sources=deferred_sources,
+        pass1_budget_share=pass1_budget_share,
+        chained_a7_seconds=chained_a7_seconds,
+        pass1_checkpoint=checkpoint,
         **chain_options,
     )
     updates_iter = iter(updates)
     checks_before_polish = exact_count
+    if checkpoint is not None:
+        polish["checkpoint_target_s"] = checkpoint
     for call in polish["calls"]:
         for row in call["candidates"]:
             exact_count += 1

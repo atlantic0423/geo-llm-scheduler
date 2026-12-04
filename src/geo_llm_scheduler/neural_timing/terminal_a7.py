@@ -154,13 +154,21 @@ def append_a7_pass2(
     audit: dict[str, Any],
     updates: list[dict[str, Any]],
     check_timing: CheckTiming,
+    *,
+    chained_a7_seconds: float | None = None,
 ) -> Archive:
     """Extend the Pass 1 audit and archive with budgeted A7 chain transactions."""
     if not math.isfinite(share) or not 0 <= share <= 1:
         raise ValueError("A7 budget share must be in [0, 1]")
     began = elapsed()
-    deadline = min(cutoff, began + max(0.0, cutoff - began) * share)
-    entered = began < cutoff and share > 0
+    if chained_a7_seconds is None:
+        deadline = min(cutoff, began + max(0.0, cutoff - began) * share)
+        entered = began < cutoff and share > 0
+    else:
+        if not math.isfinite(chained_a7_seconds) or chained_a7_seconds < 0:
+            raise ValueError("A7 seconds must be finite and nonnegative")
+        deadline = min(cutoff, began + chained_a7_seconds)
+        entered = began < deadline
     audit.update(
         pass2_schema=1,
         pass2_entered=entered,
@@ -174,8 +182,10 @@ def append_a7_pass2(
     spent: dict[str, float] = {}
     worst: dict[str, float] = {}
 
+    chain_deadline = deadline
+
     def room_for(kind: str) -> bool:
-        return elapsed() + 1.25 * worst.get(kind, 0.0) + 0.005 < deadline
+        return elapsed() + 1.25 * worst.get(kind, 0.0) + 0.005 < chain_deadline
 
     def timing(kind: str, start: float) -> float:
         done = elapsed()
@@ -199,6 +209,10 @@ def append_a7_pass2(
     tariff_end = min(r.tariffs[-1].end for r in problem.regions)
     sources = _starts(archive) if entered else []
     for chain_id, (mode, incumbent) in enumerate(sources):
+        if chained_a7_seconds is not None and chain_id < len(sources) - 1:
+            chain_deadline = min(deadline, elapsed() + (deadline - began) / 2)
+        else:
+            chain_deadline = deadline
         chain_exact = 0
         for step in range(LIMIT_STEPS):
             current = mode, incumbent.genotype.ms, incumbent.schedule.starts

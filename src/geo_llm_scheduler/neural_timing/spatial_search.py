@@ -213,6 +213,8 @@ def search_spatial(
     resume: SearchSnapshot | None = None,
     capture_post_pass1: bool = False,
     reclaim_chained_a7: bool = False,
+    chained_a7_seconds: float | None = None,
+    resume_pass1: bool = False,
 ) -> dict[str, Any]:
     """Search legal MS with rule-curve survival and optional exact archive supplementation.
 
@@ -266,8 +268,12 @@ def search_spatial(
         or (capture_post_pass1 and resume is not None)
     ):
         raise ValueError("Post-Pass-1 forks require the self-contained terminal research path")
-    if reclaim_chained_a7 and not post_pass1:
-        raise ValueError("Chained fork requires a post-Pass-1 snapshot")
+    if (reclaim_chained_a7 or resume_pass1 or chained_a7_seconds is not None) and not post_pass1:
+        raise ValueError("Terminal fork controls require a Pass 1 snapshot")
+    if (resume_pass1 and reclaim_chained_a7) or (
+        chained_a7_seconds is not None and not reclaim_chained_a7
+    ):
+        raise ValueError("Select one terminal continuation")
     traced_observation = on_proposal is not None or upper_hooks is not None
     if resume is not None and upper_hooks is None and not post_pass1:
         raise ValueError("Resume requires explicit spatial boundary hooks")
@@ -1706,12 +1712,47 @@ def search_spatial(
         if budget_seconds != resume.tail_deadline:
             raise ValueError("Terminal forks must keep the original total deadline")
         tail_deadline = resume.tail_deadline
+        ledger = terminal["polish"] if terminal.get("kind") == "T1" else terminal
+        pass1_cursor = ledger.pop("_pass1_cursor", None)
+        if resume_pass1 and pass1_cursor is not None:
+            archive, continuation, events = refine_archive(
+                problem,
+                archive,
+                random.Random(0),
+                elapsed,
+                tail_deadline,
+                pass1_resume=pass1_cursor,
+            )
+            current = exact_index()
+            successful = iter(events)
+            for call in continuation["calls"]:
+                for row in call["candidates"]:
+                    current += 1
+                    if row["outcome"] == "inserted":
+                        event = next(successful)
+                        event["exact"] = current
+                        emit_front(event)
+            assert next(successful, None) is None
+            added = current - exact_index()
+            counts["custom_tail_exact"] += added
+            ledger["calls"].extend(continuation["calls"])
+            ledger["counts"] = dict(Counter(ledger["counts"]) + Counter(continuation["counts"]))
+            ledger["stop"] = continuation["stop"]
+            ledger["finished_s"] = continuation["finished_s"]
+            if ledger is not terminal:
+                terminal["exact"] += added
+                terminal["finished_s"] = ledger["finished_s"]
+            terminal["after"] = describe_before(tail_deadline, elapsed())
         if reclaim_chained_a7:
             prefix_exact = exact_index()
             archive, events, added = extend_terminal_refinement(
-                problem, archive, elapsed, tail_deadline, terminal
+                problem,
+                archive,
+                elapsed,
+                tail_deadline,
+                terminal,
+                chained_a7_seconds=chained_a7_seconds,
             )
-            ledger = terminal["polish"] if terminal.get("kind") == "T1" else terminal
             successful = iter(events)
             current = prefix_exact
             for call in ledger["calls"]:
