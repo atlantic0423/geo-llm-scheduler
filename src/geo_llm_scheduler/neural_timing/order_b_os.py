@@ -20,7 +20,9 @@ from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.neural_timing.batch import BatchEngine
 from geo_llm_scheduler.neural_timing.pools import MS, _bill4_ms, legal_paths
 from geo_llm_scheduler.operators.active_pack import ActivePack
+from geo_llm_scheduler.scheduling.resources import ResourceView
 from geo_llm_scheduler.scheduling.ssgs import decode, refresh_diagnostics
+from geo_llm_scheduler.scheduling.timing import move, packing_moves
 from geo_llm_scheduler.utils.numeric import TOL
 
 Order = tuple[int, ...]
@@ -29,8 +31,12 @@ ALPHAS = (0.0, 0.25, 0.5, 0.75, 1.0)
 WINDOWS = (4, 8, 16, 32)
 L1 = tuple(f"urgent_{a:g}" for a in ALPHAS) + tuple(f"window_{w}" for w in WINDOWS)
 RULE_RANK = {name: i for i, name in enumerate((*L0, *L1))}
-EARLY = 1024
-FULL = 2048
+B0_EARLY = 1024
+B0_FULL = 2048
+EARLY = 4096
+FULL = 8192
+B01_PREFIXES = (B0_EARLY, B0_FULL, EARLY, FULL)
+COLOC_LOAD_LIMIT = 1.10
 F04_TIMES = (0.25, 0.50, 1.00, 3.00)
 
 
@@ -207,13 +213,9 @@ def machine_lb(problem: ProblemInstance, ms: MS) -> float:
     return max(max(row) for row in load)
 
 
-def static_balanced(problem: ProblemInstance, rng: random.Random) -> MS:
-    """Construct one legal low-load assignment without decoding or evaluating a schedule."""
-    routes = legal_paths(problem)
-    load = [[0.0, 0.0, 0.0] for _ in problem.instances]
-    ms = [-1] * (2 * len(routes))
-    jobs = sorted(
-        range(len(routes)),
+def _static_job_order(problem: ProblemInstance, rng: random.Random) -> list[int]:
+    return sorted(
+        range(len(problem.jobs)),
         key=lambda j: (
             -(
                 problem.jobs[j].prefill.duration * problem.jobs[j].prefill.compute
@@ -223,6 +225,39 @@ def static_balanced(problem: ProblemInstance, rng: random.Random) -> MS:
             j,
         ),
     )
+
+
+def static_balanced(problem: ProblemInstance, rng: random.Random) -> MS:
+    """Construct one legal low-load assignment without decoding or evaluating a schedule."""
+    return _static_assignment(problem, _static_job_order(problem, rng))
+
+
+@dataclass(frozen=True)
+class StaticColocation:
+    """A guarded assignment and the matched seed's static lower bound."""
+
+    ms: MS
+    reference_lb: float
+    fallback_to_static_v1: bool
+
+
+def static_coloc_balanced(problem: ProblemInstance, rng: random.Random) -> StaticColocation:
+    """Prefer legal co-location within 110% of the same-order static load bound."""
+    jobs = _static_job_order(problem, rng)
+    reference = _static_assignment(problem, jobs)
+    reference_lb = machine_lb(problem, reference)
+    limit = COLOC_LOAD_LIMIT * reference_lb
+    proposed = _static_assignment(problem, jobs, coloc_limit=limit)
+    fallback = machine_lb(problem, proposed) > limit
+    return StaticColocation(reference if fallback else proposed, reference_lb, fallback)
+
+
+def _static_assignment(
+    problem: ProblemInstance, jobs: Sequence[int], *, coloc_limit: float | None = None
+) -> MS:
+    routes = legal_paths(problem)
+    load = [[0.0, 0.0, 0.0] for _ in problem.instances]
+    ms = [-1] * (2 * len(routes))
     for j in jobs:
         job = problem.jobs[j]
         pre, dec = job.prefill, job.decode
@@ -244,7 +279,14 @@ def static_balanced(problem: ProblemInstance, rng: random.Random) -> MS:
                 imbalance += abs(row_d[0] - row_d[1]) - abs(load[d][0] - load[d][1])
             return max(previous, *row_p, *row_d), imbalance, job.kv_delay * (p != d), p, d
 
-        p, d = min(routes[j], key=key)
+        legal = routes[j]
+        if coloc_limit is not None:
+            eligible = [
+                route for route in legal if route[0] == route[1] and key(route)[0] <= coloc_limit
+            ]
+            if eligible:
+                legal = tuple(eligible)
+        p, d = min(legal, key=key)
         for m, op in ((p, pre), (d, dec)):
             load[m][0] += op.duration * op.compute
             load[m][1] += op.duration * op.vram / problem.instances[m].vram
@@ -365,11 +407,22 @@ def explore(
     early: int = EARLY,
     full: int = FULL,
     on_best: Callable[[Witness], None] | None = None,
+    extra_prefixes: tuple[int, ...] = (),
+    on_prefix: Callable[[int, int, Witness | None, str], None] | None = None,
     stop: Callable[[], bool] | None = None,
 ) -> SearchResult:
-    """Evaluate fixed batches with hard output and a separate capped crossing lane."""
+    """Evaluate fixed batches with hard output and a separate capped crossing lane.
+
+    Prefix observations carry the requested and actual counts, winner and order digest.
+    If the search stops early, outstanding requests share the final observed state.
+    """
     if not 0 < early <= full:
         raise ValueError("Expected positive and ordered budgets")
+    if any(c <= 0 or c > full for c in extra_prefixes):
+        raise ValueError("Prefix must lie within the evaluation budget")
+    checkpoints = {early, *extra_prefixes}
+    ordered_checkpoints = sorted(checkpoints)
+    emitted = set()
     starters = _seeds(rows, cap)
     assert not rows or starters
     hard = best_at(rows, cap)
@@ -441,8 +494,8 @@ def explore(
                 depleted_a.add(starter)
             continue
         scored = []
-        split = early - n
-        chunks = (batch[:split], batch[split:]) if 0 < split < len(batch) else (batch,)
+        cuts = [0, *(c - n for c in ordered_checkpoints if n < c < n + len(batch)), len(batch)]
+        chunks = (batch[left:right] for left, right in zip(cuts, cuts[1:]))
         for chunk in chunks:
             result = engine.score(ms, chunk)
             for order, row in zip(chunk, result, strict=True):
@@ -461,6 +514,9 @@ def explore(
                             on_best(row)
                 if n == early:
                     snapshot = n, hard, digest.hexdigest()
+                if on_prefix is not None and n in checkpoints:
+                    on_prefix(n, n, hard, digest.hexdigest())
+                    emitted.add(n)
         if lane_b:
             b_n += len(batch)
             eligible = [row for row in scored if feasible(row, band)]
@@ -483,6 +539,10 @@ def explore(
             starters[starter] = min([current, *scored], key=inward)
             if bridge is None:
                 bridge = hard or best_band
+    if on_prefix is not None:
+        for checkpoint in ordered_checkpoints:
+            if checkpoint not in emitted:
+                on_prefix(checkpoint, n, hard, digest.hexdigest())
     n1, first, sha1 = snapshot if snapshot is not None else (n, hard, digest.hexdigest())
     base = best_at([r for r in rows if r.rule in L0], cap)
     if not starters:
@@ -619,6 +679,155 @@ def a7_probe(
         proposal_max_seconds=proposal_worst,
         evaluation_max_seconds=evaluation_worst,
         seconds=elapsed,
+        winner=dict(
+            flow=incumbent.evaluation.flow,
+            bill=incumbent.evaluation.bill,
+            starts=incumbent.schedule.starts,
+            os=incumbent.genotype.os,
+        ),
+    )
+
+
+def _efficient_pool(
+    moves: Sequence[tuple[int, float, float, float]], flow: float, cap: float
+) -> list[tuple[int, float, float, float]]:
+    allowed = {
+        (op, t): (op, t, gain, delta)
+        for op, t, gain, delta in moves
+        if gain > TOL.time and flow + delta <= cap + TOL.time
+    }
+    ranked = sorted(
+        allowed.values(),
+        key=lambda x: (-int(x[3] <= TOL.time), -x[2] / max(1.0, x[3]), x[3], -x[2], x[0], x[1]),
+    )
+    distinct_ops: dict[int, tuple[int, float, float, float]] = {}
+    for row in ranked:
+        distinct_ops.setdefault(row[0], row)
+    top = list(distinct_ops.values())[:3]
+    top.extend([row for row in ranked if row not in top][: 3 - len(top)])
+    remaining = sorted(
+        (row for row in allowed.values() if row not in top), key=lambda x: (x[3], -x[2], x[0], x[1])
+    )
+    return top + remaining[:3]
+
+
+def a7_probe_efficient(
+    problem: ProblemInstance, source: Candidate, cap: float, *, seconds: float = 3.0
+) -> dict[str, Any]:
+    """Run the private A7 chain with exact cap checks and Flow-aware acceptance."""
+    began = perf_counter()
+    if not source.evaluation.feasible or source.evaluation.flow > cap + TOL.time:
+        return dict(
+            status="start_infeasible_at_cap",
+            events=[],
+            exact=0,
+            accepted=0,
+            seconds=perf_counter() - began,
+        )
+    incumbent = source
+    archive = Archive()
+    archive.consider(source)
+    events = [(0.0, source.evaluation.bill)]
+    chain: list[dict[str, Any]] = []
+    count = calls = shortlisted = feasible_count = 0
+    proposal_worst = exact_worst = refresh_worst = refreshed = 0.0
+
+    def room_for(observed: float) -> bool:
+        return perf_counter() - began + 1.25 * observed + 0.005 < seconds
+
+    def refresh(point: Candidate) -> Candidate:
+        nonlocal refresh_worst, refreshed
+        mark = perf_counter()
+        updated = refresh_diagnostics(problem, point.genotype, point.schedule)
+        elapsed = perf_counter() - mark
+        refreshed += elapsed
+        refresh_worst = max(refresh_worst, elapsed)
+        if updated.starts != point.schedule.starts:
+            raise AssertionError("Refreshing A7 diagnostics changed the timing")
+        return replace(point, schedule=updated)
+
+    if not incumbent.schedule.resource_wait and room_for(refresh_worst):
+        incumbent = refresh(incumbent)
+    while len(chain) < 40 and count < 240 and room_for(proposal_worst):
+        mark = perf_counter()
+        resources = ResourceView(problem, incumbent.genotype, incumbent.schedule)
+        moves = packing_moves(problem, incumbent.genotype, incumbent.schedule, resources=resources)
+        pool = _efficient_pool(moves, incumbent.evaluation.flow, cap)
+        proposal_worst = max(proposal_worst, perf_counter() - mark)
+        calls += 1
+        shortlisted += len(pool)
+        eligible: list[tuple[tuple[float, ...], int, Candidate]] = []
+        for op, t, _, _ in pool[: 240 - count]:
+            if not room_for(exact_worst):
+                break
+            mark = perf_counter()
+            schedule = move(
+                problem, incumbent.genotype, incumbent.schedule, op, t, resources=resources
+            )
+            if schedule is None:
+                raise AssertionError("A legal packing move became unavailable")
+            if any(
+                a != b and i != op
+                for i, (a, b) in enumerate(
+                    zip(incumbent.schedule.starts, schedule.starts, strict=True)
+                )
+            ):
+                raise AssertionError("A7 changed an unselected operation")
+            exact = evaluate(problem, incumbent.genotype, schedule)
+            count += 1
+            if exact.feasible and exact.flow <= cap + TOL.time:
+                feasible_count += 1
+                point = Candidate(incumbent.genotype, schedule, exact, "a7_efficient")
+                if perf_counter() - began < seconds:
+                    archive.consider(point)
+                stamp = perf_counter() - began
+                if stamp < seconds:
+                    if exact.bill < events[-1][1] - TOL.cost:
+                        events.append((stamp, exact.bill))
+                    saving = incumbent.evaluation.bill - exact.bill
+                    delta = exact.flow - incumbent.evaluation.flow
+                    if saving > TOL.cost:
+                        key = (
+                            (0.0, exact.bill, exact.flow, op, t)
+                            if delta <= TOL.time
+                            else (1.0, -saving / max(1.0, delta), exact.bill, exact.flow, op, t)
+                        )
+                        eligible.append((key, op, point))
+            exact_worst = max(exact_worst, perf_counter() - mark)
+        if not eligible or not room_for(refresh_worst):
+            break
+        _, op, point = min(eligible, key=lambda row: row[0])
+        updated = refresh(point)
+        stamp = perf_counter() - began
+        if stamp >= seconds:
+            break
+        chain.append(
+            dict(
+                op=op,
+                start=updated.schedule.starts[op],
+                previous_start=incumbent.schedule.starts[op],
+                flow=updated.evaluation.flow,
+                bill=updated.evaluation.bill,
+                delta_flow=updated.evaluation.flow - incumbent.evaluation.flow,
+                seconds=stamp,
+            )
+        )
+        incumbent = updated
+    elapsed = perf_counter() - began
+    return dict(
+        status="complete" if elapsed <= seconds else "wall_deadline_exceeded",
+        events=events,
+        exact=count,
+        accepted=len(chain),
+        calls=calls,
+        shortlisted=shortlisted,
+        feasible_candidates=feasible_count,
+        chain=chain,
+        archive_insertions=archive.insertions - 1,
+        seconds=elapsed,
+        diagnostics_seconds=refreshed,
+        proposal_max_seconds=proposal_worst,
+        evaluation_max_seconds=exact_worst,
         winner=dict(
             flow=incumbent.evaluation.flow,
             bill=incumbent.evaluation.bill,

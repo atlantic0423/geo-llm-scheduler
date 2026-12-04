@@ -23,12 +23,15 @@ from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.io.loaders import load_instance
 from geo_llm_scheduler.neural_timing.order_b_metrics import Cell, summarize
 from geo_llm_scheduler.neural_timing.order_b_os import (
+    B0_EARLY,
+    B0_FULL,
     L0,
     L1,
     OrderAudit,
     OrderEngine,
     Witness,
     a7_probe,
+    a7_probe_efficient,
     best_at,
     bill4_reference,
     cutoff_bills,
@@ -202,7 +205,9 @@ def timed_os(
     rows.append(baseline)
     for row in rows:
         record(row)
-    result = explore(engine, ms, rows, cap, stream, audit, on_best=record)
+    result = explore(
+        engine, ms, rows, cap, stream, audit, early=B0_EARLY, full=B0_FULL, on_best=record
+    )
     winner = None if result.full is None else audit.certify(engine, ms, result.full)
     return dict(
         evals=result.completed,
@@ -219,10 +224,26 @@ def f04_probe(
     archive: list[dict[str, Any]],
     table: dict[tuple[str, str, float], dict[str, float | None]],
     audit: OrderAudit,
+    *,
+    extended: bool = False,
 ) -> list[dict[str, Any]]:
-    """Run two explicitly different starting-state groups at each frozen F04 cap."""
+    """Run the frozen F04 groups, optionally adding B0.1 starts and efficient A7."""
     result = []
     original = min(archive, key=lambda r: (r["bill"], r["flow"]))
+    fastest: Witness | None = None
+    fastest_ms: MS = ()
+    if extended:
+        fastest_row = min(archive, key=lambda r: (r["flow"], r["bill"]))
+        fastest_ms = tuple(fastest_row["ms"])
+        fast_rules, _ = rule_witnesses(engine, fastest_ms, audit)
+        fastest = fast_rules["zero_target"]
+        if (
+            fastest is None
+            or fastest.starts != tuple(fastest_row["starts"])
+            or fastest.flow != fastest_row["flow"]
+            or abs(fastest.bill - fastest_row["bill"]) > TOL.cost
+        ):
+            raise AssertionError(f"Fastest v2 point did not replay as native EST: {case}")
     for ratio in (1.05, 1.25):
         cap = table[case, "v2", ratio]["cap_s"]
         assert cap is not None
@@ -252,34 +273,50 @@ def f04_probe(
         )
 
         def run_group(start: Candidate, zero: Witness | None) -> dict[str, Any]:
-            once = a7_probe(engine.problem, start, cap, rng(case, ratio, "a7"), chain=False)
-            chain = a7_probe(engine.problem, start, cap, rng(case, ratio, "a7"), chain=True)
-            audit.exact += once["exact"] + chain["exact"]
-            for row in (once, chain):
-                if row["status"] == "wall_deadline_exceeded":
-                    raise AssertionError(
-                        f"F04 A7 exceeded its real 3 s deadline: {case}, {ratio}, {row['seconds']}"
-                    )
-                row["cutoff"] = cutoff_bills(row["events"])
-            return dict(
+            group: dict[str, Any] = dict(
                 start_bill=start.evaluation.bill,
                 start_flow=start.evaluation.flow,
                 zero_start_bill=cost(zero),
-                a7_once=once,
-                a7_chain=chain,
-                os={"status": "unavailable"}
-                if zero is None
-                else timed_os(engine, ms, zero, cap, rng(case, ratio, "os"), audit),
+                a7_once=a7_probe(engine.problem, start, cap, rng(case, ratio, "a7"), chain=False),
+                a7_chain=a7_probe(engine.problem, start, cap, rng(case, ratio, "a7"), chain=True),
             )
+            arms = ["a7_once", "a7_chain"]
+            if extended:
+                group.update(
+                    start_ms=start.genotype.ms,
+                    hard_slack=cap - start.evaluation.flow,
+                    a7_chain_eff=a7_probe_efficient(engine.problem, start, cap),
+                )
+                arms.append("a7_chain_eff")
+            for arm in arms:
+                row = group[arm]
+                audit.exact += row["exact"]
+                if row["status"] == "wall_deadline_exceeded":
+                    raise AssertionError(
+                        f"F04 A7 exceeded its real 3 s deadline: {case}, {ratio}, {arm}, {row['seconds']}"
+                    )
+                row["cutoff"] = cutoff_bills(row["events"])
+            group["os"] = (
+                {"status": "unavailable"}
+                if zero is None
+                else timed_os(engine, start.genotype.ms, zero, cap, rng(case, ratio, "os"), audit)
+            )
+            return group
 
         zero_group = (
             dict(status="est_infeasible_at_cap", est_flow=None if est is None else est.flow)
             if est is None or est.flow > cap + TOL.time
             else run_group(candidate(ms, est, engine, audit), est)
         )
-        if est is not None and est.flow <= cap + TOL.time:
+        if not extended and est is not None and est.flow <= cap + TOL.time:
             audit.exact += 1
         hist_group = run_group(Candidate(g, Schedule(starts), hist, "historical_v2"), recorded_os)
+        extras = {}
+        if extended:
+            assert fastest is not None and fastest.flow <= cap + TOL.time
+            extras["fastest_v2_est"] = run_group(
+                candidate(fastest_ms, fastest, engine, audit), fastest
+            )
         result.append(
             dict(
                 ratio=ratio,
@@ -296,6 +333,7 @@ def f04_probe(
                 ),
                 zero_wait=zero_group,
                 historical_v2=hist_group,
+                **extras,
             )
         )
     return result
@@ -358,7 +396,16 @@ def run_case(
         for ratio in RATIOS:
             cap = table[case, "v2", ratio]["cap_s"]
             assert cap is not None and abs(cap - cap_105 / 1.05 * ratio) <= TOL.time
-            found = explore(engine, ms, rows, cap, rng(case, "l2", ms, ratio), audit)
+            found = explore(
+                engine,
+                ms,
+                rows,
+                cap,
+                rng(case, "l2", ms, ratio),
+                audit,
+                early=B0_EARLY,
+                full=B0_FULL,
+            )
             e1 = None if found.early is None else audit.certify(engine, ms, found.early)
             e2 = None if found.full is None else audit.certify(engine, ms, found.full)
             for winner in (e1, e2):
