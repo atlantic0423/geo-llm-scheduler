@@ -16,6 +16,7 @@ from geo_llm_scheduler.domain.models import Candidate, ProblemInstance, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.lsv2.polish import FastRightShiftPolish
 from geo_llm_scheduler.neural_timing.curve_union import Frame, local_front
+from geo_llm_scheduler.neural_timing.terminal_a7 import append_a7_pass2
 from geo_llm_scheduler.operators.active_pack import ActivePack
 from geo_llm_scheduler.operators.base import Proposal
 from geo_llm_scheduler.operators.peak_coalition import PeakCoalition
@@ -88,11 +89,12 @@ def refine_archive(
     cutoff_s: float,
     *,
     deferred_sources: bool = False,
+    chained_a7: bool = False,
+    chained_a7_budget_share: float = 0.50,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Spend the remaining common wall budget on exact terminal archive admission.
 
-    Operators all take the initial archive members as sources. Neither a child
-    nor a restored incumbent can feed proposals later in this invocation.
+    The baseline uses frozen sources. Opt-in A7 may chain after baseline exhaustion.
     """
     started = elapsed()
     sources = tuple(archive.members)
@@ -224,4 +226,40 @@ def refine_archive(
         "counts": dict(counts),
         "calls": calls,
     }
+    if chained_a7:
+        archive = append_a7_pass2(
+            problem,
+            archive,
+            elapsed,
+            cutoff_s,
+            chained_a7_budget_share,
+            audit,
+            updates,
+            _check_timing,
+        )
     return archive, audit, updates
+
+
+def extend_terminal_refinement(
+    problem: ProblemInstance,
+    archive: Archive,
+    elapsed: Callable[[], float],
+    cutoff_s: float,
+    audit: dict[str, Any],
+    *,
+    budget_share: float = 0.50,
+) -> tuple[Archive, list[dict[str, Any]], int]:
+    """Extend a committed Pass 1 ledger and return only newly committed events."""
+    polish = audit["polish"] if audit.get("kind") == "T1" else audit
+    if "pass2_schema" in polish:
+        raise ValueError("Refinement already passed its chain boundary")
+    checks = polish["counts"].get("exact_checks", 0)
+    events: list[dict[str, Any]] = []
+    refined = append_a7_pass2(
+        problem, archive, elapsed, cutoff_s, budget_share, polish, events, _check_timing
+    )
+    new_checks = polish["counts"].get("exact_checks", 0) - checks
+    if polish is not audit:
+        audit["exact"] += new_checks
+        audit["finished_s"] = polish["finished_s"]
+    return refined, events, new_checks

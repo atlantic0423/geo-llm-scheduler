@@ -43,6 +43,8 @@ def neural_terminal(
     prepare: Callable[[], Expander],
     *,
     deferred_sources: bool = False,
+    chained_a7: bool = False,
+    chained_a7_budget_share: float = 0.50,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Give T1 half the remaining wall budget, then refine until the deadline."""
     started = elapsed()
@@ -116,6 +118,11 @@ def neural_terminal(
 
     expansion_end = elapsed()
     sources = [physical_row(c) for c in archive.members]
+    chain_options: dict[str, Any] = (
+        {"chained_a7": True, "chained_a7_budget_share": chained_a7_budget_share}
+        if chained_a7
+        else {}
+    )
     archive, polish, updates = refine_archive(
         problem,
         archive,
@@ -123,6 +130,7 @@ def neural_terminal(
         elapsed,
         cutoff_s,
         deferred_sources=deferred_sources,
+        **chain_options,
     )
     updates_iter = iter(updates)
     checks_before_polish = exact_count
