@@ -414,30 +414,37 @@ public:
     }
 
     py::dict prepare(const std::vector<int>& ms, bool features, bool extra_os,
-                     bool paired_os) const {
+                     bool paired_os, bool single_os, bool work_metrics) const {
+        if (single_os && (extra_os || paired_os)) {
+            throw std::invalid_argument("Single OS is an independent witness mode");
+        }
         const auto regional = group(ms);
         std::vector<std::pair<std::string,Row>> rows, os_rows;
         std::vector<std::vector<double>> loads;
         std::vector<double> gaps, release, resource;
+        int decoded = 0, charged = 0;
         {
             py::gil_scoped_release unlocked;
             Row zero;
             const std::vector<double> offsets(ops.size(),0);
             decode(zero,ms,offsets.data(),{},{});
+            decoded += 2;
             auto shorter=ordered(ms,false);
             if (!zero.fallback) rows.emplace_back("zero_target",std::move(zero));
             if (!shorter.fallback && (rows.empty() || shorter.starts!=rows[0].second.starts))
                 rows.emplace_back("short_remaining",std::move(shorter));
             if (rows.empty()) {
                 auto serial=ordered(ms,true);
+                ++decoded;
                 if (!serial.fallback) rows.emplace_back("serial",std::move(serial));
             }
             for (auto& entry:rows) entry.second.bill=charge(ms,entry.second.starts,regional);
+            charged += static_cast<int>(rows.size());
             std::stable_sort(rows.begin(),rows.end(),[](const auto& a,const auto& b) {
                 return std::tie(a.second.bill.flow,a.second.bill.total) <
                        std::tie(b.second.bill.flow,b.second.bill.total);
             });
-            if (extra_os || paired_os) {
+            if (extra_os || paired_os || single_os) {
                 std::vector<int> order;
                 order.reserve(ops.size());
                 // Phase-first SSGS with stable job index ties. Every D follows its P.
@@ -446,11 +453,13 @@ public:
                 }
                 auto add_order = [&](const std::string& name) {
                     auto row = serial_priority(ms, order);
+                    ++decoded;
                     if (row.fallback || (!rows.empty() && row.starts == rows.front().second.starts)) {
                         return;
                     }
                     for (const auto& entry : os_rows) if (row.starts == entry.second.starts) return;
                     row.bill = charge(ms, row.starts, regional);
+                    ++charged;
                     os_rows.emplace_back(name, std::move(row));
                 };
                 add_order("all_prefill_then_decode");
@@ -471,7 +480,7 @@ public:
                         order[2*j+1] = p+1;
                     }
                     add_order("paired_job_lpt");
-                } else {
+                } else if (!single_os) {
                     const auto split = order.begin() + static_cast<std::ptrdiff_t>(releases.size());
                     auto longer = [&](int a, int b) { return ops[a].duration > ops[b].duration; };
                     std::stable_sort(order.begin(), split, longer);
@@ -518,7 +527,11 @@ public:
         }
         auto out = py::dict("frontier"_a=frontier,"ready"_a=release,"resource_wait"_a=resource,
                             "machine_load"_a=loads,"peak_gap"_a=gaps);
-        if (extra_os || paired_os) {
+        if (work_metrics) {
+            out["decoded_rows"] = decoded;
+            out["charged_rows"] = charged;
+        }
+        if (extra_os || paired_os || single_os) {
             py::list additional;
             for (const auto& [origin, row] : os_rows) additional.append(export_row(origin, row));
             out["os_ssgs"] = additional;
@@ -756,7 +769,7 @@ PYBIND11_MODULE(_neural_timing, module) {
                       std::vector<double>, std::vector<double>, std::vector<double>,
                       double, double, double>())
         .def("prepare", &Engine::prepare, "ms"_a, "features"_a,
-             "extra_os"_a=false, "paired_os"_a=false)
+             "extra_os"_a=false, "paired_os"_a=false, "single_os"_a=false, "work_metrics"_a=false)
         .def("bill_guide", &Engine::bill_guide)
         .def("run", &Engine::run);
 }

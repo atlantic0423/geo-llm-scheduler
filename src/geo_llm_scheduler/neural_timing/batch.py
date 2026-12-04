@@ -103,12 +103,18 @@ class BatchEngine:
         features: bool = False,
         extra_os: bool = False,
         paired_os: bool = False,
+        single_os: bool = False,
+        work_metrics: bool = False,
     ) -> NativeWitnesses:
         """Construct the EST frontier with optional phase-first and paired OS witnesses."""
         key = tuple(ms)
         if any(type(m) is not int for m in key):
             raise ValueError("MS indices must be integers")
-        if paired_os:
+        if single_os and (extra_os or paired_os):
+            raise ValueError("Single OS is an independent witness mode")
+        if single_os or work_metrics:
+            data = self._engine.prepare(key, features, extra_os, paired_os, single_os, work_metrics)
+        elif paired_os:
             data = self._engine.prepare(key, features, False, True)
         elif extra_os:
             data = self._engine.prepare(key, features, True)

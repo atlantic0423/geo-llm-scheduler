@@ -142,6 +142,21 @@ class SkeletonCurve:
     ms: MS
     points: tuple[Point, ...]
 
+    def source_for(self, point: Point | None) -> str | None:
+        """Return provenance if the curve was built with per-point sources."""
+        return None
+
+
+@dataclass(frozen=True)
+class CertifiedSkeletonCurve(SkeletonCurve):
+    """Exact multiview objectives with immutable origin records for surviving points."""
+
+    point_origin: tuple[tuple[Point, str], ...]
+
+    def source_for(self, point: Point | None) -> str | None:
+        """Return EST, OS or shared provenance for the requested objective."""
+        return next((source for candidate, source in self.point_origin if candidate == point), None)
+
 
 @dataclass(frozen=True)
 class LibraryChoice:

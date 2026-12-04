@@ -6,7 +6,7 @@ import math
 import random
 from collections import Counter, deque
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Literal
 
 import numpy as np
@@ -16,6 +16,7 @@ from torch import nn
 from geo_llm_scheduler.neural_timing.curve_union import Point, SkeletonCurve, local_front
 from geo_llm_scheduler.neural_timing.pools import MS
 from geo_llm_scheduler.neural_timing.space_policy import SpatialProposal, regional_signals
+from geo_llm_scheduler.neural_timing.spatial_lns import LateOperators
 from geo_llm_scheduler.neural_timing.spatial_moves import (
     OPERATORS,
     Pair,
@@ -218,13 +219,23 @@ def _sample(
     )
 
 
-def _geometry(members: Sequence[SkeletonCurve]) -> tuple[tuple[int, ...], tuple[int, ...], float]:
-    points = [c.points[0] for c in members]
-    by_flow = sorted(range(len(points)), key=lambda i: points[i])
-    best_bill = min(by_flow, key=lambda i: (points[i][1], points[i][0]))
-    frontier = local_front(points)
+def _geometry_points(
+    members: Sequence[SkeletonCurve],
+) -> tuple[tuple[int, ...], tuple[int, ...], float, tuple[Point | None, ...]]:
+    owners: dict[Point, int] = {}
+    for i, curve in enumerate(members):
+        for point in curve.points:
+            owners.setdefault(point, i)
+    by_flow = sorted(owners)
+    best_bill = min(by_flow, key=lambda p: (p[1], p[0]))
+    frontier = local_front(by_flow)
     if len(frontier) < 2:
-        return (by_flow[0], best_bill, 0, 0), (0, 1, 4), 0.0
+        return (
+            (owners[by_flow[0]], owners[best_bill], 0, 0),
+            (0, 1, 4),
+            0.0,
+            (by_flow[0], best_bill, None, None),
+        )
     flow_span = max(1.0, frontier[-1][0] - frontier[0][0])
     bill_span = max(1e-9, frontier[0][1] - frontier[-1][1])
 
@@ -234,16 +245,34 @@ def _geometry(members: Sequence[SkeletonCurve]) -> tuple[tuple[int, ...], tuple[
 
     left, right = max(zip(frontier, frontier[1:]), key=gap)
     return (
-        (by_flow[0], best_bill, points.index(left), points.index(right)),
+        (owners[by_flow[0]], owners[best_bill], owners[left], owners[right]),
         (0, 1, 2, 3, 4),
         gap((left, right)),
+        (by_flow[0], best_bill, left, right),
     )
+
+
+def _geometry(members: Sequence[SkeletonCurve]) -> tuple[tuple[int, ...], tuple[int, ...], float]:
+    parents, legal, gap, _ = _geometry_points(members)
+    return parents, legal, gap
 
 
 class MSProposer:
     """One shared action/mask implementation for actor, teacher, and rule."""
 
-    def __init__(self, scorer: CPUScorer, mode: Mode, *, horizon: int, collect: bool) -> None:
+    def __init__(
+        self,
+        scorer: CPUScorer,
+        mode: Mode,
+        *,
+        horizon: int,
+        collect: bool,
+        late_ops: LateOperators | None = None,
+    ) -> None:
+        """Configure an actor, with optional inference-only late macros."""
+        if late_ops is not None and (mode != "actor" or collect):
+            raise ValueError("Late macros require a non-collecting actor")
+        self.late_ops = late_ops
         self.scorer, self.mode, self.horizon, self.collect = scorer, mode, horizon, collect
         self.draws: list[Draw] = []
         self.features: list[np.ndarray] = []
@@ -289,7 +318,8 @@ class MSProposer:
                 )
             self.static.extend([0.0] * (REGION_FEATURES * REGIONS - len(self.static)))
         if members is not self.previous:
-            self.geometry = _geometry(members)
+            indices, legal, gap, self.geometry_points = _geometry_points(members)
+            self.geometry = (indices, legal, gap)
             self.previous = members
         if step % BLOCK:
             return
@@ -298,7 +328,7 @@ class MSProposer:
         context = self._context(domain, parent)
         work = context.load
         total = max(1.0, sum(work))
-        front = self.front or local_front([c.points[0] for c in members])
+        front = self.front or local_front([p for c in members for p in c.points])
         front_fast, front_cheap = front[0], front[-1]
         recent = list(self.observations)[-BLOCK:]
         history = list(self.observations)
@@ -370,16 +400,27 @@ class MSProposer:
             self.scores[0], legal, [1.0 if i != 4 else 2.0 for i in legal], exploring, rng
         )
         parent = members[rng.randrange(len(members)) if first.value == 4 else indices[first.value]]
+        point = self.geometry_points[first.value] if first.value < 4 else None
+        origin = parent.source_for(point)
         context = self._context(domain, parent.ms)
         macro_open = sum(self.recent) < 20 and self.total_macro < (draws + 1) // 5
         macro_eligible = tuple(
             k for k in range(MACRO, len(KINDS)) if macro_open and context.sources(k)
         )
+        peers = (indices[2], indices[3]) if 2 in legal else ()
+        late = self.late_ops
+        virtual = False
+        eligible_late: tuple[str, ...] = ()
+        if late is not None and macro_open and not macro_eligible:
+            eligible_late = late.legal(domain, members, parent, peers)
+            if eligible_late:
+                macro_eligible = (MACRO,)
+                virtual = True
         operators = (*context.micro, *macro_eligible)
         if not operators:
             self.latest = None
             self.recent.append(False)
-            return SpatialProposal(parent, "micro", None)
+            return SpatialProposal(parent, "micro", None, parent_point_origin=origin)
         if self.collect:
             for i in legal:
                 self.coverage[f"parent_opportunity/{NAMES[i]}"] += 1
@@ -403,6 +444,17 @@ class MSProposer:
         macro = kind >= MACRO
         self.recent.append(macro)
         self.total_macro += int(macro)
+        if late is not None and macro and (virtual or late.rng.random() < 0.5):
+            if virtual:
+                late.counts["virtual_late_slot_draws"] += 1
+            else:
+                eligible_late = late.legal(domain, members, parent, peers)
+            if eligible_late:
+                proposed = late.propose(
+                    late.rng.choice(eligible_late), domain, members, parent, peers
+                )
+                return replace(proposed, parent_point_origin=origin)
+            late.counts["late_fallback_to_legacy"] += 1
         name = KINDS[kind]
         receiver = None
         if not macro:
@@ -450,6 +502,7 @@ class MSProposer:
             mutation,
             (name,) if mutation is None else (),
             receiver,
+            parent_point_origin=origin,
         )
 
     def _macro(

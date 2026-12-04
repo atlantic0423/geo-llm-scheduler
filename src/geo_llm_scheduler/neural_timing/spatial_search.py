@@ -8,8 +8,8 @@ import json
 import math
 import random
 from collections import Counter, defaultdict
-from collections.abc import Callable
-from dataclasses import asdict, replace
+from collections.abc import Callable, Iterable
+from dataclasses import asdict, dataclass, replace
 from struct import Struct
 from time import perf_counter
 from typing import TYPE_CHECKING, Any
@@ -19,6 +19,7 @@ from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
 from geo_llm_scheduler.neural_timing.actions import FLOW_WEIGHTS
 from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
 from geo_llm_scheduler.neural_timing.curve_union import (
+    CertifiedSkeletonCurve,
     Frame,
     LibraryChoice,
     Point,
@@ -36,6 +37,7 @@ from geo_llm_scheduler.neural_timing.space_policy import (
     SpatialProposer,
     regional_signals,
 )
+from geo_llm_scheduler.neural_timing.spatial_lns import ParentCertificate
 from geo_llm_scheduler.neural_timing.spatial_moves import (
     OPERATORS,
     Mutation,
@@ -65,6 +67,16 @@ K4_FLOW_RATIO = 1.02
 K4_BILL_RATIO = 1.02
 _OS_PROBE_INTERVAL = 8
 _PRESCREEN_AUDIT_INTERVAL = 32
+
+
+@dataclass(frozen=True)
+class ActorCheckpoint:
+    """Read-only actor fork identity at a selected clean proposal boundary."""
+
+    archive: tuple[Candidate, ...]
+    members: tuple[SkeletonCurve, ...]
+    seen_count: int
+    stagnant_ms: int
 
 
 class _Deadline(TimeoutError):
@@ -161,6 +173,10 @@ def search_spatial(
     extra_os: bool = False,
     native_prescreen: bool = False,
     selective_os: bool = False,
+    single_os: bool = False,
+    os_library: bool = True,
+    certified_by_ms: dict[MS, ParentCertificate] | None = None,
+    actor_checkpoint: tuple[int, Callable[[ActorCheckpoint], None]] | None = None,
     on_proposal: Callable[[dict[str, Any], list[Point]], None] | None = None,
     retain_proposal_trace: bool = True,
     defer_archive_diagnostics: bool = False,
@@ -190,6 +206,8 @@ def search_spatial(
     Native screening only skips strict rejections, keeping logical evaluation counts.
     A front-change callback streams exact history instead of retaining it.
     Compact deduplication preserves exact equality with reversible packed machine IDs.
+    Single OS adds an exact-certified phase-first witness, optionally only to the archive.
+    An optional empty certificate map is populated only for live parent skeletons.\n    An actor checkpoint observes a single specified proposal boundary.
     Upper-v2 hooks opt into block-head decisions and a typed spatial snapshot.
     Capture mode pauses before terminal work. Resume uses the saved logical clock.
     """
@@ -205,7 +223,15 @@ def search_spatial(
             raise ValueError("A future replica seed requires a forced block head")
         if upper_hooks.capture_reclaimed and (not upper_hooks.capture or not reclaim_tail):
             raise ValueError("A reclaimed snapshot requires capture and tail reclamation")
-        if not est_only or terminal_fork or extra_os or selective_os or native_prescreen:
+        if (
+            not est_only
+            or terminal_fork
+            or extra_os
+            or selective_os
+            or native_prescreen
+            or single_os
+            or certified_by_ms is not None
+        ):
             raise ValueError("Upper-v2 hooks require the single-EST research path")
         if spatial_proposer is not None or (macro_selector is not None and active_controller):
             raise ValueError("Upper-v2 hooks do not replace another active proposer")
@@ -261,7 +287,19 @@ def search_spatial(
         raise ValueError("Deferred diagnostics require optimized EST and a compatible custom tail")
     if (native_prescreen or selective_os) and (not optimize_est or extra_os):
         raise ValueError("The independent switches require optimized single-EST search")
-    if terminal_fork and (on_front_change is not None or compact_seen):
+    if single_os and (
+        not est_only or extra_os or selective_os or native_prescreen or terminal_fork
+    ):
+        raise ValueError("Single OS requires the independent exact EST research path")
+    if not os_library and not single_os:
+        raise ValueError("Archive-only single OS requires single_os")
+    if actor_checkpoint is not None and (spatial_proposer is None or actor_checkpoint[0] < 0):
+        raise ValueError("An actor checkpoint needs a proposer and a nonnegative draw")
+    if certified_by_ms:
+        raise ValueError("The live parent certificate map must start empty")
+    track_ms = single_os or certified_by_ms is not None
+    certificates: dict[MS, ParentCertificate] = {} if certified_by_ms is None else certified_by_ms
+    if terminal_fork and (on_front_change is not None or compact_seen or track_ms):
         raise ValueError("The shared-prefix fork requires materialized history and skeletons")
     extended_trace = spatial_proposer is not None or terminal_pass is not None or reclaim_tail
     policy_trace = (
@@ -318,6 +356,7 @@ def search_spatial(
     stopped = "budget"
     stage = "initialization"
     initial_elapsed: float | None = None
+    seed_os_elapsed: float | None = None
     last_report = float("-inf")
     proposal_rng = random.Random(derive(seed, "step3-proposals"))
     init_rng = random.Random(derive(seed, "step3-initialization"))
@@ -501,6 +540,17 @@ def search_spatial(
         counts["bill4_exact_trials"] += 1
         check()
 
+    def work(group: NativeWitnesses) -> None:
+        if track_ms:
+            counts["native_decoded_rows"] += group.payload.get("decoded_rows", 0)
+            counts["native_charged_rows"] += group.payload.get("charged_rows", 0)
+
+    def certificate(rows: Iterable[Candidate]) -> ParentCertificate:
+        best = min(rows, key=lambda c: (c.evaluation.bill, c.evaluation.flow))
+        return ParentCertificate(
+            best.schedule.starts, best.evaluation.windows, best.evaluation.objectives
+        )
+
     def transaction(
         ms: MS, source: str, move: Mutation | None, trace: dict[str, Any] | None = None
     ) -> tuple[bool, str | None]:
@@ -513,12 +563,15 @@ def search_spatial(
         if probe_os:
             counts["selective_os_probes"] += 1
             group = engine.build_witnesses(ms, paired_os=True)
+        elif single_os and move is not None:
+            group = engine.build_witnesses(ms, single_os=True, work_metrics=True)
         elif extra_os and move is not None:
             group = engine.build_witnesses(ms, extra_os=True)
         elif est_only or selective_k4:
-            group = engine.build_witnesses(ms)
+            group = engine.build_witnesses(ms, work_metrics=track_ms)
         else:
             group = engine.extract_est_features(ms)
+        work(group)
         check()
         witness = group.fastest
         if witness is None:
@@ -572,7 +625,8 @@ def search_spatial(
             pieces.append((learned, "learned", 0))
         staged = copy.copy(archive)
         staged.members = list(archive.members)
-        physical: dict[tuple[float, ...], Candidate] = {}
+        physical: dict[tuple[Any, ...], Candidate] = {}
+        origins: dict[Point, str] = {}
         k4_event = None
         next_index = counts["evaluated_skeletons"] + 1
         last_k4 = k4_events[-1]["skeleton_index"] if k4_events else 0
@@ -612,8 +666,12 @@ def search_spatial(
         for raw, via, first in pieces:
             for row in range(first, len(raw["starts"])):
                 check()
-                key = tuple(map(float, raw["starts"][row]))
+                key: tuple[Any, ...] = tuple(map(float, raw["starts"][row]))
+                if single_os:
+                    key = (key, tuple(raw["commit_orders"][row]))
                 is_os = via.startswith("os_ssgs:")
+                if single_os and is_os:
+                    counts["os_witness_rows"] += 1
                 label = "est" if row == 0 and via in ("est", "rule") else via
                 native_row = witness if not is_os else None
                 native_point = (float(raw["flows"][row]), float(raw["bills"][row]))
@@ -686,8 +744,13 @@ def search_spatial(
                             "Native prescreen requires bit-exact objective decomposition"
                         )
                 check()
-                if via != "learned" and not (selective_os and is_os):
+                if via != "learned" and not ((selective_os or not os_library) and is_os):
                     points.append(objective)
+                    if single_os:
+                        kind = "os" if is_os else "est"
+                        origins[objective] = (
+                            kind if origins.get(objective, kind) == kind else "both"
+                        )
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
         check()
@@ -696,7 +759,12 @@ def search_spatial(
             trace["reward_archive_points"] = len(archive.members) * sum(attempted.values())
         if trace is not None:
             trace["evaluation_s"] = perf_counter() - evaluation_start
-        child = SkeletonCurve(ms, local_front(points))
+        curve_points = local_front(points)
+        child: SkeletonCurve = (
+            CertifiedSkeletonCurve(ms, curve_points, tuple((p, origins[p]) for p in curve_points))
+            if single_os
+            else SkeletonCurve(ms, curve_points)
+        )
         old_frame = frame
         outcome = None
         if frame is None:
@@ -734,14 +802,16 @@ def search_spatial(
         if trace is not None and traced_observation:
             trace["reward_diagnostics"] = counts["archive_diagnostics_checks"] - diagnostic_before
         shape = _objectives(staged) if changed else None
+        new_cert = certificate(physical.values()) if track_ms and retained else None
+        removed_cert = removed if track_ms and retained else None
         completion = elapsed()
         if completion >= spatial_cutoff:
             raise _Deadline
         if trace is not None:
             trace["exact"] = exact_index()
             trace["elapsed_s"] = completion
-            trace["est_objectives"] = points[0] if extra_os else child.points[0]
-            if extra_os or selective_os:
+            trace["est_objectives"] = points[0] if extra_os or single_os else child.points[0]
+            if extra_os or selective_os or single_os:
                 trace["curve_points"] = child.points
                 trace["os_ssgs_insertions"] = sum(
                     n for label, n in inserted.items() if label.startswith("os_ssgs:")
@@ -755,6 +825,21 @@ def search_spatial(
             trace["search_reference"] = next_frame.reference if next_frame is not None else None
         archive, members, frame = staged, next_members, next_frame
         counts["evaluated_skeletons"] += 1
+        if track_ms:
+            if removed_cert is not None:
+                certificates.pop(removed_cert, None)
+            if new_cert is not None:
+                certificates[ms] = new_cert
+            counts["distinct_ms_evaluated"] += 1
+            counts["stagnant_ms"] = (
+                0 if shape is not None and shape != archive_front else counts["stagnant_ms"] + 1
+            )
+            counts["os_archive_insertions"] += sum(
+                n for k, n in inserted.items() if k.startswith("os_ssgs:")
+            )
+            counts["os_library_retentions"] += int(
+                retained and any(child.source_for(p) == "os" for p in child.points)
+            )
         counts["committed_slots"] += sum(attempted.values())
         if k4_event is not None:
             counts["k4_committed"] += 1
@@ -811,6 +896,98 @@ def search_spatial(
         heartbeat()
         return retained, _digest(removed)
 
+    def seed_os(ms: MS, index: int) -> None:
+        nonlocal archive, archive_front, members, frame
+        assert frame is not None
+        check()
+        group = engine.build_witnesses(ms, single_os=True, work_metrics=True)
+        work(group)
+        rows = group.payload.get("os_ssgs", ())
+        if not rows:
+            return
+        row = rows[0]
+        counts["os_witness_rows"] += 1
+        raw = {
+            "starts": [row["starts"]],
+            "commit_orders": [row["order"]],
+            "feasible": [True],
+            "fell_back": [False],
+        }
+        candidate = engine.certify_row(group, raw, 0, diagnostics=False, serial_order=True)
+        counts["python_exact_checks"] += 1
+        counts["seed_os_exact"] += 1
+        e = candidate.evaluation
+        if not all(
+            close(a, b, tol)
+            for a, b, tol in (
+                (e.flow, row["flow"], TOL.time),
+                (e.bill, row["bill"], TOL.cost),
+                (e.tou, row["tou"], TOL.cost),
+                *((a, b, TOL.cost) for a, b in zip(e.demand, row["demand"], strict=True)),
+            )
+        ):
+            raise AssertionError("Seed OS score differs from independent exact")
+        label = f"os_ssgs:{row['origin']}"
+        staged = copy.copy(archive)
+        staged.members = list(archive.members)
+        inserted = staged.consider(replace(candidate, origin=label))
+        if inserted and not defer_archive_diagnostics:
+            candidate = replace(
+                candidate,
+                origin=label,
+                schedule=refresh_diagnostics(problem, candidate.genotype, candidate.schedule),
+            )
+            staged.members = [
+                candidate
+                if c.genotype == candidate.genotype
+                and c.schedule.starts == candidate.schedule.starts
+                else c
+                for c in staged.members
+            ]
+        next_members, next_frame = members, frame
+        if os_library:
+            old = members[index]
+            point = e.objectives
+            assert isinstance(old, CertifiedSkeletonCurve)
+            sources = dict(old.point_origin)
+            sources[point] = "both" if sources.get(point) == "est" else "os"
+            front = local_front((*old.points, point))
+            curve = CertifiedSkeletonCurve(ms, front, tuple((p, sources[p]) for p in front))
+            next_members = (*members[:index], curve, *members[index + 1 :])
+            next_frame = frame.cover(front)
+        previous = certificates[ms]
+        new_cert = (
+            certificate((candidate,))
+            if e.objectives[::-1] < previous.objectives[::-1]
+            else previous
+        )
+        shape = _objectives(staged) if inserted else archive_front
+        completion = elapsed()
+        if completion >= spatial_cutoff:
+            raise _Deadline
+        archive, members, frame = staged, next_members, next_frame
+        certificates[ms] = new_cert
+        counts[f"archive_attempts_{label}"] += 1
+        counts[f"archive_insertions_{label}"] += int(inserted)
+        counts["committed_slots"] += 1
+        counts["seed_os_insertions"] += int(inserted)
+        counts["os_archive_insertions"] += int(inserted)
+        counts["os_library_retentions"] += int(
+            os_library and members[index].source_for(e.objectives) == "os"
+        )
+        if shape != archive_front:
+            counts["stagnant_ms"] = 0
+            archive_front = shape
+            record_front(
+                {
+                    "elapsed_s": completion,
+                    "front": shape,
+                    "archive_attempts": archive.attempts,
+                    "exact": exact_index(),
+                    "phase": "seed-os",
+                }
+            )
+
     def finish_proposal(attempt: Mutation, trace: dict[str, Any]) -> None:
         nonlocal pending
         prior = counts["evaluated_skeletons"]
@@ -854,6 +1031,8 @@ def search_spatial(
                 trace.get("exact_work_windows", 0),
                 trace.get("evaluation_s", 0.0),
             )
+        if track_ms:
+            trace["stagnant_ms"] = counts["stagnant_ms"]
         if traced_observation:
             trace["reward_exact"] = exact_index() - trace.pop("reward_exact_before")
         if on_proposal is not None:
@@ -898,6 +1077,12 @@ def search_spatial(
                 if action is not None:
                     proposal = transfers.macro(domain, members, action, macro_rng)
             elif spatial_proposer is not None:
+                if actor_checkpoint is not None and counts["proposal_draws"] == actor_checkpoint[0]:
+                    actor_checkpoint[1](
+                        ActorCheckpoint(
+                            tuple(archive.members), members, len(seen), counts["stagnant_ms"]
+                        )
+                    )
                 proposal = spatial_proposer(
                     domain, members, counts["proposal_draws"], proposal_rng, macro_rng
                 )
@@ -909,6 +1094,8 @@ def search_spatial(
                 parent, attempt, empty = proposal.parent.ms, proposal.mutation, proposal.empty
                 family_name = proposal.family
             counts["proposal_draws"] += 1
+            if track_ms and proposal is not None:
+                counts["os_parent_selections"] += int(proposal.parent_point_origin == "os")
             for op in empty:
                 ops[op]["empty"] += 1
             trace: dict[str, Any] = {
@@ -924,6 +1111,10 @@ def search_spatial(
                 if proposal is not None and family_name == "macro":
                     trace["template"] = proposal.template
                     trace["receiver_region"] = proposal.receiver
+                    if proposal.receivers:
+                        trace["receivers"] = proposal.receivers
+                    if proposal.secondary_parent is not None:
+                        trace["secondary_parent"] = _digest(proposal.secondary_parent)
                 if state is not None and (family_name == "macro" or state.draws % 64 == 0):
                     logged_state = asdict(state)
                     logged_state.pop("regions")
@@ -1016,6 +1207,13 @@ def search_spatial(
                 if controller is not None:
                     controller.initialize(problem, seed, members, exact_index())
                 stage = "search"
+                if single_os:
+                    seed_os_began = elapsed()
+                    try:
+                        for index, member in enumerate(members):
+                            seed_os(member.ms, index)
+                    finally:
+                        seed_os_elapsed = elapsed() - seed_os_began
         if members:
             if upper_hooks is not None:
                 hook_start_draw = counts["proposal_draws"]
@@ -1047,6 +1245,7 @@ def search_spatial(
             "budget_s": budget_seconds,
             "elapsed_s": elapsed(),
             "initialization_s": initial_elapsed,
+            **({"seed_os_elapsed_s": seed_os_elapsed} if single_os else {}),
             "stop": stopped,
             "arm": (
                 "selective_k4"
@@ -1286,6 +1485,9 @@ def search_spatial(
             terminal["after"] = describe_before(tail_deadline, elapsed())
         if reclaim_tail and elapsed() < tail_deadline:
             stage = "reclaimed-search"
+            if track_ms:
+                terminal["reclaimed_distinct_ms_start"] = counts["distinct_ms_evaluated"]
+                counts["stagnant_ms"] = 0
             terminal["reclaimed_start_s"] = elapsed()
             terminal["reclaimed_prefix_exact"] = exact_index()
             archive_front = _objectives(archive)

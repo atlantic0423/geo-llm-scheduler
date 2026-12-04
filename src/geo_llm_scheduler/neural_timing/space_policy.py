@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import Protocol
 
 from geo_llm_scheduler.neural_timing.curve_union import SkeletonCurve
+from geo_llm_scheduler.neural_timing.pools import MS
 from geo_llm_scheduler.neural_timing.spatial_moves import Mutation, Pair, SpatialDomain, apply_moves
 
 
@@ -22,6 +23,9 @@ class SpatialProposal:
     empty: tuple[str, ...] = ()
     receiver: int | None = None
     template: int | None = None
+    receivers: tuple[int, ...] = ()
+    secondary_parent: MS | None = None
+    parent_point_origin: str | None = None
 
 
 class SpatialProposer(Protocol):
