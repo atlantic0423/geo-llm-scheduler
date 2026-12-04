@@ -212,6 +212,8 @@ def search_spatial(
     upper_hooks: SpatialHooks | None = None,
     resume: SearchSnapshot | None = None,
     capture_post_pass1: bool = False,
+    capture_pre_terminal: bool = False,
+    on_archive_admission: Callable[[str, float, Candidate], None] | None = None,
     reclaim_chained_a7: bool = False,
     chained_a7_seconds: float | None = None,
     resume_pass1: bool = False,
@@ -249,7 +251,14 @@ def search_spatial(
         controller if upper_hooks is not None and not upper_hooks.observe_only else None
     )
     post_pass1 = resume is not None and resume.stage == "post-pass1"
-    terminal_boundary = capture_post_pass1 or post_pass1
+    pre_terminal = resume is not None and resume.stage == "pre-terminal"
+    terminal_boundary = capture_post_pass1 or post_pass1 or capture_pre_terminal or pre_terminal
+    if capture_pre_terminal and (capture_post_pass1 or resume is not None):
+        raise ValueError("Select a single fresh terminal capture boundary")
+    if on_archive_admission is not None and (
+        not terminal_boundary or extra_os or selective_os or not est_only
+    ):
+        raise ValueError("Admission audit requires the single EST terminal fork")
     if terminal_boundary and (
         not est_only
         or not terminal_polish
@@ -275,7 +284,7 @@ def search_spatial(
     ):
         raise ValueError("Select one terminal continuation")
     traced_observation = on_proposal is not None or upper_hooks is not None
-    if resume is not None and upper_hooks is None and not post_pass1:
+    if resume is not None and upper_hooks is None and not terminal_boundary:
         raise ValueError("Resume requires explicit spatial boundary hooks")
     if upper_hooks is not None:
         if upper_hooks.future_seed is not None and upper_hooks.forced is None:
@@ -498,7 +507,9 @@ def search_spatial(
                         ),
                     ).items()
                 ),
-                "post-pass1" if upper_hooks is None else upper_hooks.source,
+                ("pre-terminal" if capture_pre_terminal or pre_terminal else "post-pass1")
+                if upper_hooks is None
+                else upper_hooks.source,
                 packed.format if packed is not None else None,
                 problem.operation_count,
                 machine_count,
@@ -527,7 +538,7 @@ def search_spatial(
                 )
             if resume.schema != SCHEMA or not same_layout:
                 raise ValueError("Incompatible search snapshot")
-            if resume.stage not in ("search", "reclaimed-search", "post-pass1"):
+            if resume.stage not in ("search", "reclaimed-search", "post-pass1", "pre-terminal"):
                 raise ValueError("Snapshot is outside a resumable spatial phase")
             if resume.spatial_exact_limit != spatial_exact_limit:
                 raise ValueError("Cannot change the saved logical exact limit")
@@ -540,7 +551,7 @@ def search_spatial(
             if resume.pending is not None and (
                 not resume.proposal_rows
                 or resume.proposal_rows[-1]["outcome"] != "unfinished"
-                or (not post_pass1 and "reward_exact_before" not in resume.proposal_rows[-1])
+                or (not terminal_boundary and "reward_exact_before" not in resume.proposal_rows[-1])
                 or seen_key(resume.pending.ms) not in resume.seen
             ):
                 raise ValueError("Incomplete pending transaction in spatial snapshot")
@@ -576,7 +587,7 @@ def search_spatial(
             elif stage == "reclaimed-search":
                 spatial_cutoff = budget_seconds
             resume_offset = saved.elapsed
-            if post_pass1:
+            if post_pass1 or pre_terminal:
                 began = clock()
             prior_terminal = saved.terminal
             if controller is not None and saved.controller is not None:
@@ -756,6 +767,7 @@ def search_spatial(
                 counts["k4_gate_rejected"] += 1
         attempted: Counter[str] = Counter()
         inserted: Counter[str] = Counter()
+        admissions: list[Candidate] | None = [] if on_archive_admission is not None else None
         points = []
         prescreen_choice = None
         for raw, via, first in pieces:
@@ -847,7 +859,11 @@ def search_spatial(
                             kind if origins.get(objective, kind) == kind else "both"
                         )
                 attempted[label] += 1
-                inserted[label] += int(staged.consider(replace(candidate, origin=label)))
+                admitted_point = replace(candidate, origin=label)
+                kept = staged.consider(admitted_point)
+                inserted[label] += int(kept)
+                if kept and admissions is not None:
+                    admissions.append(admitted_point)
         use_second = active_second_mode != "off"
         row2 = SecondEST.extract(group) if use_second else None
         first_est = points[0] if order_a else None
@@ -945,6 +961,10 @@ def search_spatial(
             )
             trace["search_reference"] = next_frame.reference if next_frame is not None else None
         archive, members, frame = staged, next_members, next_frame
+        if on_archive_admission is not None:
+            assert admissions is not None
+            for item in admissions:
+                on_archive_admission(stage, completion, item)
         counts["evaluated_skeletons"] += 1
         if track_ms:
             if removed_cert is not None:
@@ -1388,9 +1408,9 @@ def search_spatial(
             pending = attempt
             finish_proposal(attempt, trace)
 
-    reached_cutoff = False
+    reached_cutoff = pre_terminal
     try:
-        if not post_pass1:
+        if not (post_pass1 or pre_terminal):
             check()
         domain = SpatialDomain(problem)
         engine = BatchEngine(problem)
@@ -1428,7 +1448,7 @@ def search_spatial(
                             seed_os(member.ms, index)
                     finally:
                         seed_os_elapsed = elapsed() - seed_os_began
-        if members and not post_pass1:
+        if members and not (post_pass1 or pre_terminal):
             if upper_hooks is not None:
                 hook_start_draw = counts["proposal_draws"]
                 if upper_hooks.forced is not None or upper_hooks.prepared is not None:
@@ -1657,6 +1677,14 @@ def search_spatial(
         and initial_frame is not None
     ):
         return export_snapshot(prior_terminal)
+
+    if capture_pre_terminal:
+        if not reached_cutoff or stage != "search" or not members:
+            raise ValueError("Terminal fork requires a committed 95% spatial boundary")
+        stage = "pre-terminal"
+        return export_snapshot(None)
+    if pre_terminal and resume is not None and budget_seconds != resume.tail_deadline:
+        raise ValueError("Terminal forks must keep the original total deadline")
 
     terminal = prior_terminal if resume is not None else None
     tail_deadline = budget_seconds

@@ -13,6 +13,7 @@ from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.neural_timing.curve_union import Frame, local_front
+from geo_llm_scheduler.neural_timing.terminal_sources import frontier_owners
 from geo_llm_scheduler.operators.base import Proposal
 from geo_llm_scheduler.operators.packing_proxy import PackingBillProxy
 from geo_llm_scheduler.scheduling.resources import ResourceView
@@ -99,9 +100,16 @@ def _shortlist(
     return direct + _diverse(available, rank, 4, {r[0] for r in direct})
 
 
-def _starts(archive: Archive) -> list[tuple[str, Candidate]]:
+def _starts(
+    archive: Archive, *, dedup_terminal_sources: bool = False
+) -> list[tuple[str, Candidate]]:
     owners: dict[tuple[float, float], Candidate] = {}
-    for point in archive.members:
+    representatives = (
+        tuple(archive.members[i] for i in frontier_owners(archive.members))
+        if dedup_terminal_sources
+        else archive.members
+    )
+    for point in representatives:
         owners.setdefault(point.evaluation.objectives, point)
     front = local_front(tuple(owners))
     if not front:
@@ -156,6 +164,7 @@ def append_a7_pass2(
     check_timing: CheckTiming,
     *,
     chained_a7_seconds: float | None = None,
+    dedup_terminal_sources: bool = False,
 ) -> Archive:
     """Extend the Pass 1 audit and archive with budgeted A7 chain transactions."""
     if not math.isfinite(share) or not 0 <= share <= 1:
@@ -207,16 +216,25 @@ def append_a7_pass2(
 
     seen: set[tuple[str, tuple[int, ...], tuple[float, ...]]] = set()
     tariff_end = min(r.tariffs[-1].end for r in problem.regions)
-    sources = _starts(archive) if entered else []
+    sources = _starts(archive, dedup_terminal_sources=dedup_terminal_sources) if entered else []
+    empty_physical: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
     for chain_id, (mode, incumbent) in enumerate(sources):
-        if chained_a7_seconds is not None and chain_id < len(sources) - 1:
-            chain_deadline = min(deadline, elapsed() + (deadline - began) / 2)
+        if (chained_a7_seconds is not None or dedup_terminal_sources) and chain_id < len(
+            sources
+        ) - 1:
+            root_share = 1.0 / 3.0 if dedup_terminal_sources else 0.50
+            chain_deadline = min(deadline, elapsed() + (deadline - began) * root_share)
         else:
             chain_deadline = deadline
         chain_exact = 0
         for step in range(LIMIT_STEPS):
             current = mode, incumbent.genotype.ms, incumbent.schedule.starts
-            if current in seen or chain_exact >= LIMIT_EXACT or not room_for("packing"):
+            if (
+                current in seen
+                or current[1:] in empty_physical
+                or chain_exact >= LIMIT_EXACT
+                or not room_for("packing")
+            ):
                 break
             seen.add(current)
             started = elapsed()
@@ -255,6 +273,8 @@ def append_a7_pass2(
             counts["tariff_outside"] += len(moves) - len(legal)
             finished = timing("packing", started)
             call["proposal_finished_s"] = call["finished_s"] = finished
+            if not legal and dedup_terminal_sources:
+                empty_physical.add(current[1:])
             if not legal or not room_for("proxy"):
                 break
             mark = elapsed()

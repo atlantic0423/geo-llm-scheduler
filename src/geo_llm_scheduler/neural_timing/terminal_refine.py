@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import math
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from random import Random
 from typing import Any
@@ -15,8 +15,10 @@ from geo_llm_scheduler.config import Config
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.lsv2.polish import FastRightShiftPolish
+from geo_llm_scheduler.lsv2.polish_selection import PhysicalKey, physical_key
 from geo_llm_scheduler.neural_timing.curve_union import Frame, local_front
 from geo_llm_scheduler.neural_timing.terminal_a7 import append_a7_pass2
+from geo_llm_scheduler.neural_timing.terminal_sources import prioritized_frontier
 from geo_llm_scheduler.operators.active_pack import ActivePack
 from geo_llm_scheduler.operators.base import Proposal
 from geo_llm_scheduler.operators.peak_coalition import PeakCoalition
@@ -105,6 +107,9 @@ def refine_archive(
     chained_a7_seconds: float | None = None,
     pass1_checkpoint: float | None = None,
     pass1_resume: Pass1Cursor | None = None,
+    dedup_terminal_sources: bool = False,
+    chained_scan: bool = False,
+    done_physical_keys: set[PhysicalKey] | None = None,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Spend the remaining common wall budget on exact terminal archive admission.
 
@@ -119,9 +124,17 @@ def refine_archive(
         pass1_cutoff = started + max(0.0, cutoff_s - started) * pass1_budget_share
     else:
         pass1_cutoff = cutoff_s
+    if chained_scan and not dedup_terminal_sources:
+        raise ValueError("Chained scan requires objective deduplication")
+    if dedup_terminal_sources and (pass1_resume is not None or pass1_checkpoint is not None):
+        raise ValueError("Deduplicated refinement uses a pre-terminal fork")
     if pass1_resume is None:
         sources = tuple(archive.members)
-        order = terminal_source_order(sources)
+        order = (
+            prioritized_frontier(sources, tight=chained_scan)
+            if dedup_terminal_sources
+            else terminal_source_order(sources)
+        )
         first_call = 0
     else:
         sources = pass1_resume.sources
@@ -134,13 +147,48 @@ def refine_archive(
     stop = "sources_exhausted"
     next_call = first_call
 
-    for rank, index in enumerate(order):
+    done = done_physical_keys if done_physical_keys is not None else set()
+    done_objectives = {c.evaluation.objectives for c in sources if done and physical_key(c) in done}
+    visits_count = 0
+    tariff_end = min(r.tariffs[-1].end for r in problem.regions) if dedup_terminal_sources else None
+    late_proposal = late_exact = 0.0
+
+    def visits() -> Iterator[tuple[int, int, Candidate]]:
+        if not chained_scan:
+            for rank, index in enumerate(order):
+                yield rank, index, sources[index]
+            return
+        cached_insertions = -1
+        candidates: Iterator[Candidate] = iter(())
+        i = 0
+        while elapsed() < pass1_cutoff:
+            if archive.insertions != cached_insertions:
+                cached_insertions = archive.insertions
+                current = tuple(archive.members)
+                candidates = (current[index] for index in prioritized_frontier(current, tight=True))
+            target = next(
+                (
+                    c
+                    for c in candidates
+                    if physical_key(c) not in done
+                    and c.evaluation.objectives not in done_objectives
+                ),
+                None,
+            )
+            if target is None:
+                return
+            yield i, i, target
+            i += 1
+
+    for rank, index, incumbent in visits():
         if (rank + 1) * len(_OPERATORS) <= first_call:
             continue
         if elapsed() >= pass1_cutoff:
             stop = "deadline"
             break
-        incumbent = sources[index]
+        key = physical_key(incumbent) if dedup_terminal_sources else None
+        if key is not None and key in done:
+            continue
         if deferred_sources and not incumbent.schedule.resource_wait:
             incumbent = replace(
                 incumbent,
@@ -160,8 +208,17 @@ def refine_archive(
             if call_start >= pass1_cutoff:
                 stop = "deadline"
                 break
+            if dedup_terminal_sources and call_start + 1.25 * late_proposal + 0.005 >= pass1_cutoff:
+                stop = "dispatch_guard"
+                break
+            if key is not None and key not in done:
+                done.add(key)
+                done_objectives.add(incumbent.evaluation.objectives)
+                visits_count += 1
             batch = propose(problem, incumbent, _CANDIDATES_PER_CALL, _CONFIG, rng)
             proposed = elapsed()
+            if dedup_terminal_sources:
+                late_proposal = max(late_proposal, proposed - call_start)
             call: dict[str, Any] = {
                 "source": index,
                 "operator": name,
@@ -173,6 +230,13 @@ def refine_archive(
                 "instrumentation": batch.instrumentation,
                 "candidates": [],
             }
+            if dedup_terminal_sources:
+                call.update(
+                    phase="pass1",
+                    source_ms=incumbent.genotype.ms,
+                    source_os=incumbent.genotype.os,
+                    source_starts=incumbent.schedule.starts,
+                )
             calls.append(call)
             counts["calls"] += 1
             counts["construction_attempts"] += batch.attempts
@@ -190,7 +254,16 @@ def refine_archive(
                     call["cutoff"] = "before_exact"
                     stop = "deadline"
                     break
+                if (
+                    dedup_terminal_sources
+                    and exact_start + 1.25 * late_exact + 0.005 >= pass1_cutoff
+                ):
+                    stop = "dispatch_guard"
+                    break
                 schedule = _check_timing(incumbent, proposal)
+                if tariff_end is not None and schedule.horizon(problem) > tariff_end:
+                    counts["tariff_outside_pass1"] += 1
+                    continue
                 exact = evaluate(problem, proposal.genotype, schedule)
                 exact_finished = elapsed()
                 row: dict[str, Any] = {
@@ -231,6 +304,8 @@ def refine_archive(
                     )
                     front = local_front([c.evaluation.objectives for c in staged.members])
                 completed = elapsed()
+                if dedup_terminal_sources:
+                    late_exact = max(late_exact, completed - exact_start)
                 if completed >= pass1_cutoff:
                     row["outcome"] = "deadline"
                     call["cutoff"] = "admission"
@@ -251,9 +326,9 @@ def refine_archive(
                         }
                     )
             call["finished_s"] = elapsed()
-            if stop == "deadline":
+            if stop in ("deadline", "dispatch_guard"):
                 break
-        if stop in ("deadline", "checkpoint"):
+        if stop in ("deadline", "checkpoint", "dispatch_guard"):
             break
 
     audit = {
@@ -267,6 +342,16 @@ def refine_archive(
     }
     if pass1_budget_share != 1:
         audit["pass1_cutoff_s"] = pass1_cutoff
+    if dedup_terminal_sources:
+        audit.update(
+            dedup_sources=True,
+            chained_scan=chained_scan,
+            source_members=len(sources),
+            frontier_sources=len(order),
+            source_visits=visits_count,
+            pass1_finished_s=audit["finished_s"],
+        )
+
     if stop == "checkpoint":
         audit["_pass1_cursor"] = Pass1Cursor(sources, order, next_call, rng.getstate())
     elif chained_a7 or chained_a7_seconds is not None:
@@ -280,6 +365,7 @@ def refine_archive(
             updates,
             _check_timing,
             chained_a7_seconds=chained_a7_seconds,
+            dedup_terminal_sources=dedup_terminal_sources,
         )
     return archive, audit, updates
 

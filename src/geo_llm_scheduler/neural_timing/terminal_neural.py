@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import random
 from collections.abc import Callable
 from dataclasses import replace
@@ -14,6 +15,7 @@ from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
 from geo_llm_scheduler.neural_timing.curve_union import local_front
 from geo_llm_scheduler.neural_timing.terminal_refine import refine_archive, terminal_source_order
+from geo_llm_scheduler.neural_timing.terminal_sources import prioritized_frontier
 from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL, close
 
@@ -48,10 +50,19 @@ def neural_terminal(
     pass1_fork_reserve_s: float | None = None,
     chained_a7: bool = False,
     chained_a7_budget_share: float = 0.50,
+    dedup_terminal_sources: bool = False,
+    t1_budget_share: float = 1.0 / 3.0,
+    chained_scan: bool = False,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
-    """Give T1 half the remaining wall budget, then refine until the deadline."""
+    """Expand timing witnesses and refine, optionally using a deduplicated handoff."""
     started = elapsed()
     expansion_cutoff = cutoff_s - max(0.0, cutoff_s - started) * 0.5
+    if dedup_terminal_sources:
+        if not math.isfinite(t1_budget_share) or not 0 < t1_budget_share <= 0.5:
+            raise ValueError("Deduplicated T1 requires a budget share in (0, 0.5]")
+        if pass1_fork_reserve_s is not None:
+            raise ValueError("Deduplicated T1 uses a pre-terminal fork")
+        expansion_cutoff = started + max(0.0, cutoff_s - started) * t1_budget_share
     # At this experimental boundary, reserve enough tail for Pass 2 and reclaim.
     if pass1_fork_reserve_s is not None:
         expansion_cutoff = min(expansion_cutoff, cutoff_s - pass1_fork_reserve_s - 0.65)
@@ -59,22 +70,41 @@ def neural_terminal(
     engine = BatchEngine(problem)
     prepared = elapsed()
     snapshots = tuple(archive.members)
-    order = dict.fromkeys(snapshots[i].genotype.ms for i in terminal_source_order(snapshots))
+    indices = (
+        prioritized_frontier(snapshots)
+        if dedup_terminal_sources
+        else terminal_source_order(snapshots)
+    )
+    order = dict.fromkeys(snapshots[i].genotype.ms for i in indices)
     expansion: list[dict[str, Any]] = []
     history: list[dict[str, Any]] = []
     exact_count = 0
     max_native_error = 0.0
+    expansion_batches = 0
+    batch_max = 0.0
+    exact_max = 0.0
     for ms in order:
         if elapsed() >= expansion_cutoff:
             break
+        if dedup_terminal_sources:
+            batch_start = elapsed()
+            if batch_start + 1.25 * batch_max + 0.005 >= expansion_cutoff:
+                break
         group = engine.extract_est_features(ms)
         if group.fastest is None:
             raise AssertionError("A frozen feasible MS lost its EST witness")
         batch = expander(engine, group)
+        if dedup_terminal_sources:
+            batch_max = max(batch_max, elapsed() - batch_start)
+            expansion_batches += 1
         assert len(batch["feasible"]) == 20 and batch["feasible"].all()
         for slot, starts in enumerate(batch["starts"]):
             if elapsed() >= expansion_cutoff:
                 break
+            if dedup_terminal_sources:
+                exact_start = elapsed()
+                if exact_start + 1.25 * exact_max + 0.005 >= expansion_cutoff:
+                    break
             schedule = Schedule(tuple(map(float, starts)))
             score = evaluate(problem, group.genotype, schedule)
             if not score.feasible:
@@ -108,6 +138,8 @@ def neural_terminal(
                 staged.members[staged.members.index(cand)] = replace(cand, schedule=repaired)
                 objectives = local_front([c.evaluation.objectives for c in staged.members])
             committed = elapsed()
+            if dedup_terminal_sources:
+                exact_max = max(exact_max, committed - exact_start)
             if committed >= expansion_cutoff:
                 break
             archive = staged
@@ -129,6 +161,10 @@ def neural_terminal(
         if chained_a7
         else {}
     )
+    if dedup_terminal_sources or chained_scan:
+        chain_options.update(
+            dedup_terminal_sources=dedup_terminal_sources, chained_scan=chained_scan
+        )
     checkpoint = None
     if pass1_fork_reserve_s is not None:
         pass1_start = elapsed()
@@ -176,6 +212,17 @@ def neural_terminal(
             "exact": exact_count,
             "expansion_exact": checks_before_polish,
             "native_max_abs_error": max_native_error,
+            **(
+                dict(
+                    t1_budget_share=t1_budget_share,
+                    input_archive_members=len(snapshots),
+                    t1_frontier_sources=len(indices),
+                    t1_planned_ms=len(order),
+                    t1_native_batches=expansion_batches,
+                )
+                if dedup_terminal_sources
+                else {}
+            ),
         },
         history,
     )
