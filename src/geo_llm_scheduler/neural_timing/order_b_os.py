@@ -115,7 +115,13 @@ class OrderAudit:
         g = Genotype(ms, tuple(o // 2 for o in witness.order))
         sched = decode(engine.problem, g)
         self.replay += 1
-        if sched.starts != row.starts or (witness.starts and sched.starts != witness.starts):
+        start_bits = np.asarray(sched.starts, dtype=np.float64).view(np.uint64)
+        for expected_starts in (row.starts, witness.starts):
+            if expected_starts and not np.array_equal(
+                start_bits, np.asarray(expected_starts, dtype=np.float64).view(np.uint64)
+            ):
+                raise AssertionError("OS does not reproduce native starts bit for bit")
+        if not row.starts:
             raise AssertionError("OS does not reproduce native starts")
         true = evaluate(engine.problem, g, sched)
         self.exact += 1
@@ -340,7 +346,9 @@ def _seeds(rows: Sequence[Witness], cap: float) -> list[Witness]:
     return starters
 
 
-def _neighbor(order: Order, ms: MS, positions: list[int], rng: random.Random) -> Order | None:
+def _neighbor(
+    order: Order, ms: MS, positions: list[int], rng: random.Random
+) -> tuple[Order, str] | None:
     n = len(order)
     mode = rng.randrange(3)
     i = rng.randrange(n)
@@ -353,7 +361,7 @@ def _neighbor(order: Order, ms: MS, positions: list[int], rng: random.Random) ->
             return None
         j = rng.randint(lo, hi)
         row.insert(j, row.pop(i))
-        return tuple(row)
+        return tuple(row), "insert"
     size = 1
     if mode == 1:
         other_indices = [j for j, val in enumerate(order) if j != i and ms[val] == ms[op]]
@@ -373,7 +381,7 @@ def _neighbor(order: Order, ms: MS, positions: list[int], rng: random.Random) ->
         pos[val] = j
     if any(pos[o & ~1] >= pos[(o & ~1) + 1] for o in moved):
         return None
-    return tuple(row)
+    return tuple(row), ("swap_same_machine" if mode == 1 else f"move_block_{size}")
 
 
 @dataclass(frozen=True)
@@ -396,6 +404,18 @@ class SearchResult:
     status: str
 
 
+@dataclass(frozen=True)
+class OrderImprovement:
+    """Trace an accepted hard-cap incumbent to its single sampled edit and parent."""
+
+    step: int
+    lane: str
+    edit: str
+    parent: Witness
+    previous: Witness | None
+    winner: Witness
+
+
 def explore(
     engine: OrderEngine,
     ms: MS,
@@ -407,6 +427,8 @@ def explore(
     early: int = EARLY,
     full: int = FULL,
     on_best: Callable[[Witness], None] | None = None,
+    on_improvement: Callable[[OrderImprovement], None] | None = None,
+    on_scored: Callable[[int], None] | None = None,
     extra_prefixes: tuple[int, ...] = (),
     on_prefix: Callable[[int, int, Witness | None, str], None] | None = None,
     stop: Callable[[], bool] | None = None,
@@ -473,18 +495,22 @@ def explore(
         for i, o in enumerate(current.order):
             positions[o] = i
         batch: list[Order] = []
+        edits: list[str] = []
         for _ in range(256):
             if stop is not None and stop():
                 break
             attempted += 1
-            candidate = _neighbor(current.order, ms, positions, rng)
-            if candidate is None:
+            proposal = _neighbor(current.order, ms, positions, rng)
+            if proposal is None:
                 continue
+            candidate, edit = proposal
             if candidate in visited:
                 duplicates += 1
                 continue
             visited.add(candidate)
             batch.append(candidate)
+            if on_improvement is not None:
+                edits.append(edit)
             if len(batch) == min(32, full - n):
                 break
         if not batch:
@@ -495,9 +521,12 @@ def explore(
             continue
         scored = []
         cuts = [0, *(c - n for c in ordered_checkpoints if n < c < n + len(batch)), len(batch)]
-        chunks = (batch[left:right] for left, right in zip(cuts, cuts[1:]))
-        for chunk in chunks:
+        batch_start = n
+        for left, right in zip(cuts, cuts[1:]):
+            chunk = batch[left:right]
             result = engine.score(ms, chunk)
+            if on_scored is not None:
+                on_scored(n + len(chunk))
             for order, row in zip(chunk, result, strict=True):
                 digest.update(np.asarray(order, dtype="<i4").tobytes())
                 n += 1
@@ -509,9 +538,21 @@ def explore(
                     if feasible(row, band) and (best_band is None or row.key < best_band.key):
                         best_band = row
                     if feasible(row, cap) and (hard is None or row.key < hard.key):
+                        previous = hard
                         hard = row
                         if on_best is not None:
                             on_best(row)
+                        if on_improvement is not None:
+                            on_improvement(
+                                OrderImprovement(
+                                    n,
+                                    "B" if lane_b else "A",
+                                    edits[n - batch_start - 1],
+                                    current,
+                                    previous,
+                                    row,
+                                )
+                            )
                 if n == early:
                     snapshot = n, hard, digest.hexdigest()
                 if on_prefix is not None and n in checkpoints:
