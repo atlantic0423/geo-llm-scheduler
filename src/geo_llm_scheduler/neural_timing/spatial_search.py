@@ -8,7 +8,7 @@ import json
 import math
 import random
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence, Set
 from dataclasses import asdict, dataclass, replace
 from struct import Struct
 from time import perf_counter
@@ -30,6 +30,12 @@ from geo_llm_scheduler.neural_timing.curve_union import (
 from geo_llm_scheduler.neural_timing.data import derive
 from geo_llm_scheduler.neural_timing.pools import MS
 from geo_llm_scheduler.neural_timing.rule_curve import rule_curve
+from geo_llm_scheduler.neural_timing.second_est import (
+    SecondEST,
+    SecondESTMode,
+    SecondESTScreen,
+    admit_second_est,
+)
 from geo_llm_scheduler.neural_timing.space_policy import (
     MacroSelector,
     RegionTransfer,
@@ -77,6 +83,21 @@ class ActorCheckpoint:
     members: tuple[SkeletonCurve, ...]
     seen_count: int
     stagnant_ms: int
+
+
+@dataclass(frozen=True)
+class OrderABoundary:
+    """Committed pre-draw state for an opt-in deterministic mode switch."""
+
+    archive: Sequence[Candidate]
+    front: Sequence[Point]
+    members: tuple[SkeletonCurve, ...]
+    seen: Set[MS | bytes]
+    frame: Frame
+    draws: int
+
+
+OrderABoundaryHook = Callable[[OrderABoundary, random.Random, random.Random], SecondESTMode]
 
 
 class _Deadline(TimeoutError):
@@ -175,6 +196,9 @@ def search_spatial(
     selective_os: bool = False,
     single_os: bool = False,
     os_library: bool = True,
+    second_est_mode: SecondESTMode = "off",
+    second_est_screen: SecondESTScreen | None = None,
+    order_a_boundary: OrderABoundaryHook | None = None,
     certified_by_ms: dict[MS, ParentCertificate] | None = None,
     actor_checkpoint: tuple[int, Callable[[ActorCheckpoint], None]] | None = None,
     on_proposal: Callable[[dict[str, Any], list[Point]], None] | None = None,
@@ -209,6 +233,8 @@ def search_spatial(
     Single OS adds an exact-certified phase-first witness, optionally only to the archive.
     An optional empty certificate map is populated only for live parent skeletons.\n    An actor checkpoint observes a single specified proposal boundary.
     Upper-v2 hooks opt into block-head decisions and a typed spatial snapshot.
+    Second EST reuses an exported witness, with independent archive and owner-library admission.
+    Order A may switch future admissions at a clean, committed pre-draw boundary.
     Capture mode pauses before terminal work. Resume uses the saved logical clock.
     """
     controller = None if upper_hooks is None else upper_hooks.controller
@@ -291,6 +317,21 @@ def search_spatial(
         not est_only or extra_os or selective_os or native_prescreen or terminal_fork
     ):
         raise ValueError("Single OS requires the independent exact EST research path")
+    if second_est_mode not in ("off", "archive", "tight_lib", "lib"):
+        raise ValueError("Unknown second EST mode")
+    order_a = second_est_mode != "off" or order_a_boundary is not None
+    if (order_a or second_est_screen is not None) and (
+        not est_only
+        or not optimize_est
+        or single_os
+        or extra_os
+        or selective_os
+        or native_prescreen
+        or terminal_polish
+        or terminal_fork
+        or upper_hooks is not None
+    ):
+        raise ValueError("Order A requires the independent optimized EST path")
     if not os_library and not single_os:
         raise ValueError("Archive-only single OS requires single_os")
     if actor_checkpoint is not None and (spatial_proposer is None or actor_checkpoint[0] < 0):
@@ -341,6 +382,8 @@ def search_spatial(
     history: list[dict[str, Any]] = []
     record_front = history.append if on_front_change is None else on_front_change
     seed_rows: list[dict[str, Any]] = []
+    seed_second: dict[MS, SecondEST] = {}
+    active_second_mode = second_est_mode
     proposal_rows: list[dict[str, Any]] = []
     k4_events: list[dict[str, Any]] = []
     k4_weights = FLOW_WEIGHTS[list(K4_SLOTS)] if selective_k4 else None
@@ -753,6 +796,28 @@ def search_spatial(
                         )
                 attempted[label] += 1
                 inserted[label] += int(staged.consider(replace(candidate, origin=label)))
+        use_second = active_second_mode != "off"
+        row2 = SecondEST.extract(group) if use_second else None
+        first_est = points[0] if order_a else None
+        if row2 is not None and move is not None:
+            second_label = f"est2:{row2.origin}"
+            liberal = active_second_mode in ("tight_lib", "lib")
+            threshold = (
+                1.15 * min(c.evaluation.flow for c in staged.members)
+                if active_second_mode == "tight_lib"
+                else math.inf
+            )
+            second, eligible, kept = admit_second_est(
+                row2, engine, staged, counts, second_est_screen, library=liberal
+            )
+            attempted[second_label] += 1
+            inserted[second_label] += int(kept)
+            if second is not None and eligible and liberal and second.evaluation.flow <= threshold:
+                assert first_est is not None
+                point = second.evaluation.objectives
+                origins[first_est] = "est"
+                origins[point] = "both" if point == first_est else "est2"
+                points.append(point)
         check()
         if trace is not None and traced_observation:
             trace["reward_library_points"] = len(members) + 1
@@ -762,7 +827,7 @@ def search_spatial(
         curve_points = local_front(points)
         child: SkeletonCurve = (
             CertifiedSkeletonCurve(ms, curve_points, tuple((p, origins[p]) for p in curve_points))
-            if single_os
+            if single_os or origins
             else SkeletonCurve(ms, curve_points)
         )
         old_frame = frame
@@ -810,7 +875,11 @@ def search_spatial(
         if trace is not None:
             trace["exact"] = exact_index()
             trace["elapsed_s"] = completion
-            trace["est_objectives"] = points[0] if extra_os or single_os else child.points[0]
+            trace["est_objectives"] = (
+                points[0] if extra_os or single_os or order_a else child.points[0]
+            )
+            if order_a and move is not None:
+                trace["order_a_child_ms"] = ms
             if extra_os or selective_os or single_os:
                 trace["curve_points"] = child.points
                 trace["os_ssgs_insertions"] = sum(
@@ -855,6 +924,8 @@ def search_spatial(
             counts[f"archive_attempts_{label}"] += attempted[label]
             counts[f"archive_insertions_{label}"] += inserted[label]
         if move is None:
+            if row2 is not None:
+                seed_second[ms] = row2
             initial[source] += 1
             seed_rows.append(
                 {
@@ -895,6 +966,70 @@ def search_spatial(
             upper_hooks.on_certified(tuple(physical.values()))
         heartbeat()
         return retained, _digest(removed)
+
+    def seed_est2(index: int, row: SecondEST) -> None:
+        nonlocal archive, archive_front, members, frame
+        assert frame is not None
+        check()
+        staged = copy.copy(archive)
+        staged.members = list(archive.members)
+        liberal = active_second_mode in ("tight_lib", "lib")
+        threshold = (
+            1.15 * min(c.evaluation.flow for c in staged.members)
+            if active_second_mode == "tight_lib"
+            else math.inf
+        )
+        candidate, eligible, inserted = admit_second_est(
+            row, engine, staged, counts, second_est_screen, library=liberal
+        )
+        next_members, next_frame = members, frame
+        label = f"est2:{row.origin}"
+        if (
+            candidate is not None
+            and eligible
+            and liberal
+            and candidate.evaluation.flow <= threshold
+        ):
+            previous = members[index]
+            point = candidate.evaluation.objectives
+            origins = {p: "est" for p in previous.points}
+            origins[point] = "both" if point in origins else "est2"
+            frontier = local_front((*previous.points, point))
+            curve = CertifiedSkeletonCurve(
+                previous.ms, frontier, tuple((p, origins[p]) for p in frontier)
+            )
+            next_members = (*members[:index], curve, *members[index + 1 :])
+            next_frame = frame.cover(frontier)
+        if inserted and not defer_archive_diagnostics:
+            for i, member in enumerate(staged.members):
+                if not member.schedule.resource_wait:
+                    check()
+                    staged.members[i] = replace(
+                        member,
+                        schedule=refresh_diagnostics(problem, member.genotype, member.schedule),
+                    )
+                    counts["archive_diagnostics_checks"] += 1
+        shape = _objectives(staged) if inserted else archive_front
+        completion = elapsed()
+        if completion >= spatial_cutoff:
+            raise _Deadline
+        archive, members, frame = staged, next_members, next_frame
+        counts["committed_slots"] += 1
+        counts[f"archive_attempts_{label}"] += 1
+        counts[f"archive_insertions_{label}"] += int(inserted)
+        counts["seed_est2_committed"] += 1
+        if shape != archive_front:
+            archive_front = shape
+            counts["stagnant_ms"] = 0
+            record_front(
+                {
+                    "elapsed_s": completion,
+                    "front": shape,
+                    "archive_attempts": archive.attempts,
+                    "exact": exact_index(),
+                    "phase": "seed-est2",
+                }
+            )
 
     def seed_os(ms: MS, index: int) -> None:
         nonlocal archive, archive_front, members, frame
@@ -1042,7 +1177,7 @@ def search_spatial(
         pending = None
 
     def spatial_loop() -> None:
-        nonlocal stopped, pending
+        nonlocal stopped, pending, active_second_mode
         while True:
             check()
             if pending is not None:
@@ -1055,6 +1190,20 @@ def search_spatial(
                 if exact_index() >= spatial_exact_limit:
                     stopped = "exact_limit"
                     break
+            if order_a_boundary is not None:
+                assert frame is not None
+                active_second_mode = order_a_boundary(
+                    OrderABoundary(
+                        archive.members,
+                        archive_front,
+                        members,
+                        seen,
+                        frame,
+                        counts["proposal_draws"],
+                    ),
+                    proposal_rng,
+                    macro_rng,
+                )
             proposal = None
             state = None
             if upper_hooks is not None and upper_hooks.on_boundary is not None:
@@ -1096,6 +1245,8 @@ def search_spatial(
             counts["proposal_draws"] += 1
             if track_ms and proposal is not None:
                 counts["os_parent_selections"] += int(proposal.parent_point_origin == "os")
+            if order_a_boundary is not None and proposal is not None:
+                counts["est2_parent_selections"] += int(proposal.parent_point_origin == "est2")
             for op in empty:
                 ops[op]["empty"] += 1
             trace: dict[str, Any] = {
@@ -1145,7 +1296,11 @@ def search_spatial(
                     on_proposal(trace, archive_front)
                 if upper_hooks is not None:
                     observe_draw(trace)
-                if family_name == "micro" and (len(members) == 1 or not domain.active):
+                if (
+                    family_name == "micro"
+                    and (proposal is None or not proposal.descent)
+                    and (len(members) == 1 or not domain.active)
+                ):
                     stopped = "no_moves"
                     break
                 heartbeat()
@@ -1207,6 +1362,12 @@ def search_spatial(
                 if controller is not None:
                     controller.initialize(problem, seed, members, exact_index())
                 stage = "search"
+                if seed_second:
+                    for index, member in enumerate(members):
+                        second_seed = seed_second.get(member.ms)
+                        if second_seed is not None:
+                            seed_est2(index, second_seed)
+                    seed_second.clear()
                 if single_os:
                     seed_os_began = elapsed()
                     try:

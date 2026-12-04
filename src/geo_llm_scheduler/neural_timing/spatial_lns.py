@@ -73,6 +73,9 @@ class LateOperators:
         self.rng = rng
         self.counts: Counter[str] = Counter()
         self._domain: SpatialDomain | None = None
+        self._front_members: Sequence[SkeletonCurve] | None = None
+        self._front_owners: tuple[MS, ...] = ()
+        self.last_recombine_branch = ""
 
     def _prepare(self, domain: SpatialDomain) -> None:
         if domain is self._domain:
@@ -98,18 +101,23 @@ class LateOperators:
         if len(peers) == 2:
             left, right = (members[i].ms for i in peers)
             for first, other in ((left, right), (right, left)):
-                if a == first and self._different(a, other) >= 2:
+                if a == first and self._different_enough(a, other):
                     return [other]
-        front = set(local_front([p for curve in members for p in curve.points]))
-        return [
-            c.ms
-            for c in members
-            if self._different(a, c.ms) >= 2 and any(p in front for p in c.points)
-        ]
+        if not isinstance(members, tuple) or members is not self._front_members:
+            front = set(local_front([p for curve in members for p in curve.points]))
+            self._front_owners = tuple(c.ms for c in members if any(p in front for p in c.points))
+            self._front_members = members if isinstance(members, tuple) else None
+        return [ms for ms in self._front_owners if self._different_enough(a, ms)]
 
     @staticmethod
-    def _different(a: MS, b: MS) -> int:
-        return sum((a[i] != b[i] or a[i + 1] != b[i + 1]) for i in range(0, len(a), 2))
+    def _different_enough(a: MS, b: MS) -> bool:
+        found = 0
+        for i in range(0, len(a), 2):
+            if a[i] != b[i] or a[i + 1] != b[i + 1]:
+                found += 1
+                if found == 2:
+                    return True
+        return False
 
     @staticmethod
     def _region_jobs(domain: SpatialDomain, ms: MS) -> dict[int, list[int]]:
@@ -230,15 +238,19 @@ class LateOperators:
         members: Sequence[SkeletonCurve],
         parent: SkeletonCurve,
         peers: tuple[int, ...],
+        partners: Sequence[MS] | None = None,
     ) -> tuple[dict[int, Pair], MS | None]:
-        partners = self._partners(members, parent, peers)
+        self.last_recombine_branch = ""
+        if partners is None:
+            partners = self._partners(members, parent, peers)
         if not partners:
             self.counts["recombine_no_partner"] += 1
             return {}, None
         a = parent.ms
         b = self.rng.choice(partners)
-        diff = [j for j in domain.active if a[2 * j : 2 * j + 2] != b[2 * j : 2 * j + 2]]
+        diff = [j for j in domain.active if a[2 * j] != b[2 * j] or a[2 * j + 1] != b[2 * j + 1]]
         if self.rng.randrange(2) == 0:
+            self.last_recombine_branch = "fraction"
             fraction = self.rng.choice((0.25, 0.5, 0.75))
             if self.rng.randrange(2) == 0:
                 score = {j: domain.work[j] for j in diff}
@@ -247,31 +259,48 @@ class LateOperators:
             diff.sort(key=lambda j: (-score[j], self.rng.random()))
             n = min(len(diff) - 1, max(1, round(fraction * len(diff))))
             return {j: (b[2 * j], b[2 * j + 1]) for j in diff[:n]}, b
+        self.last_recombine_branch = "region"
         region = self.rng.choice(sorted({domain.regions[b[2 * j]] for j in diff}))
         draft = list(a)
         for j in diff:
             if domain.regions[b[2 * j]] == region:
                 draft[2 * j : 2 * j + 2] = b[2 * j : 2 * j + 2]
-        c, v = self._loads(tuple(draft))
+        ops_by_machine: list[list[int]] = [[] for _ in self.inverse_vram]
+        c = [0.0] * len(ops_by_machine)
+        v = c.copy()
+        for o, m in enumerate(draft):
+            ops_by_machine[m].append(o)
+            c[m] += self.compute[o]
+            v[m] += self.memory[o] * self.inverse_vram[m]
         stressed = set(sorted(range(len(c)), key=lambda m: (-max(c[m], v[m]), m))[:2])
         selected = sorted(
-            (j for j in domain.active if stressed.intersection(draft[2 * j : 2 * j + 2])),
+            (j for j in domain.active if draft[2 * j] in stressed or draft[2 * j + 1] in stressed),
             key=lambda j: (-domain.work[j], j),
         )[:2]
+        omit = set(selected)
+        affected = {draft[2 * j + phase] for j in selected for phase in (0, 1)}
+        # Re-sum affected machines in their original order to preserve floating ties.
+        for m in affected:
+            c[m] = v[m] = 0.0
+            for o in ops_by_machine[m]:
+                if o // 2 not in omit:
+                    c[m] += self.compute[o]
+                    v[m] += self.memory[o] * self.inverse_vram[m]
         repairs = self._repair(
             domain,
             tuple(draft),
             selected,
             0.0,
             {j: domain.groups[j][domain.regions[draft[2 * j]]] for j in selected},
-            *self._loads(tuple(draft), selected),
+            c,
+            v,
         )
         for j, route in repairs.items():
             draft[2 * j : 2 * j + 2] = route
         return {
             j: (draft[2 * j], draft[2 * j + 1])
             for j in domain.active
-            if draft[2 * j : 2 * j + 2] != list(a[2 * j : 2 * j + 2])
+            if draft[2 * j] != a[2 * j] or draft[2 * j + 1] != a[2 * j + 1]
         }, b
 
     def _peak(self, domain: SpatialDomain, cert: ParentCertificate) -> tuple[int, int] | None:
@@ -438,15 +467,17 @@ class LateOperators:
         members: Sequence[SkeletonCurve],
         parent: SkeletonCurve,
         peers: tuple[int, ...],
+        *,
+        partners: Sequence[MS] | None = None,
     ) -> SpatialProposal:
-        """Materialize one specified macro and report only actual job-route changes."""
+        """Materialize one macro, optionally reusing this draw's legal recombination partners."""
         self._prepare(domain)
         a = parent.ms
         cert = self.certificates.get(a)
         secondary = None
         self.counts[f"{kind}/attempts"] += 1
         if kind == "elite_gap_recombine":
-            moves, secondary = self._recombine(domain, members, parent, peers)
+            moves, secondary = self._recombine(domain, members, parent, peers, partners)
         elif kind == "surgical_lns":
             moves = self._surgical(domain, a, cert)
         elif kind == "directed_cross_swap":

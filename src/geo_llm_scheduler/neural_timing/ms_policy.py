@@ -384,6 +384,36 @@ class MSProposer:
             self.context[parent] = _routes(domain, parent, self.regions)
         return self.context[parent]
 
+    def _select_parent(
+        self, parent: SkeletonCurve, point: Point | None, members: Sequence[SkeletonCurve]
+    ) -> tuple[SkeletonCurve, Point | None]:
+        return parent, point
+
+    def _order_macro_menu(
+        self,
+        domain: SpatialDomain,
+        members: Sequence[SkeletonCurve],
+        parent: SkeletonCurve,
+        peers: tuple[int, ...],
+        context: Routes,
+        draws: int,
+        legacy: tuple[int, ...],
+    ) -> tuple[int, ...]:
+        return legacy
+
+    def _order_operator(self, kind: int, context: Routes) -> int:
+        return kind
+
+    def _order_macro(
+        self,
+        kind: int,
+        domain: SpatialDomain,
+        members: Sequence[SkeletonCurve],
+        parent: SkeletonCurve,
+        peers: tuple[int, ...],
+    ) -> SpatialProposal | None:
+        return None
+
     def __call__(
         self,
         domain: SpatialDomain,
@@ -401,6 +431,7 @@ class MSProposer:
         )
         parent = members[rng.randrange(len(members)) if first.value == 4 else indices[first.value]]
         point = self.geometry_points[first.value] if first.value < 4 else None
+        parent, point = self._select_parent(parent, point, members)
         origin = parent.source_for(point)
         context = self._context(domain, parent.ms)
         macro_open = sum(self.recent) < 20 and self.total_macro < (draws + 1) // 5
@@ -408,6 +439,9 @@ class MSProposer:
             k for k in range(MACRO, len(KINDS)) if macro_open and context.sources(k)
         )
         peers = (indices[2], indices[3]) if 2 in legal else ()
+        macro_eligible = self._order_macro_menu(
+            domain, members, parent, peers, context, draws, macro_eligible
+        )
         late = self.late_ops
         virtual = False
         eligible_late: tuple[str, ...] = ()
@@ -439,11 +473,15 @@ class MSProposer:
             for i in operators
         ]
         second = _sample(self.scores[1], operators, prior, exploring, rng)
-        kind = second.value
+        kind = self._order_operator(second.value, context)
         choices: tuple[Choice, ...] = (first, second)
         macro = kind >= MACRO
         self.recent.append(macro)
         self.total_macro += int(macro)
+        if macro:
+            custom = self._order_macro(kind, domain, members, parent, peers)
+            if custom is not None:
+                return replace(custom, parent_point_origin=origin)
         if late is not None and macro and (virtual or late.rng.random() < 0.5):
             if virtual:
                 late.counts["virtual_late_slot_draws"] += 1

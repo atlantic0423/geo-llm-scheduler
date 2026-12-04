@@ -26,6 +26,7 @@ class SpatialProposal:
     receivers: tuple[int, ...] = ()
     secondary_parent: MS | None = None
     parent_point_origin: str | None = None
+    descent: bool = False
 
 
 class SpatialProposer(Protocol):

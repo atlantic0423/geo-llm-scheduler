@@ -41,6 +41,7 @@ def de_best(population: list[Individual], rng: np.random.Generator) -> Array:
     )
     best = x[int(rng.choice(np.flatnonzero(~dominated)))]
     out = x.copy()
+    width: int = x.shape[1]
     for i in range(len(x)):
         scale = float(rng.choice([0.6, 0.8, 1.0]))
         cr = float(rng.choice([0.1, 0.2, 1.0]))
@@ -51,8 +52,8 @@ def de_best(population: list[Individual], rng: np.random.Generator) -> Array:
         trial = np.clip(
             x[first] + rng.random() * (best - x[first]) + scale * (x[second] - x[third]), 0, 1
         )
-        site = rng.random(x.shape[1]) < cr
-        site[int(rng.integers(x.shape[1]))] = True
+        site = rng.random(width) < cr
+        site[int(rng.integers(width))] = True
         out[i, site] = trial[site]
     return out
 
