@@ -137,6 +137,36 @@ def archived_rows(
     return result
 
 
+def breadth_coverage(terminal: dict[str, Any], frame: dict[str, Any], cap: float) -> dict[str, Any]:
+    """Summarize real source coverage of the chained scan and A7's root probes."""
+    polish = terminal["polish"]
+    calls = polish["calls"]
+    flow_ref = frame["ideal"][0] + frame["span"][0] * frame["reference"][0]
+    plan: dict[tuple[int, str, int], float] = {}
+    for call in calls:
+        if "source_round" in call:
+            plan[call["source_round"], call["phase"], call["source"]] = call["source_flow"]
+    primary = [f for (n, phase, _), f in plan.items() if n == 1 and phase == "pass1"]
+    first_full = list({source: f for (n, _, source), f in plan.items() if n == 1}.values())
+    return dict(
+        first_pass1_round_scan=len(primary),
+        first_round_with_resume_scan=len(first_full),
+        first_round_sources_planned=polish.get("frontier_sources"),
+        first_round_tight_sources=sum(f <= cap for f in first_full),
+        first_round_flow_range=[min(first_full), max(first_full)] if first_full else None,
+        pass1_reference_flow=flow_ref,
+        pass1_covered_in_frame=sum(f <= flow_ref for f in primary),
+        total_rounds=max((n for n, _, _ in plan), default=0),
+        a7_checked_roots=polish.get("pass2_checked_roots"),
+        a7_early_prune=polish.get("pass2_early_prune"),
+        a7_root_initial_moves=[
+            [c["chain_id"], c["raw_moves"]]
+            for c in calls
+            if c.get("phase") == "pass2" and c["step"] == 0
+        ],
+    )
+
+
 def timing(terminal: dict[str, Any], deadline: float) -> dict[str, Any]:
     """Account for setup, evaluated sources, phase times and unused wall clock."""
     audit = terminal["polish"]
@@ -260,8 +290,10 @@ def stage1_case(
     cap: float,
     *,
     smoke: bool,
+    arms: tuple[str, ...] = ARMS,
+    cover_breadth: bool = False,
 ) -> dict[str, Any]:
-    """Replay the four complete tails from one independently checked historical archive."""
+    """Replay the complete tails from one independently checked historical archive."""
     p, digest, _ = historical_prefix(name, problem)
     size = len(problem.jobs)
     budget = 1.5 if smoke else {50: 30.0, 100: 60.0, 200: 120.0}[size]
@@ -276,7 +308,7 @@ def stage1_case(
         arms={},
     )
     # Keep arm identity fixed and alternate order across instances.
-    arm_order = ARMS if CASES.index(name) % 2 == 0 else ARMS[::-1]
+    arm_order = arms if CASES.index(name) % 2 == 0 else arms[::-1]
     for arm in arm_order:
         print(f"  S1 {name} {arm}", flush=True)
         start = perf_counter()
@@ -301,6 +333,7 @@ def stage1_case(
         result["arms"][arm] = dict(
             **score(final, frame, cap),
             **readout,
+            **(dict(breadth=breadth_coverage(tail, frame, cap)) if cover_breadth else {}),
             input_archive_members=len(p.members),
             audit=checked,
             insertions={phase: sum(r["phase"] == phase for r in inserts) for phase in PHASES},
@@ -387,6 +420,7 @@ def stage2_pair(
     winner: str,
     *,
     smoke: bool,
+    cover_breadth: bool = False,
 ) -> dict[str, Any]:
     """Restore the same 95% archive, library, pending draw and RNG into both arms."""
     size = len(problem.jobs)
@@ -473,6 +507,7 @@ def stage2_pair(
         results[label] = dict(
             **score(final, frame, cap),
             **timing(terminal, budget),
+            **(dict(breadth=breadth_coverage(terminal, frame, cap)) if cover_breadth else {}),
             after_terminal=after,
             audit=checked,
             wall_return_s=out["elapsed_s"],

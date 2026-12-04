@@ -190,7 +190,10 @@ def refine_archive(
             if physical_key(c) in done:
                 record_target(c.evaluation.objectives, c.genotype.ms)
 
+    scan_round = 0
+
     def visits() -> Iterator[tuple[int, int, Candidate, Point, int]]:
+        nonlocal scan_round
         if not chained_scan:
             for rank, index in enumerate(order):
                 point, _, alternate = (
@@ -198,18 +201,26 @@ def refine_archive(
                 )
                 yield rank, index, sources[index], point, alternate
             return
-        cached_insertions = -1
-        current: tuple[Candidate, ...] = ()
-        candidates: Iterator[tuple[Point, int, int]] = iter(())
-        with_alternates = False
         i = visits_count
+        current = tuple(archive.members)
+        primaries = plan if not i and current == sources else pass1_sources(current, 0, tight=True)
+        alternatives: tuple[tuple[Point, int, int], ...] = ()
+        next_alternate = 1
         while True:
-            if archive.insertions != cached_insertions:
-                cached_insertions = archive.insertions
-                current = tuple(archive.members)
-                candidates = iter(pass1_sources(current, 0, tight=True))
-                with_alternates = False
-            for point, index, alternate in candidates:
+            before = archive.insertions
+            if primaries:
+                queue = primaries
+                primaries = ()
+            elif next_alternate <= pass1_alternatives:
+                if not alternatives:
+                    alternatives = pass1_sources(current, pass1_alternatives, tight=True)
+                queue = tuple(row for row in alternatives if row[2] == next_alternate)
+                next_alternate += 1
+            else:
+                return
+
+            scan_round += 1
+            for point, index, alternate in queue:
                 c = current[index]
                 visited = target_ms.get(bucket_for(point), ())
                 if (
@@ -218,14 +229,17 @@ def refine_archive(
                     and c.genotype.ms not in visited
                     and physical_key(c) not in done
                 ):
+                    if not alternate:
+                        next_alternate = 1
                     yield i, i, c, point, alternate
                     i += 1
-                    break
-            else:
-                if with_alternates or not pass1_alternatives:
-                    return
-                candidates = iter(pass1_sources(current, pass1_alternatives, tight=True))
-                with_alternates = True
+
+            if archive.insertions != before:
+                # Keep new admissions out of the current snapshot, including A7
+                # admissions made while the scanner is suspended inside this round.
+                current = tuple(archive.members)
+                primaries = pass1_sources(current, 0, tight=True)
+                alternatives = ()
 
     def scan(limit: float, phase: str) -> Generator[str, tuple[float, str], None]:
         nonlocal archive, late_proposal, late_exact, visits_count, next_call
@@ -291,6 +305,9 @@ def refine_archive(
                         source_os=incumbent.genotype.os,
                         source_starts=incumbent.schedule.starts,
                     )
+                    if chained_scan:
+                        call["source_round"] = scan_round
+                        call["source_flow"] = incumbent.evaluation.flow
                 calls.append(call)
                 counts["calls"] += 1
                 counts["construction_attempts"] += batch.attempts

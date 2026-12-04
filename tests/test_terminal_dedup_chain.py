@@ -452,3 +452,111 @@ def test_chained_exhausted_front_can_resume_after_a7_creates_a_target(
     )
     assert visits == [root.schedule.starts, middle.starts]
     assert [c["phase"] for c in info["calls"]] == ["pass1", "pass2", "pass1_resume"]
+
+
+def test_chained_primary_round_finishes_before_new_right_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    problem, a = refinable()
+    c = a.members[0]
+    # The right endpoint always appends a more rightward, cheaper child.
+    a.members = [
+        replace(with_target(c, t, 20.0 - t), schedule=Schedule((0.0, t)))
+        for t in (1.0, 3.0, 5.0, 9.0)
+    ]
+    clock = Clock()
+    visited = []
+
+    def drift(_p: ProblemInstance, source: Candidate, *_args: Any) -> ProposalBatch:
+        t = source.schedule.starts[1]
+        visited.append(t)
+        clock.now += 0.2
+        if t < 9.0:
+            return ProposalBatch()
+        return ProposalBatch([Proposal(source.genotype, Schedule((0.0, t + 1)), (1,))])
+
+    def score(_p: ProblemInstance, _g: Genotype, s: Schedule) -> Any:
+        t = s.starts[1]
+        return with_target(c, t, 20.0 - t).evaluation
+
+    monkeypatch.setattr(terminal_refine, "_OPERATORS", (("drift", drift),))
+    monkeypatch.setattr(terminal_refine, "evaluate", score)
+    monkeypatch.setattr(terminal_refine, "refresh_diagnostics", lambda _p, _g, s: s)
+    _, info, updates = terminal_refine.refine_archive(
+        problem,
+        a,
+        Random(2),
+        clock,
+        2.0,
+        dedup_terminal_sources=True,
+        chained_scan=True,
+    )
+    assert visited[:4] == [1.0, 9.0, 5.0, 3.0]
+    assert visited[4] == 10.0 and len(set(visited)) == len(visited)
+    assert [r["source_round"] for r in info["calls"][:5]] == [1, 1, 1, 1, 2]
+    assert all(r["elapsed_s"] < 2.0 for r in updates)
+
+
+@pytest.mark.parametrize("root_case", ["empty", "legal", "guard_skips"])
+def test_a7_distinct_empty_roots_prune_into_resume_without_masking_moves(
+    monkeypatch: pytest.MonkeyPatch, root_case: str
+) -> None:
+    problem, a = refinable()
+    c = a.members[0]
+    clock = Clock()
+    ops = []
+    roots = []
+    for t in range(5, 11):
+        schedule = Schedule((0.0, float(t)))
+        roots.append(
+            replace(c, schedule=schedule, evaluation=evaluate(problem, c.genotype, schedule))
+        )
+    root_plan = [(terminal_a7.EFFICIENT, roots[0]), (terminal_a7.GREEDY, roots[0])]
+    root_plan.extend((terminal_a7.EFFICIENT, point) for point in roots[1:])
+    monkeypatch.setattr(terminal_a7, "_starts", lambda *_a, **_kw: root_plan)
+
+    def propose_slow(*_args: Any) -> ProposalBatch:
+        ops.append("first")
+        clock.now += 1.8
+        return ProposalBatch()
+
+    def propose_fast(*_args: Any) -> ProposalBatch:
+        ops.append("second")
+        return ProposalBatch()
+
+    def packing(
+        _p: ProblemInstance, _g: Genotype, s: Schedule, **_kw: Any
+    ) -> list[terminal_a7.Move]:
+        clock.now += 0.9 if root_case == "guard_skips" and s.starts[1] == 7.0 else 0.025
+        return [(1, 1.0, 1.0, -5.0)] if root_case == "legal" and s.starts[1] == 6.0 else []
+
+    monkeypatch.setattr(
+        terminal_refine, "_OPERATORS", (("first", propose_slow), ("second", propose_fast))
+    )
+    monkeypatch.setattr(terminal_a7, "packing_moves", packing)
+    _, audit, _ = terminal_refine.refine_archive(
+        problem,
+        a,
+        Random(2),
+        clock,
+        8.0,
+        dedup_terminal_sources=True,
+        chained_a7=True,
+        pass1_budget_share=0.5,
+    )
+    roots_checked = [r for r in audit["calls"] if r["phase"] == "pass2" and r["step"] == 0]
+    if root_case == "guard_skips":
+        assert "pass2_early_prune" not in audit
+        assert [r["chain_id"] for r in roots_checked] == [0, 2, 3, 6]
+        assert len(roots_checked) == audit["pass2_checked_roots"] == 4
+    elif root_case == "legal":
+        assert "pass2_early_prune" not in audit
+        assert [r["raw_moves"] for r in roots_checked][:2] == [0, 1]
+        assert len(roots_checked) == audit["pass2_checked_roots"] == len(roots)
+    else:
+        assert audit["pass2_early_prune"] == "zero_raw_moves"
+        assert len(roots_checked) == audit["pass2_checked_roots"] == terminal_a7.ZERO_RAW_ROOT_LIMIT
+        assert [r["chain_id"] for r in roots_checked] == [0, 2, 3, 4]
+    assert ops == ["first", "second"]
+    assert audit["pass1_resume_started_s"] == audit["pass2_end_s"]
+    assert audit["pass1_resume_stop"] == "sources_exhausted"

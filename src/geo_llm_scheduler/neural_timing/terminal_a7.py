@@ -32,6 +32,10 @@ CANDIDATE_LIMIT = 6
 PROXY_WIDTH = 32
 
 
+# The frozen V2 F05 handoff has its first legal move at distinct root four.
+ZERO_RAW_ROOT_LIMIT = 4
+
+
 def _efficiency(row: Move) -> tuple[float, ...]:
     op, start, gain, delta = row
     return (-int(delta <= TOL.time), -gain / max(1.0, delta), delta, -gain, op, start)
@@ -218,6 +222,9 @@ def append_a7_pass2(
     tariff_end = min(r.tariffs[-1].end for r in problem.regions)
     sources = _starts(archive, dedup_terminal_sources=dedup_terminal_sources) if entered else []
     empty_physical: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
+    checked_roots: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
+    all_roots_empty = True
+    early_prune = False
     for chain_id, (mode, incumbent) in enumerate(sources):
         if (chained_a7_seconds is not None or dedup_terminal_sources) and chain_id < len(
             sources
@@ -235,6 +242,9 @@ def append_a7_pass2(
                 or chain_exact >= LIMIT_EXACT
                 or not room_for("packing")
             ):
+                if dedup_terminal_sources and step == 0 and current[1:] not in checked_roots:
+                    # A guard-skipped first visit cannot establish an empty root.
+                    all_roots_empty = False
                 break
             seen.add(current)
             started = elapsed()
@@ -273,8 +283,15 @@ def append_a7_pass2(
             counts["tariff_outside"] += len(moves) - len(legal)
             finished = timing("packing", started)
             call["proposal_finished_s"] = call["finished_s"] = finished
-            if not legal and dedup_terminal_sources:
-                empty_physical.add(current[1:])
+            if dedup_terminal_sources:
+                if not legal:
+                    empty_physical.add(current[1:])
+                if step == 0:
+                    checked_roots.add(current[1:])
+                    all_roots_empty = all_roots_empty and not moves
+                    if all_roots_empty and len(checked_roots) >= ZERO_RAW_ROOT_LIMIT:
+                        early_prune = True
+                        break
             if not legal or not room_for("proxy"):
                 break
             mark = elapsed()
@@ -381,6 +398,8 @@ def append_a7_pass2(
             call["next_winner"] = winner
             call["next_winner_s"] = finished
             incumbent = point
+        if early_prune:
+            break
     end = elapsed() if entered else began
     audit.update(
         counts=dict(counts),
@@ -392,4 +411,8 @@ def append_a7_pass2(
         reclaim_budget_left_s=max(0.0, cutoff - end),
         pass2_work_s=dict(spent),
     )
+    if dedup_terminal_sources:
+        audit["pass2_checked_roots"] = len(checked_roots)
+        if early_prune:
+            audit["pass2_early_prune"] = "zero_raw_moves"
     return archive
