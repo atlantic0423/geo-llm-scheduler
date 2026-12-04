@@ -642,7 +642,7 @@ def run_case(
         raise AssertionError("Manifest name and instance size disagree")
     cutoff = 1.2 if quick else BUDGETS[size] * fraction / 100
     label_time = 0.20 if quick else BUDGETS[size] * 0.05 / LIMIT
-    fork_time = 0.8 if quick else min(60, BUDGETS[size] * (100 - fraction) / 100)
+    fork_time = 0.8 if quick else min(60, BUDGETS[size] * 0.05)
     if fraction == 95 and omit_late_fork:
         fork_time = 0
     folder.mkdir(parents=True, exist_ok=True)
