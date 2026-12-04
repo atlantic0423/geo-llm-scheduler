@@ -514,6 +514,8 @@ def _report(receipt: dict[str, Any]) -> str:
             "## OS → T1 槽 0 交接",
             "",
             "两个 B0.2 1.05× 见证的 MS、顺序和 starts 逐位重放。特征与锚点从该合法 OS 排程重建。"
+            "裸零动作复现 starts，但可能重新排 commit order，"
+            "研究原型使用既有固定端点在槽 0 保留完整 OS 顺序。",
             "错误重置臂仅加入 EST 锚定的 K20，直接并联额外加入同一 OS 见证，真串联使用 OS 锚定的 K20。"
             "三臂共用同 MS 的 EST 前沿和同一归一化框。历史 v2 冻结档案与其共同参考框是第二个背景，"
             "两个探针都沿用各自 B0.2 冻结 1.05× cap。",
@@ -538,7 +540,7 @@ def _report(receipt: dict[str, Any]) -> str:
         [
             "",
             "| 实例 | OS/EST 特征 ms | OS/EST 本次 K20 ms | OS/EST 独立 exact ms | "
-            "OS 原生零动作 / 固定端点额外 ms |",
+            "裸零动作 starts/顺序 / 固定端点额外 ms |",
             "|---|---:|---:|---:|---|",
         ]
     )
@@ -547,7 +549,8 @@ def _report(receipt: dict[str, Any]) -> str:
         lines.append(
             f"| {case['case']} | {case['serial_feature_ms']:.2f} / {case['reset_feature_ms']:.2f} | "
             f"{a1['policy_ms']:.2f} / {a0['policy_ms']:.2f} | {a1['exact_ms']:.2f} / {a0['exact_ms']:.2f} | "
-            f"{a1['raw_zero_starts_bitwise']} / {a1['endpoint_pin_ms']:.2f} |"
+            f"{a1['raw_zero_starts_bitwise']}/{a1['raw_zero_order_matches']} / "
+            f"{a1['endpoint_pin_ms']:.2f} |"
         )
     lines.extend(
         [

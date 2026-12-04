@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from collections import defaultdict
 from importlib import import_module
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 import numpy as np
 from run_order_b_gate2 import B02, OUT, WEIGHT_HASH, _original
 from run_order_b_stage_b0 import DEV, HISTORY, archived, publish, sha
-from run_order_b_stage_b02 import manifest, read, verify
+from run_order_b_stage_b02 import git, manifest, read, verify
 
 from geo_llm_scheduler.domain.models import Genotype, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
@@ -110,7 +111,14 @@ def _native_errors(batch: dict[str, Any], slot: int, cand: Any, p: Any) -> dict[
     return errors
 
 
-def _expand(engine: OrderEngine, group: NativeWitnesses, model: Any, cap: int) -> dict[str, Any]:
+def _expand(
+    engine: OrderEngine,
+    group: NativeWitnesses,
+    model: Any,
+    cap: int,
+    *,
+    preserve_order: bool = False,
+) -> dict[str, Any]:
     from geo_llm_scheduler.neural_timing.run2 import infer
 
     torch = import_module("torch")
@@ -121,9 +129,10 @@ def _expand(engine: OrderEngine, group: NativeWitnesses, model: Any, cap: int) -
     assert len(batch["feasible"]) == 20 and bool(batch["feasible"].all())
     assert group.fastest is not None
     raw_zero_matches = _bits(batch["starts"][0], group.fastest["starts"])
+    raw_order_matches = tuple(batch["commit_orders"][0]) == tuple(group.fastest["order"])
     pin_ms = 0.0
-    if not raw_zero_matches or bool(batch["fell_back"][0]):
-        # The existing native endpoint accepts the input witness without reordering its starts.
+    if preserve_order and (not raw_zero_matches or not raw_order_matches or batch["fell_back"][0]):
+        # Absolute zero anchors preserve timing but may change the serial order for ties.
         begin = perf_counter()
         pinned = engine.expand(group, np.zeros((1, len(group.genotype.ms))), endpoint=True)
         pin_ms = (perf_counter() - begin) * 1000
@@ -139,7 +148,9 @@ def _expand(engine: OrderEngine, group: NativeWitnesses, model: Any, cap: int) -
             "feasible",
         ):
             batch[key][0] = pinned[key][0]
-    assert _bits(batch["starts"][0], group.fastest["starts"]) and not batch["fell_back"][0]
+    if preserve_order:
+        assert not batch["fell_back"][0] and _bits(batch["starts"][0], group.fastest["starts"])
+        assert tuple(batch["commit_orders"][0]) == tuple(group.fastest["order"])
     rows = []
     start = perf_counter()
     for slot in range(20):
@@ -163,6 +174,7 @@ def _expand(engine: OrderEngine, group: NativeWitnesses, model: Any, cap: int) -
     return {
         "rows": rows,
         "raw_zero_starts_bitwise": raw_zero_matches,
+        "raw_zero_order_matches": raw_order_matches,
         "policy_ms": policy_ms,
         "endpoint_pin_ms": pin_ms,
         "exact_ms": (perf_counter() - start) * 1000,
@@ -260,13 +272,14 @@ def run(model: Any, moves: int) -> None:
         assert all(e <= TOL.time for e in feature_error.values()), feature_error
         # Warm one identical policy path before timing both arms.
         _expand(engine, est_group, model, moves)
-        serial = _expand(engine, os_group, model, moves)
+        serial = _expand(engine, os_group, model, moves, preserve_order=True)
         reset = _expand(engine, est_group, model, moves)
         zero = serial["rows"][0]
         os_point = (witness.flow, witness.bill)
         zero_matches = _bits(zero["starts"], witness.starts)
+        zero_order_matches = tuple(zero["order"]) == witness.order
         zero_delta = [zero["flow"] - witness.flow, zero["bill"] - witness.bill]
-        assert zero_matches and zero_delta == [0.0, 0.0]
+        assert zero_matches and zero_order_matches and zero_delta == [0.0, 0.0]
         assert reset["rows"][0]["starts"] != witness.starts
         pre = _points(est_group.payload["frontier"])
         reset_points = _points(reset["rows"])
@@ -297,6 +310,7 @@ def run(model: Any, moves: int) -> None:
                 "historical_1_05_cap": cell["cap"],
                 "est": est_group.fastest,
                 "slot0_bitwise_starts": zero_matches,
+                "slot0_original_order": zero_order_matches,
                 "slot0_exact_flow_bill_delta": zero_delta,
                 "frozen_os_audit": vars(audit),
                 "est_feature_reference_error": feature_error,
@@ -327,6 +341,8 @@ def run(model: Any, moves: int) -> None:
             "moves": moves,
             "K": 20,
             "historical_frame_sha256": sha(HISTORY / "DEV30_RESULTS.json"),
+            "source_sha256": sha(Path(__file__)),
+            "source_commit": git("rev-parse", "HEAD"),
             "rows": audit_rows,
         },
     )
