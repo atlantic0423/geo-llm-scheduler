@@ -162,6 +162,7 @@ class SpatialHooks:
 
     A prepared/forced head is consumed at the first fresh dispatch of a clean
     block. Test and counterfactual sinks are independent callbacks owned by callers.
+    Committed-state capture excludes unfinished draws for passive EST probes.
     """
 
     controller: UpperV2 | None = None
@@ -175,3 +176,4 @@ class SpatialHooks:
     prepared: PreparedHead | None = None
     future_seed: int | None = None
     source: str = "a0e4f634df63efd26f714d28b4e885ce49b9ea11"
+    committed_state: bool = False

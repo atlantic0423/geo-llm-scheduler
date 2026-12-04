@@ -109,6 +109,7 @@ def refine_archive(
     pass1_checkpoint: float | None = None,
     pass1_resume: Pass1Cursor | None = None,
     dedup_terminal_sources: bool = False,
+    prune_empty_a7_roots: bool = False,
     chained_scan: bool = False,
     pass1_alternatives: int = 3,
     alternate_peak_only: bool = False,
@@ -465,6 +466,7 @@ def refine_archive(
             _check_timing,
             chained_a7_seconds=chained_a7_seconds,
             dedup_terminal_sources=dedup_terminal_sources,
+            prune_empty_a7_roots=prune_empty_a7_roots,
         )
         if dedup_terminal_sources:
             began = audit["pass2_end_s"]

@@ -271,6 +271,7 @@ def main() -> None:
                 smoke=args.smoke,
                 arms=ARMS,
                 cover_breadth=True,
+                prune_empty_a7_roots=True,
             )
             v2.publish(path, result)
         first.append(v2.read(path))
@@ -290,6 +291,7 @@ def main() -> None:
                 ARMS[1],
                 smoke=args.smoke,
                 cover_breadth=True,
+                prune_empty_a7_roots=True,
             )
             v2.publish(path, result)
         second.append(v2.read(path))

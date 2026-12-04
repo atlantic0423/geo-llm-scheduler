@@ -51,6 +51,7 @@ def neural_terminal(
     chained_a7: bool = False,
     chained_a7_budget_share: float = 0.50,
     dedup_terminal_sources: bool = False,
+    prune_empty_a7_roots: bool = False,
     t1_budget_share: float = 1.0 / 3.0,
     chained_scan: bool = False,
     pass1_alternatives: int = 3,
@@ -166,6 +167,7 @@ def neural_terminal(
     if dedup_terminal_sources or chained_scan:
         chain_options.update(
             dedup_terminal_sources=dedup_terminal_sources,
+            prune_empty_a7_roots=prune_empty_a7_roots,
             chained_scan=chained_scan,
             pass1_alternatives=pass1_alternatives,
             alternate_peak_only=alternate_peak_only,

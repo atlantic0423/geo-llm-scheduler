@@ -247,6 +247,7 @@ def search_spatial(
     Capture mode pauses before terminal work. Resume uses the saved logical clock.
     """
     controller = None if upper_hooks is None else upper_hooks.controller
+    committed_state = upper_hooks is not None and upper_hooks.committed_state
     active_controller = (
         controller if upper_hooks is not None and not upper_hooks.observe_only else None
     )
@@ -287,6 +288,15 @@ def search_spatial(
     if resume is not None and upper_hooks is None and not terminal_boundary:
         raise ValueError("Resume requires explicit spatial boundary hooks")
     if upper_hooks is not None:
+        if committed_state and (
+            not upper_hooks.capture
+            or upper_hooks.controller is not None
+            or order_a_boundary is not None
+            or terminal_polish
+            or second_est_mode != "off"
+            or (resume is not None and resume.pending is not None)
+        ):
+            raise ValueError("Committed-state capture requires a clean, passive EST search")
         if upper_hooks.future_seed is not None and upper_hooks.forced is None:
             raise ValueError("A future replica seed requires a forced block head")
         if upper_hooks.capture_reclaimed and (not upper_hooks.capture or not reclaim_tail):
@@ -1250,6 +1260,58 @@ def search_spatial(
 
     def spatial_loop() -> None:
         nonlocal stopped, pending, active_second_mode
+        nonlocal counts, ops, families, feedback, cursor, last_report
+        undo: tuple[Any, ...] | None = None
+        added_seen_key: MS | bytes | None = None
+
+        def begin_draw() -> None:
+            nonlocal undo
+            undo = (
+                proposal_rng.getstate(),
+                macro_rng.getstate(),
+                counts.copy(),
+                defaultdict(Counter, {key: value.copy() for key, value in ops.items()}),
+                defaultdict(Counter, {key: value.copy() for key, value in families.items()}),
+                feedback.fork() if feedback is not None else None,
+                copy.copy(cursor) if cursor is not None else None,
+                archive.attempts,
+                len(proposal_rows),
+                None if retain_proposal_trace or not proposal_rows else proposal_rows[-1],
+                len(history),
+                len(k4_events),
+                last_report,
+            )
+
+        def rollback() -> None:
+            nonlocal counts, ops, families, feedback, cursor, pending, last_report
+            assert undo is not None
+            (
+                proposal_state,
+                macro_state,
+                counts,
+                ops,
+                families,
+                feedback,
+                cursor,
+                archive.attempts,
+                proposal_len,
+                previous,
+                history_len,
+                k4_len,
+                last_report,
+            ) = undo
+            proposal_rng.setstate(proposal_state)
+            macro_rng.setstate(macro_state)
+            if retain_proposal_trace:
+                del proposal_rows[proposal_len:]
+            else:
+                proposal_rows[:] = [] if previous is None else [previous]
+            del history[history_len:]
+            del k4_events[k4_len:]
+            if added_seen_key is not None:
+                seen.remove(added_seen_key)
+            pending = None
+
         while True:
             check()
             if pending is not None:
@@ -1280,6 +1342,9 @@ def search_spatial(
             state = None
             if upper_hooks is not None and upper_hooks.on_boundary is not None:
                 upper_hooks.on_boundary(view())
+            if committed_state:
+                begin_draw()
+                added_seen_key = None
             if active_controller is not None:
                 assert upper_hooks is not None and frame is not None
                 first = counts["proposal_draws"] == hook_start_draw
@@ -1351,6 +1416,15 @@ def search_spatial(
                     decision.entropy,
                     decision.forced,
                 )
+            if committed_state:
+                trace["draw"] = counts["proposal_draws"]
+                trace["parent_ms"] = parent
+                trace["child_ms"] = None if attempt is None else attempt.ms
+                try:
+                    check()
+                except _Deadline:
+                    rollback()
+                    raise
             if retain_proposal_trace:
                 proposal_rows.append(trace)
             else:
@@ -1402,11 +1476,18 @@ def search_spatial(
                 heartbeat()
                 continue
             seen.add(key)
+            if committed_state:
+                added_seen_key = key
             trace["outcome"] = "unfinished"
             if traced_observation:
                 trace["reward_exact_before"] = exact_index()
             pending = attempt
-            finish_proposal(attempt, trace)
+            try:
+                finish_proposal(attempt, trace)
+            except _Deadline:
+                if committed_state:
+                    rollback()
+                raise
 
     reached_cutoff = pre_terminal
     try:
@@ -1456,7 +1537,8 @@ def search_spatial(
                         raise ValueError("A forced action requires a clean block boundary")
             spatial_loop()
     except _Deadline:
-        counts["deadline_stops"] += 1
+        if not committed_state:
+            counts["deadline_stops"] += 1
         reached_cutoff = True
 
     def describe_before(cutoff_s: float, observed_s: float) -> dict[str, Any]:

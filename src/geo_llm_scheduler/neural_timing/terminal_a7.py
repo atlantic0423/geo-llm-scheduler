@@ -169,6 +169,7 @@ def append_a7_pass2(
     *,
     chained_a7_seconds: float | None = None,
     dedup_terminal_sources: bool = False,
+    prune_empty_a7_roots: bool = False,
 ) -> Archive:
     """Extend the Pass 1 audit and archive with budgeted A7 chain transactions."""
     if not math.isfinite(share) or not 0 <= share <= 1:
@@ -223,6 +224,7 @@ def append_a7_pass2(
     sources = _starts(archive, dedup_terminal_sources=dedup_terminal_sources) if entered else []
     empty_physical: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
     checked_roots: set[tuple[tuple[int, ...], tuple[float, ...]]] = set()
+    prune = dedup_terminal_sources and prune_empty_a7_roots
     all_roots_empty = True
     early_prune = False
     for chain_id, (mode, incumbent) in enumerate(sources):
@@ -242,7 +244,7 @@ def append_a7_pass2(
                 or chain_exact >= LIMIT_EXACT
                 or not room_for("packing")
             ):
-                if dedup_terminal_sources and step == 0 and current[1:] not in checked_roots:
+                if prune and step == 0 and current[1:] not in checked_roots:
                     # A guard-skipped first visit cannot establish an empty root.
                     all_roots_empty = False
                 break
@@ -289,7 +291,7 @@ def append_a7_pass2(
                 if step == 0:
                     checked_roots.add(current[1:])
                     all_roots_empty = all_roots_empty and not moves
-                    if all_roots_empty and len(checked_roots) >= ZERO_RAW_ROOT_LIMIT:
+                    if prune and all_roots_empty and len(checked_roots) >= ZERO_RAW_ROOT_LIMIT:
                         early_prune = True
                         break
             if not legal or not room_for("proxy"):

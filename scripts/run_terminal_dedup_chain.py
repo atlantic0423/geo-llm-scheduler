@@ -292,6 +292,7 @@ def stage1_case(
     smoke: bool,
     arms: tuple[str, ...] = ARMS,
     cover_breadth: bool = False,
+    prune_empty_a7_roots: bool = False,
 ) -> dict[str, Any]:
     """Replay the complete tails from one independently checked historical archive."""
     p, digest, _ = historical_prefix(name, problem)
@@ -319,6 +320,7 @@ def stage1_case(
             lambda: perf_counter() - start,
             budget,
             functools.partial(prepare, size),
+            prune_empty_a7_roots=prune_empty_a7_roots,
             **arm_options(arm),
         )
         assert all(h["elapsed_s"] < budget for h in updates)
@@ -421,6 +423,7 @@ def stage2_pair(
     *,
     smoke: bool,
     cover_breadth: bool = False,
+    prune_empty_a7_roots: bool = False,
 ) -> dict[str, Any]:
     """Restore the same 95% archive, library, pending draw and RNG into both arms."""
     size = len(problem.jobs)
@@ -476,7 +479,10 @@ def stage2_pair(
 
         config = options | {
             "terminal_pass": functools.partial(
-                neural_terminal, prepare=functools.partial(prepare, size), **arm_options(arm)
+                neural_terminal,
+                prepare=functools.partial(prepare, size),
+                prune_empty_a7_roots=prune_empty_a7_roots,
+                **arm_options(arm),
             )
         }
         out = search_spatial(

@@ -15,6 +15,7 @@ from test_terminal_chained_a7 import Clock, source
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
+from geo_llm_scheduler.experiments.stress_v2.dev import build as build_dev
 from geo_llm_scheduler.neural_timing import (
     spatial_search,
     terminal_a7,
@@ -22,7 +23,9 @@ from geo_llm_scheduler.neural_timing import (
     terminal_refine,
 )
 from geo_llm_scheduler.neural_timing.batch import BatchEngine, NativeWitnesses
+from geo_llm_scheduler.neural_timing.space_policy import StateTrigger
 from geo_llm_scheduler.neural_timing.terminal_sources import pass1_sources, prioritized_frontier
+from geo_llm_scheduler.neural_timing.upper_v2_snapshot import SearchSnapshot, SpatialHooks
 from geo_llm_scheduler.operators.base import Proposal, ProposalBatch
 
 
@@ -497,7 +500,7 @@ def test_chained_primary_round_finishes_before_new_right_endpoint(
     assert all(r["elapsed_s"] < 2.0 for r in updates)
 
 
-@pytest.mark.parametrize("root_case", ["empty", "legal", "guard_skips"])
+@pytest.mark.parametrize("root_case", ["empty", "legal", "guard_skips", "late_legal"])
 def test_a7_distinct_empty_roots_prune_into_resume_without_masking_moves(
     monkeypatch: pytest.MonkeyPatch, root_case: str
 ) -> None:
@@ -528,7 +531,12 @@ def test_a7_distinct_empty_roots_prune_into_resume_without_masking_moves(
         _p: ProblemInstance, _g: Genotype, s: Schedule, **_kw: Any
     ) -> list[terminal_a7.Move]:
         clock.now += 0.9 if root_case == "guard_skips" and s.starts[1] == 7.0 else 0.025
-        return [(1, 1.0, 1.0, -5.0)] if root_case == "legal" and s.starts[1] == 6.0 else []
+        target = 9.0 if root_case == "late_legal" else 6.0
+        return (
+            [(1, 1.0, 1.0, -5.0)]
+            if root_case in ("legal", "late_legal") and s.starts[1] == target
+            else []
+        )
 
     monkeypatch.setattr(
         terminal_refine, "_OPERATORS", (("first", propose_slow), ("second", propose_fast))
@@ -541,6 +549,7 @@ def test_a7_distinct_empty_roots_prune_into_resume_without_masking_moves(
         clock,
         8.0,
         dedup_terminal_sources=True,
+        prune_empty_a7_roots=root_case != "late_legal",
         chained_a7=True,
         pass1_budget_share=0.5,
     )
@@ -549,9 +558,10 @@ def test_a7_distinct_empty_roots_prune_into_resume_without_masking_moves(
         assert "pass2_early_prune" not in audit
         assert [r["chain_id"] for r in roots_checked] == [0, 2, 3, 6]
         assert len(roots_checked) == audit["pass2_checked_roots"] == 4
-    elif root_case == "legal":
+    elif root_case in ("legal", "late_legal"):
         assert "pass2_early_prune" not in audit
-        assert [r["raw_moves"] for r in roots_checked][:2] == [0, 1]
+        offset = 4 if root_case == "late_legal" else 1
+        assert [r["raw_moves"] for r in roots_checked][: offset + 1] == [0] * offset + [1]
         assert len(roots_checked) == audit["pass2_checked_roots"] == len(roots)
     else:
         assert audit["pass2_early_prune"] == "zero_raw_moves"
@@ -560,3 +570,79 @@ def test_a7_distinct_empty_roots_prune_into_resume_without_masking_moves(
     assert ops == ["first", "second"]
     assert audit["pass1_resume_started_s"] == audit["pass2_end_s"]
     assert audit["pass1_resume_stop"] == "sources_exhausted"
+
+
+def test_committed_snapshot_undoes_late_est_and_uses_replacement_library(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    problem, _, _ = build_dev(1, 50)
+    clock = Clock()
+    boundary_draws: list[int] = []
+    proposal_rows: list[dict[str, Any]] = []
+    certify = BatchEngine.certify_row
+
+    def late(engine: BatchEngine, *args: Any, **kwargs: Any) -> Candidate:
+        value = certify(engine, *args, **kwargs)
+        if boundary_draws:
+            clock.now = 1.0
+        return value
+
+    def run(
+        committed: bool, cap: int, budget: float = 1.0, resume: SearchSnapshot | None = None
+    ) -> SearchSnapshot:
+        clock.now = 0.0
+        boundary_draws.clear()
+        proposal_rows.clear()
+        result = spatial_search.search_spatial(
+            problem,
+            51001,
+            budget,
+            clock=clock,
+            est_only=True,
+            optimize_est=True,
+            compact_seen=True,
+            retain_proposal_trace=False,
+            macro_selector=StateTrigger(),
+            protect_macro_parent_slots=True,
+            defer_archive_diagnostics=True,
+            max_proposals=cap,
+            resume=resume,
+            on_proposal=lambda row, _: proposal_rows.append(dict(row)),
+            upper_hooks=SpatialHooks(
+                capture=True,
+                committed_state=committed,
+                on_boundary=lambda boundary: boundary_draws.append(boundary.draws),
+            ),
+        )
+        state = result["upper_v2_snapshot"]
+        assert isinstance(state, SearchSnapshot)
+        return state
+
+    with monkeypatch.context() as patched:
+        patched.setattr(BatchEngine, "certify_row", late)
+        legacy = run(False, 64)
+        rolled = run(True, 64)
+    clean = run(True, legacy.completed_draws)
+    assert legacy.pending is not None
+    assert legacy.exact == clean.exact + 1
+    assert legacy.counts["python_exact_checks"] == clean.counts["python_exact_checks"] + 1 == 17
+    assert len(legacy.seen - clean.seen) == 1
+    assert rolled.pending is None
+    assert rolled.seen == clean.seen and rolled.exact == clean.exact
+    assert rolled.proposal_rng == clean.proposal_rng and rolled.macro_rng == clean.macro_rng
+    assert rolled.counts == clean.counts
+    assert rolled.members == clean.members and rolled.archive.members == clean.archive.members
+    assert rolled.frame == clean.frame and rolled.sink == clean.sink
+    assert rolled.proposal_rows == clean.proposal_rows
+    assert rolled.feedback is not None and clean.feedback is not None
+    assert vars(rolled.feedback) == vars(clean.feedback)
+
+    continued = run(False, legacy.counts["proposal_draws"], 2.0, legacy)
+    assert boundary_draws == [] and continued.pending is None
+    assert continued.completed_draws == legacy.completed_draws + 1
+
+    replacement = rolled.members[-1:]
+    changed = replace(rolled, members=replacement)
+    run(True, rolled.completed_draws + 1, 2.0, changed)
+    assert boundary_draws == [rolled.completed_draws]
+    assert len(proposal_rows) == 1 and proposal_rows[0]["parent_ms"] == replacement[0].ms

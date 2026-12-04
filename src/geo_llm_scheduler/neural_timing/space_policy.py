@@ -287,6 +287,19 @@ class SpatialFeedback:
         self.macro_cost: deque[tuple[int, float]] = deque(maxlen=8)
         self.regions: tuple[RegionSignal, ...] = ()
 
+    def fork(self) -> SpatialFeedback:
+        """Copy only the fixed-size feedback windows and share immutable region signals."""
+        result = SpatialFeedback()
+        result.last_progress = self.last_progress
+        result.last_macro = self.last_macro
+        result.macro_draws = self.macro_draws
+        result.misses = self.misses
+        result.recent = self.recent.copy()
+        result.micro_cost = self.micro_cost.copy()
+        result.macro_cost = self.macro_cost.copy()
+        result.regions = self.regions
+        return result
+
     def update(
         self, draw: int, exact: int, family: str, changed: bool, windows: int, seconds: float
     ) -> None:
