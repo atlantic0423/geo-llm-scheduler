@@ -61,13 +61,15 @@ MODES = {
     "v2_frozen": (("v2_intra_b", False, True), ("v2_a_only", True, False), ("v2_ab", True, True)),
 }
 REFS = ("v2_frozen", "default_champ", "static_balanced")
-REPEATS = 15
+REPEATS = 60
 
 IMPLEMENTATION = (
     "机台与区域加和使用精确二进制整数台账，每次读取时换算为秒。排序键以 1 ns 量化"
     "作确定性比较。Phase A 每骨架统一至多接受 min(12, n_jobs) 步，目标同分按作业与目标机索引排序。",
     "择优扫描在 Numba 单线程编译路径执行。按每实例公共预计算和编译预热后计时，"
-    "每个输入与模式重复 15 次，保留全部原始耗时并核对与 Python 参考返回完全一致。",
+    "每个输入与模式重复 60 次，保留全部原始耗时并核对与 Python 参考返回完全一致。",
+    "两次每骨架 15 次的计时试测已保留。短样本受个别长尾值影响，"
+    "正式复测统一提高为每骨架 60 次，仍用每骨架 p95 小于 10 ms 作为验收门。",
     "3 池的资格按机台阶段定义，混用机只在各自池按实际 P 或 D 负载累计。"
     "5 轴诊断以 V2.1 有效容量计。",
     "同一实例和 MS 已存在冻结结果时复用冻结 L2 轨迹、规则、前缀与计数，"
@@ -694,6 +696,10 @@ def main() -> None:
             publish(path, item)
         prepared[case] = item
         print(f"REPAIR {case} {item['repair_timing']}", flush=True)
+    pilot_timings = {
+        folder.name: {f.stem: read(f)["repair_timing"] for f in sorted(folder.glob("*.json"))}
+        for folder in sorted(OUT.glob("repair_*_attempt"))
+    }
     negative = sum(prepared[case]["unique_origins"] for case in NEGATIVE)
     assert negative == 26
     timing = {case: entry["repair_timing"] for case, entry in prepared.items()}
@@ -734,6 +740,7 @@ def main() -> None:
         lofo=lofo,
         quality=qa,
         timing=timing,
+        timing_pilots=pilot_timings,
         lead_p95_ms=required_p95,
         performance_pass=performance_pass,
         negative_origins=negative,
