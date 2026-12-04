@@ -151,7 +151,7 @@ def _expand(
     if preserve_order:
         assert not batch["fell_back"][0] and _bits(batch["starts"][0], group.fastest["starts"])
         assert tuple(batch["commit_orders"][0]) == tuple(group.fastest["order"])
-    rows = []
+    rows: list[dict[str, Any]] = []
     start = perf_counter()
     for slot in range(20):
         cand = engine.certify_row(group, batch, slot, diagnostics=False, serial_order=True)
