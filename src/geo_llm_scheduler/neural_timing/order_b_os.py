@@ -536,8 +536,15 @@ def a7_probe(
     events = [(0.0, incumbent.evaluation.bill)]
     steps = calls = count = feasible_count = 0
     refreshed = 0.0
+    proposal_worst = evaluation_worst = 0.0
     a7 = ActivePack()
     cfg = Config()
+
+    def room_for(observed: float) -> bool:
+        # A synchronous call cannot be preempted. Reserve its worst observed
+        # cost plus 25% and 5 ms before dispatching more work.
+        return perf_counter() - began + 1.25 * observed + 0.005 < seconds
+
     while perf_counter() - began < seconds and count < 240 and steps < 40 and (chain or calls == 0):
         mark = perf_counter()
         if not incumbent.schedule.resource_wait:
@@ -546,14 +553,17 @@ def a7_probe(
                 schedule=refresh_diagnostics(problem, incumbent.genotype, incumbent.schedule),
             )
         refreshed += perf_counter() - mark
-        if perf_counter() - began >= seconds:
+        if not room_for(proposal_worst):
             break
+        mark = perf_counter()
         batch = a7.propose(problem, incumbent, min(3, 240 - count), cfg, rng)
+        proposal_worst = max(proposal_worst, perf_counter() - mark)
         calls += 1
         winner = incumbent
         for proposal in batch.proposals:
-            if perf_counter() - began >= seconds:
+            if not room_for(evaluation_worst):
                 break
+            evaluation_start = perf_counter()
             schedule = proposal.schedule
             if schedule is None or proposal.genotype != incumbent.genotype:
                 raise AssertionError("A7 changed the fixed genotype")
@@ -567,6 +577,7 @@ def a7_probe(
             exact = evaluate(problem, incumbent.genotype, schedule)
             count += 1
             if not exact.feasible or exact.flow > cap + TOL.time:
+                evaluation_worst = max(evaluation_worst, perf_counter() - evaluation_start)
                 continue
             feasible_count += 1
             point = Candidate(incumbent.genotype, schedule, exact, "a7_probe")
@@ -580,7 +591,9 @@ def a7_probe(
                 if diagnostics.starts != schedule.starts:
                     raise AssertionError("Refreshing diagnostic fields changed the timing")
                 point = replace(point, schedule=diagnostics)
-            elapsed = perf_counter() - began
+            finished = perf_counter()
+            evaluation_worst = max(evaluation_worst, finished - evaluation_start)
+            elapsed = finished - began
             if elapsed >= seconds:
                 break
             if inserted:
@@ -592,8 +605,9 @@ def a7_probe(
             break
         incumbent = winner
         steps += 1
+    elapsed = perf_counter() - began
     return dict(
-        status="complete",
+        status="complete" if elapsed <= seconds else "wall_deadline_exceeded",
         events=events,
         exact=count,
         accepted=steps,
@@ -602,7 +616,9 @@ def a7_probe(
         archive_insertions=archive.insertions - 1,
         admitted_improvements=len(events) - 1,
         diagnostics_seconds=refreshed,
-        seconds=perf_counter() - began,
+        proposal_max_seconds=proposal_worst,
+        evaluation_max_seconds=evaluation_worst,
+        seconds=elapsed,
         winner=dict(
             flow=incumbent.evaluation.flow,
             bill=incumbent.evaluation.bill,

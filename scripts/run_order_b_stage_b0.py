@@ -256,6 +256,10 @@ def f04_probe(
             chain = a7_probe(engine.problem, start, cap, rng(case, ratio, "a7"), chain=True)
             audit.exact += once["exact"] + chain["exact"]
             for row in (once, chain):
+                if row["status"] == "wall_deadline_exceeded":
+                    raise AssertionError(
+                        f"F04 A7 exceeded its real 3 s deadline: {case}, {ratio}, {row['seconds']}"
+                    )
                 row["cutoff"] = cutoff_bills(row["events"])
             return dict(
                 start_bill=start.evaluation.bill,

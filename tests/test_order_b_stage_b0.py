@@ -153,6 +153,8 @@ def test_a7_private_source_and_unchanged_operations(monkeypatch: pytest.MonkeyPa
     exact = evaluate(p, g, schedule)
     source = Candidate(g, schedule, exact, "fixture")
     initial = source.schedule.starts
+    tight = a7_probe(p, source, 2 * exact.flow, random.Random(21), chain=True, seconds=0.001)
+    assert tight["calls"] == tight["exact"] == 0
     once = a7_probe(p, source, 2 * exact.flow, random.Random(21), chain=False)
     chain = a7_probe(p, source, 2 * exact.flow, random.Random(21), chain=True)
     assert once["calls"] == 1 and once["exact"] <= 3
