@@ -59,6 +59,7 @@ def run(
     | None = None,
     safe_boundary_deadline: bool = False,
     budget_excluded_seconds: Callable[[], float] | None = None,
+    started_at: float | None = None,
     generation_transform: Callable[
         [int, list[Candidate], EvaluationGateway, RNGManager, list[int]], None
     ]
@@ -124,6 +125,7 @@ def run(
     ``budget_excluded_seconds`` optionally reports cumulative synchronous API
     blocking time. Only deadline/progress calculations subtract it; result and
     observer elapsed values remain actual wall time. Initialization is charged.
+    ``started_at`` optionally charges work performed before entering the engine.
     ``generation_transform`` is an opt-in charged round-boundary research seam.
     It runs only after a complete traversal and may refine the current population.
     Omitting it preserves the original child trigger, replacement and RNG path.
@@ -157,7 +159,7 @@ def run(
     if initial is not None and initializer is not None:
         raise ValueError("Choose initial genotypes or a charged initializer")
     validate_problem(problem)
-    begin = perf_counter()
+    begin = perf_counter() if started_at is None else started_at
 
     def budget_elapsed() -> float:
         wall = perf_counter() - begin

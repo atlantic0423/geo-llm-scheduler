@@ -213,6 +213,7 @@ def search_spatial(
     resume: SearchSnapshot | None = None,
     capture_post_pass1: bool = False,
     capture_pre_terminal: bool = False,
+    committed_terminal_prefix: bool = False,
     on_archive_admission: Callable[[str, float, Candidate], None] | None = None,
     reclaim_chained_a7: bool = False,
     chained_a7_seconds: float | None = None,
@@ -245,15 +246,20 @@ def search_spatial(
     Second EST reuses an exported witness, with independent archive and owner-library admission.
     Order A may switch future admissions at a clean, committed pre-draw boundary.
     Capture mode pauses before terminal work. Resume uses the saved logical clock.
+    A committed terminal prefix rolls back an incomplete draw before handoff.
     """
     controller = None if upper_hooks is None else upper_hooks.controller
-    committed_state = upper_hooks is not None and upper_hooks.committed_state
+    committed_state = committed_terminal_prefix or (
+        upper_hooks is not None and upper_hooks.committed_state
+    )
     active_controller = (
         controller if upper_hooks is not None and not upper_hooks.observe_only else None
     )
     post_pass1 = resume is not None and resume.stage == "post-pass1"
     pre_terminal = resume is not None and resume.stage == "pre-terminal"
     terminal_boundary = capture_post_pass1 or post_pass1 or capture_pre_terminal or pre_terminal
+    if committed_terminal_prefix and not (capture_pre_terminal or pre_terminal):
+        raise ValueError("A committed terminal prefix requires a pre-terminal fork")
     if capture_pre_terminal and (capture_post_pass1 or resume is not None):
         raise ValueError("Select a single fresh terminal capture boundary")
     if on_archive_admission is not None and (
@@ -269,7 +275,7 @@ def search_spatial(
         or spatial_proposer is not None
         or on_front_change is not None
         or on_proposal is not None
-        or on_progress is not None
+        or (on_progress is not None and not committed_terminal_prefix)
         or second_est_mode != "off"
         or order_a_boundary is not None
         or certified_by_ms is not None
@@ -511,6 +517,7 @@ def search_spatial(
                                 selective_os=selective_os,
                                 extra_os=extra_os,
                                 os_library=os_library,
+                                **({"committed_prefix": True} if committed_terminal_prefix else {}),
                             )
                             if terminal_boundary
                             else {}
@@ -597,6 +604,8 @@ def search_spatial(
             elif stage == "reclaimed-search":
                 spatial_cutoff = budget_seconds
             resume_offset = saved.elapsed
+            if committed_terminal_prefix and saved.pending is not None:
+                raise ValueError("A committed terminal prefix cannot carry unfinished work")
             if post_pass1 or pre_terminal:
                 began = clock()
             prior_terminal = saved.terminal
