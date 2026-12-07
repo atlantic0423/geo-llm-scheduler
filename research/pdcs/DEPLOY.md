@@ -1,0 +1,18 @@
+# PDCS 离线运行
+
+部署包内置公开 Dev30、Contract28、冻结 CPU T1 权重、Linux x86-64 CPython 3.12.12 和离线 Python 依赖。Linux 需要 glibc 2.28 或更新版本、Bash、tar、sha256sum 和至少 2 GiB 可用磁盘。资源检查保留 2 GiB 可用内存，并按每个工作进程估算 768 MiB。
+
+```bash
+sha256sum -c SHA256SUMS
+bash scripts/pdcs_server.sh bootstrap
+bash scripts/pdcs_server.sh preflight --output runs/preflight
+bash scripts/pdcs_server.sh quick --cases F04_100 F07_100 F08_100 F10_100 --seeds 52001 --workers 1 --output runs/quick
+bash scripts/pdcs_server.sh 1200 --seeds 52001 52002 52003 52004 52005 --workers 1 --output runs/size100
+bash scripts/pdcs_server.sh full --seeds 52001 52002 52003 52004 52005 --workers 1 --output runs/full
+bash scripts/pdcs_server.sh aggregate runs/quick --out runs/quick/summary
+```
+
+四臂和两种功率配置默认全部启用。用 `--arms base pdcs_full` 限定算法，用 `--power-regimes legacy:1:1:1 varfreq:0.35:1:0.35` 明确指定参数。重复使用完全相同的命令，会重放已有结果的 exact、核对摘要，再跳过已验证组合。不同实验矩阵用独立目录。Linux 可通过 `--workers 4 --pin-cores 2 3 4 5` 为每个工作进程指定一颗处在进程有效 CPU 范围内的独立核心。
+
+预检复核源码、配置、58 个公开输入与 3 组冻结权重的 SHA256，打印 Python、NumPy、SciPy、HiGHS、PyTorch 和资源信息。随后对公开 F07_50 的两种功率口径各作 5 秒 PDCS 烟雾。正式预算包含该次算法初始化、T1 权重就地加载和所有求解。进程启动时只用合成一任务预热数值运行库。
+
