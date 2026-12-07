@@ -36,10 +36,10 @@ from geo_llm_scheduler.neural_timing.model import TimingPolicy
 from geo_llm_scheduler.neural_timing.run2 import infer
 from geo_llm_scheduler.neural_timing.space_policy import StateTrigger
 from geo_llm_scheduler.neural_timing.data import derive
-from research.pdcs.oneb import EPS, cert, independent, oneb, row
+from research.pdcs.oneb import cap_anchor, cert, independent, oneb, row
 from research.pdcs.v2py.pulse import ARMS, DualPulse
 from research.pdcs.v2py.spatial_search_iso import search_spatial
-from research.pdcs.v2py.tail import neural_terminal
+from research.pdcs.v2py.tail import neural_terminal, stage_deadlines
 
 DEFAULT_BUDGETS = {50: 600, 100: 1200, 200: 2400}
 RATIOS = (1., 1.02, 1.05, 1.10, 1.25, 1.50, 2.)
@@ -49,7 +49,7 @@ WEIGHTS = {
     200: "db604d6e2b6038c177200378abe582d2b9ccbd6ee7554538ef32131c9db5685c",
 }
 DEFAULT_REGIMES = ("legacy:1:1:1", "varfreq:0.35:1:0.35")
-VERSION = 1
+VERSION = 2
 
 
 def canonical(value: Any) -> bytes:
@@ -171,22 +171,29 @@ def pareto(rows: list[dict]) -> list[dict]:
 def verify(problem: Any, result: dict) -> int:
     """Replay exact using serialized witnesses and check every commit clock."""
     budget = result["config"]["budget_s"]
+    spatial_cutoff, tail_cutoff = stage_deadlines(budget)
     for event in result["upper_history"]:
-        assert 0 <= event["elapsed_s"] < .98*budget
+        assert 0 <= event["elapsed_s"] < tail_cutoff
     count = 0
     for pulse in result["pulses"]:
         for block in pulse["blocks"]:
             for key in ("committed_s", "aligned_s"):
                 if block.get(key) is not None:
-                    assert 0 <= block[key] < .94*budget
+                    assert 0 <= block[key] < spatial_cutoff
+            if (saved := block.get("aligned_witness")) is not None:
+                e = cert(problem, saved).evaluation
+                assert e.feasible and (e.flow,e.bill,e.tou,e.demand) == (
+                    saved["flow"],saved["bill"],saved["tou"],tuple(saved["demand"])
+                )
+                count += 1
         for root in pulse["roots"]:
             if root.get("admitted"):
-                assert 0 <= root["committed_s"] < .94*budget
+                assert 0 <= root["committed_s"] < spatial_cutoff
                 independent(problem, root["anchor"], root["cap"], root["primal"], root["certificate"])
                 count += 1
-        assert 0 <= pulse["elapsed_s"] < .94*budget
+        assert 0 <= pulse["elapsed_s"] < spatial_cutoff
         if pulse["lp_seconds"]:
-            assert pulse["elapsed_s"]+pulse["lp_seconds"] < .94*budget
+            assert pulse["elapsed_s"]+pulse["lp_seconds"] < spatial_cutoff
     assert sum(p["lp_seconds"] for p in result["pulses"]) < .01*budget
     for key in ("pre_lp", "archive"):
         for v in result[key]:
@@ -231,19 +238,20 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     problem = replace(load_instance(instance), power_model=PowerModel(*model))
     frame = physical_frame(problem)
     budget = config["budget_s"]
+    spatial_cutoff, tail_cutoff = stage_deadlines(budget)
     loaded: list[str] = []
     expander = prepare(weights, loaded)
     arm, seed = config["arm"], config["seed"]
     from random import Random
     pulse = DualPulse(arm, budget, Random(derive(seed, "pdcs-block"))) if arm != "base" else None
     terminal = partial(neural_terminal, prepare=lambda: expander,
-                       t1_budget_share=.5, pass1_budget_share=1., dedup_terminal_sources=False)
+                       t1_budget_share=.5, pass1_budget_share=1., handoff_guard=True)
     result = search_spatial(
-        problem, seed, .98*budget, started_at=started, est_only=True,
+        problem, seed, tail_cutoff, started_at=started, est_only=True,
         optimize_est=True, terminal_polish=True, terminal_pass=terminal,
         macro_selector=StateTrigger(), protect_macro_parent_slots=True,
         retain_proposal_trace=False, compact_seen=True, committed_terminal_prefix=True,
-        spatial_fraction=.94/.98, pulse=pulse,
+        spatial_fraction=spatial_cutoff/tail_cutoff, pulse=pulse,
     )
     pre_lp = result["archive"]
     if not pre_lp or not result["initialization"]:
@@ -254,6 +262,8 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     maximum = max(v["flow"] for v in pre_lp)
     labels = [(f"{r:.2f}", r*minimum) for r in RATIOS]+[("max", maximum)]
     slots = []
+    replayed = {}
+    lp_started = perf_counter()-started
     for index, (label, cap) in enumerate(labels):
         t = perf_counter()
         remaining = started + budget - t
@@ -262,12 +272,11 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
         if remaining > .003:
             # A reserved slice gives later caps a chance even if an earlier one times out.
             hard = min(t+2., t+max(.040, .98*remaining/(8-index)), started+budget)
-            def key(v: dict) -> tuple:
-                if v["flow"] <= cap+EPS:
-                    return (0, v["bill"], v["flow"], v["ms"], v["os"])
-                return (1, v["flow"], v["bill"], v["ms"], v["os"])
-            anchor = min(pre_lp, key=key)
-            candidate = cert(problem, anchor)
+            anchor = cap_anchor(pre_lp, cap)
+            key_id = id(anchor)
+            if key_id not in replayed:
+                replayed[key_id] = cert(problem, anchor)
+            candidate = replayed[key_id]
             witness, note = oneb(problem, candidate, cap, deadline=hard, diagnostics=False)
             point = row(witness) if witness is not None else None
             instant = perf_counter()
@@ -288,6 +297,7 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
         initial_sha256=sha256(canonical(result["initialization"])).hexdigest(),
         initialized=len(result["initialization"]), upper_counts=result["counts"],
         upper_history=result["history"], t1_loaded=loaded, terminal=t1,
+        spatial_cutoff_s=spatial_cutoff, tail_cutoff_s=tail_cutoff, lp_started_s=lp_started,
         slots=slots, pre_lp=pre_lp, archive=pareto(pre_lp+[s["cert"] for s in slots if s["cert"]]),
         pulses=pulse.ledger if pulse is not None else [], wall_s=perf_counter()-started,
     )

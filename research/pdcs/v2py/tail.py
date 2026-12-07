@@ -39,6 +39,14 @@ def physical_row(c: Candidate) -> dict[str, Any]:
     }
 
 
+def stage_deadlines(budget: float) -> tuple[float, float]:
+    """Reserve the eight LP slots and a bounded inter-stage handoff buffer."""
+    reserve = max(2.5, .02*budget) if budget >= 120. else max(.02*budget, min(1.2, .08*budget))
+    guard = min(.15, .012*budget)
+    cutoff = budget-reserve-guard
+    return cutoff-.04*budget, cutoff
+
+
 def neural_terminal(
     problem: ProblemInstance,
     archive: Archive,
@@ -59,6 +67,7 @@ def neural_terminal(
     chained_scan: bool = False,
     pass1_alternatives: int = 3,
     alternate_peak_only: bool = False,
+    handoff_guard: bool = False,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Expand timing witnesses and refine, optionally using a deduplicated handoff."""
     started = elapsed()
@@ -98,7 +107,7 @@ def neural_terminal(
     for ms in order:
         if engine is None or elapsed() >= expansion_cutoff:
             break
-        if dedup_terminal_sources:
+        if dedup_terminal_sources or handoff_guard:
             batch_start = elapsed()
             if batch_start + 1.25 * batch_max + 0.005 >= expansion_cutoff:
                 break
@@ -117,7 +126,7 @@ def neural_terminal(
             break
         finally:
             times["infer_s"] += perf_counter() - began
-        if dedup_terminal_sources:
+        if dedup_terminal_sources or handoff_guard:
             batch_max = max(batch_max, elapsed() - batch_start)
         expansion_batches += 1
         assert len(batch["feasible"]) == 20 and batch["feasible"].all()
@@ -208,6 +217,11 @@ def neural_terminal(
             pass1_start + (cutoff_s - pass1_start) * 0.5,
             cutoff_s - pass1_fork_reserve_s - 0.35,
         )
+    if handoff_guard:
+        scale = max(.5, len(problem.jobs)/100)
+        chain_options["dispatch_floor_s"] = {
+            "right_shift": .06*scale, "active_pack": .18*scale, "peak_coalition": .30*scale,
+        }
     if elapsed() < cutoff_s:
         archive, polish, updates = refine_archive(
             problem,

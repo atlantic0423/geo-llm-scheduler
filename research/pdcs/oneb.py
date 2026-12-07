@@ -46,6 +46,16 @@ def row(candidate: Candidate) -> dict[str, Any]:
                 demand=e.demand, tou=e.tou, origin=candidate.origin)
 
 
+def cap_anchor(rows: list[dict[str, Any]], cap: float) -> dict[str, Any]:
+    """Choose the cheapest on-cap anchor using a uniform in-memory/JSON tie key."""
+    def key(candidate: dict[str, Any]) -> tuple:
+        flow, bill = candidate["flow"], candidate["bill"]
+        identity = tuple(candidate["ms"]), tuple(candidate["os"])
+        return (0, bill, flow, *identity) if flow <= cap+EPS else (1, flow, bill, *identity)
+
+    return min(rows,key=key)
+
+
 def proven_lower(model,n):
     """Propagate lower bounds without the Flow or free-peak rows of 1B."""
     _,a,b,bounds,tags,_=model
@@ -118,7 +128,7 @@ def oneb(
     """Solve one fixed cell, with zero gap and independent exact certification."""
     start=clock(); stop=min(start+2.0,deadline) if deadline is not None else start+2.0
     info=dict(fired=0,solves=0,status=None,displacement=0.,passes=0,reconstructed=False,safe_gap=0.,
-       solve_s=0.,initial_failure=None)
+       solve_s=0.,initial_failure=None,exact_checks=0)
     def done(why,v=None):
         info.update(outcome=why,wall_s=clock()-start)
         if v is not None and clock()>=stop:info['outcome']='deadline';return None,info
@@ -162,6 +172,7 @@ def oneb(
         info.update(row_residual=r,bound_violation=bv)
         if not np.isfinite(dx).all():return None,'non_finite'
         if r>EPS or bv>EPS:return None,'row_or_bound'
+        info['exact_checks'] += 1
         v=certify(p,q.genotype,s,'stage0_zero_gap')
         if not v.evaluation.feasible:return None,'resource_or_precedence'
         er=abs(b(v)-target);info['bill_error']=er

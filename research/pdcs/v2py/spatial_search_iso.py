@@ -58,7 +58,7 @@ from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL, close, less
 from .engine import PythonBatchEngine as BatchEngine
 from .pulse import DualPulse
-from geo_llm_scheduler.evaluation.exact import evaluate
+from ..oneb import row as exact_row
 from .canonical import CanonicalMachines, machine_groups
 
 if TYPE_CHECKING:
@@ -1318,34 +1318,37 @@ def search_spatial(
             observe_draw(trace)
         pending = None
 
-    def pulse_admit(candidate: Candidate) -> bool:
+    def pulse_admit(candidate: Candidate) -> float | None:
         nonlocal archive, archive_front
         check()
-        score = evaluate(problem, candidate.genotype, candidate.schedule)
-        if not score.feasible:
+        # The two callers (1B and anchored decoder) create immutable candidates
+        # only after exact. The run receipt is replayed separately.
+        if not candidate.evaluation.feasible:
             raise AssertionError("A spatial timing feedback witness failed exact")
         staged = copy.copy(archive)
         staged.members = list(archive.members)
-        candidate = replace(candidate, evaluation=score)
         inserted = staged.consider(candidate)
         shape = _objectives(staged)
         completion = elapsed()
         if completion >= spatial_cutoff:
-            return False
+            return None
         archive = staged
-        counts["python_exact_checks"] += 1
+        counts["pulse_exact_reuses"] += 1
         if inserted and on_archive_admission is not None:
             on_archive_admission(stage, completion, candidate)
         if shape != archive_front:
             archive_front = shape
             record_front(dict(elapsed_s=completion, front=shape,
                               exact=exact_index(), archive_attempts=archive.attempts))
-        return inserted
+        return completion if inserted else None
 
     def pulse_step(label: str) -> None:
         assert pulse is not None
         proposals = pulse.run(label, domain, tuple(archive.members), began,
-                              spatial_cutoff, pulse_admit)
+                              spatial_cutoff, pulse_admit, lambda ms: seen_key(ms) in seen)
+        counts["pulse_lp_exact_checks"] += sum(
+            item.get("exact_checks", 0) for item in pulse.ledger[-1]["roots"]
+        )
         for parent, block in proposals:
             check()
             ms = block.mutation.ms
@@ -1353,7 +1356,8 @@ def search_spatial(
             record: dict[str, Any] = {
                 "ms_id": _digest(ms), "source": block.source, "receiver": block.receiver,
                 "size": len(block.mutation.touched), "windows": block.windows,
-                "atom_sizes": block.atomic_sizes, "prefix_deficits": block.prefix_deficits,
+                "atom_sizes": block.atomic_sizes, "atom_windows": block.atom_windows,
+                "prefix_deficits": block.prefix_deficits,
                 "crossed_proxy_barrier": block.crossed_proxy_barrier,
                 "estimated_tou_saving": block.estimated_tou_saving,
                 "estimated_entry": block.estimated_entry,
@@ -1378,9 +1382,11 @@ def search_spatial(
             if block.anchors is not None and spatial_cutoff-elapsed() > .02:
                 aligned = engine.aligned_candidate(ms, block.anchors)
                 if aligned is not None and elapsed() < spatial_cutoff:
-                    accepted = pulse_admit(aligned)
+                    counts["python_exact_checks"] += 1
+                    committed = pulse_admit(aligned)
                     record.update(aligned_objectives=aligned.evaluation.objectives,
-                                  aligned_admitted=accepted, aligned_s=elapsed() if accepted else None)
+                                  aligned_witness=exact_row(aligned),
+                                  aligned_admitted=committed is not None, aligned_s=committed)
 
     def spatial_loop() -> None:
         nonlocal stopped, pending, active_second_mode

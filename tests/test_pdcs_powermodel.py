@@ -189,3 +189,107 @@ def test_legacy_historical_regression():
     finally:
         sys.modules.pop(module.__name__,None)
 
+def test_coalition_spreads_one_cheap_segment_and_certifies_undrifted_anchors():
+    base, _, _ = block_fixture()
+    source = Region("source", (Tariff(0., 3600., 4.),), 20.)
+    receiver = Region("receiver", (Tariff(0., 350., 10.), Tariff(350., 3600., .2)), 18.)
+    jobs = tuple(replace(j, prefill=Profile(250., .8, 1.), decode=Profile(80., .8, 1.))
+                 for j in base.jobs)
+    p = replace(base, jobs=jobs, regions=(source, receiver))
+    engine = PythonBatchEngine(p)
+    root = engine.build_witnesses((0, 0)*len(p.jobs)).candidate
+    assert root is not None
+    search = CoalitionSearch(SpatialDomain(p), Random(4))
+    assert {0,1,2} <= search._window_targets(root, 1, (0,), None).keys()
+    assert search._window_targets(root, 1, (0,), None)[0] == 350.
+    blocks = search.propose(root, "coalition_nodual")
+    assert [len(x.mutation.touched) for x in blocks] == [4,8]
+    final = blocks[-1]
+    assert len(set(final.atom_windows)) >= 2
+    assert final.anchors is not None and min(final.anchors[::2]) >= 350.
+    direct = certify(p, replace(root.genotype, ms=final.mutation.ms), final.anchors, "trial")
+    assert direct.evaluation.feasible
+    aligned = engine.aligned_candidate(final.mutation.ms, final.anchors)
+    assert aligned is not None and aligned.schedule.starts == final.anchors
+
+
+def test_seen_top_route_explores_another_without_exceeding_common_sizes():
+    p, root, _ = block_fixture()
+    other = replace(p.regions[1], name="alternative", demand_rate=21.)
+    p = replace(p, regions=(*p.regions, other),
+                instances=(*p.instances, replace(p.instances[1], name="alternative", region=2)))
+    root = certify(p, root.genotype, root.schedule.starts, "fixture")
+    search = CoalitionSearch(SpatialDomain(p), Random(1))
+    first = search.propose(root, "coalition_nodual")
+    assert {x.receiver for x in first} == {1}
+    log = []
+    forbidden = {x.mutation.ms for x in first}
+    result = search.propose(root, "coalition_nodual", seen=forbidden.__contains__, route_log=log)
+    assert {x.receiver for x in result} == {2}
+    assert [len(x.mutation.touched) for x in result] == [4,8]
+    assert log[0]["seen"] == 2 and log[1]["emitted"] == [4,8]
+    assert search.propose(root, "coalition_nodual", allowed=lambda: False) == ()
+
+
+@pytest.mark.parametrize("budget, min_lp", [(5., .4), (18., 1.2), (120., 2.5), (1200., 24.), (2400., 48.)])
+def test_stage_deadlines_reserve_lp_and_preserve_total_budget(budget, min_lp):
+    from research.pdcs.v2py.tail import stage_deadlines
+    upper, tail = stage_deadlines(budget)
+    assert 0 < upper < tail < budget
+    assert tail-upper == pytest.approx(.04*budget)
+    assert budget-tail >= min_lp
+
+def test_pulse_admission_reuses_the_certified_candidate(monkeypatch):
+    from research.pdcs.v2py import spatial_search_iso as search
+
+    p, root, _ = block_fixture(.35)
+
+    def repeated_exact(*args):
+        pytest.fail("The archive admission path must use the immutable exact score")
+
+    monkeypatch.setattr(search, "evaluate", repeated_exact, raising=False)
+
+    class Pulse:
+        arm = "pdcs_full"
+        ledger = []
+
+        def due(self, *unused):
+            return "fixture" if not self.ledger else None
+
+        def run(self, label, domain, members, started, cutoff, admit, seen):
+            self.ledger.append({"roots": []})
+            admit(root)
+            return ()
+
+    result = search.search_spatial(p, 17, 15., est_only=True, optimize_est=True,
+                                   capacity=2, max_proposals=2, pulse=Pulse())
+    assert result["counts"]["pulse_exact_reuses"] == 1
+
+
+def test_terminal_dispatch_reserve_stops_before_a_known_expensive_step(monkeypatch):
+    from random import Random
+    from geo_llm_scheduler.archive.pareto import Archive
+    from geo_llm_scheduler.neural_timing import terminal_refine
+
+    p, root, _ = block_fixture()
+    archive = Archive()
+    archive.consider(root)
+
+    def expensive_proposal(*args):
+        pytest.fail("A proposal that cannot fit in the handoff window was dispatched")
+
+    monkeypatch.setattr(terminal_refine, "_OPERATORS", (("costly", expensive_proposal),))
+    result, ledger, history = terminal_refine.refine_archive(
+        p, archive, Random(4), lambda: .95, 1., dispatch_floor_s={"costly": .1})
+    assert result is archive and not history
+    assert ledger["stop"] == "dispatch_guard" and ledger["calls"] == []
+
+
+def test_terminal_cap_anchor_accepts_mixed_serialized_order_types():
+    from research.pdcs.oneb import cap_anchor
+
+    common = dict(flow=10., bill=3., ms=(0, 0, 1, 1))
+    explicit = dict(common, os=(0, 1, 0, 1))
+    default = dict(common, os=[0, 0, 1, 1])
+    assert cap_anchor([explicit, default], 10.) is default
+    assert cap_anchor([explicit, default], 9.) is default

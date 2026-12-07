@@ -4,15 +4,14 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from math import ceil, inf
+from math import ceil
 from random import Random
-from time import perf_counter
 
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
 from geo_llm_scheduler.neural_timing.spatial_moves import (
     Mutation, Pair, SpatialDomain, apply_moves,
 )
-from geo_llm_scheduler.scheduling.resources import ResourceCalendar
+from geo_llm_scheduler.scheduling.resources import ResourceCalendar, _earliest_intervals
 
 from ..duals import DualMap
 
@@ -36,15 +35,20 @@ class Block:
     estimated_flow_change: float
     crossed_proxy_barrier: bool
     prefix_deficits: int
+    atom_windows: tuple[int, ...] = ()
+
+
+_Member = tuple[int, Pair, float, float]
+_Interval = tuple[int, float, float]
+_MS = tuple[int, ...]
 
 
 @dataclass(frozen=True)
-class _Unit:
-    jobs: tuple[int, ...]
-    saving: float
-    members: tuple[tuple[int, Pair, float, float], ...]
-    added: tuple[tuple[int, float], ...]
-    removed: tuple[tuple[int, float], ...]
+class _Placement:
+    members: tuple[_Member, ...]
+    added: dict[int, list[_Interval]]
+    cash: float
+    peak: float
     flow: float
     window: int
 
@@ -77,6 +81,8 @@ class CoalitionSearch:
         self.min_price = tuple(min(t.price for t in r.tariffs) for r in self.p.regions)
         self.horizon = min(r.tariffs[-1].end for r in self.p.regions)
         self.duration = tuple(self.p.profile(o).duration for o in range(self.p.operation_count))
+        self._cheap = tuple(tuple(sorted(r.tariffs, key=lambda t: (t.price, t.start))[:3])
+                            for r in self.p.regions)
 
     def _routes(
         self, parent: Candidate, dual: DualMap | None
@@ -164,92 +170,128 @@ class CoalitionSearch:
                     _window_area(dw,a,b,k)
         return energy, tuple(sorted(dw.items()))
 
-    def _unit(
-        self, parent: Candidate, src: int, dst: int, jobs: tuple[int,...],
-        background: Mapping[int, Sequence[tuple[int,float,float]]],
-        pressure: int | None, dual: DualMap | None,
-    ) -> _Unit | None:
-        p = self.p
-        starts = parent.schedule.starts
-        ms = parent.genotype.ms
-        ops = frozenset(o for j in jobs for o in (2*j,2*j+1))
-        old = {ms[o]: [] for o in ops}
-        saved, removed = self._deltas(src,old,ops,background)
-        opportunities = {int(starts[2*jobs[0]]//WINDOW), int(max(p.jobs[j].release for j in jobs)//WINDOW)}
-        for tariff in sorted(p.regions[dst].tariffs, key=lambda x:(x.price,x.start))[:3]:
-            window=max(int(tariff.start//WINDOW), int(max(p.jobs[j].release for j in jobs)//WINDOW))
-            if window*WINDOW < tariff.end:
-                opportunities.add(window)
+    def _window_targets(
+        self, parent: Candidate, dst: int, jobs: tuple[int, ...], dual: DualMap | None
+    ) -> dict[int, float]:
+        release = max(self.p.jobs[j].release for j in jobs)
+        first = parent.schedule.starts[2*jobs[0]]
+        targets: dict[int, float] = {}
+
+        def add(onset: float) -> None:
+            if onset < self.horizon:
+                win = int(onset // WINDOW)
+                targets.setdefault(win, onset)
+
+        # Each of the least expensive segments can supply multiple windows,
+        # including a partial first window whose tariff changes mid-window.
+        for tariff in self._cheap[dst]:
+            onset = max(release, tariff.start)
+            win = int(onset // WINDOW)
+            for target in (onset, (win+1)*WINDOW, (win+2)*WINDOW):
+                if target < tariff.end:
+                    add(target)
+        add(release)
+        add(max(release, first))
+        if dual is not None:
+            nearby = sorted((w for r,w in dual.slack_zero_windows if r == dst),
+                            key=lambda w: abs(w-int(first//WINDOW)))
+            for win in nearby[:2]:
+                if (win+1)*WINDOW > release:
+                    add(max(release, win*WINDOW))
+        return targets
+
+    def _place(
+        self, parent: Candidate, dst: int, jobs: tuple[int, ...], onset: float,
+        calendar: ResourceCalendar,
+    ) -> tuple[_Member, ...]:
+        """Try one window against the shared calendar with a private atom overlay."""
+        trial: dict[int, list[_Interval]] = defaultdict(list)
+        members: list[_Member] = []
+
+        def earliest(machine: int, operation: int, target: float) -> float:
+            if not trial[machine]:
+                return calendar.earliest(machine, operation, target)
+            return _earliest_intervals(self.p, machine, operation, target,
+                                       sorted(calendar.items[machine]+trial[machine]))
+
+        for j in jobs:
+            o = 2*j
+            release = max(self.p.jobs[j].release, onset)
+            paths = self.domain.groups[j][dst]
+            prefill = {m: earliest(m, o, release) for m in dict.fromkeys(m for m, _ in paths)}
+            options = []
+            for mp, md in paths:
+                ps = prefill[mp]
+                ready = ps+self.duration[o]+(self.p.jobs[j].kv_delay if mp != md else 0.)
+                ds = earliest(md, o+1, ready)
+                end = ds+self.duration[o+1]
+                if end <= self.horizon:
+                    colocated = bool(members and (mp, md) == members[0][1])
+                    options.append((end, not colocated, mp != md, ps, ds, mp, md))
+            if not options:
+                return ()
+            end, _, _, ps, ds, mp, md = min(options)
+            trial[mp].append((o, ps, ps+self.duration[o]))
+            trial[md].append((o+1, ds, end))
+            members.append((j, (mp, md), ps, ds))
+        return tuple(members)
+
+    def _placement(
+        self, parent: Candidate, dst: int, jobs: tuple[int, ...],
+        calendar: ResourceCalendar, background: Mapping[int, Sequence[_Interval]],
+        placed: dict[int, list[_Interval]], used: Counter[int], dual: DualMap | None,
+        allowed: Callable[[], bool],
+    ) -> _Placement | None:
+        targets = self._window_targets(parent, dst, jobs, dual)
         windows = parent.evaluation.windows[dst]
-        potentials = [] if dual is None else [w for r,w in dual.slack_zero_windows if r==dst]
-        opportunities.update(sorted(potentials, key=lambda w: abs(w-int(starts[2*jobs[0]]//WINDOW)))[:2])
-        best = None
-        best_key = None
-        for win in sorted(opportunities):
-            if win*WINDOW >= self.horizon:
+        region = self.p.regions[dst]
+        original = max(windows, default=0.)
+        order = sorted(targets, key=lambda w: (
+            _cash(self.p, dst, targets[w], min(self.horizon, targets[w]+WINDOW)) * 4
+            + .07*used[w], targets[w]))
+        best: _Placement | None = None
+        best_key: tuple[float, int, float, int] | None = None
+        # Try at most four cheap/current-slack windows per atom. Re-evaluate
+        # target peak on the complete placed prefix and prefer the lower charge.
+        for win in order[:4]:
+            if not allowed():
+                break
+            members = self._place(parent, dst, jobs, targets[win], calendar)
+            if not members:
                 continue
-            calendar = ResourceCalendar(p)
-            placed: dict[int,list[tuple[int,float,float]]] = defaultdict(list)
-            eligible_paths = {j:self.domain.groups[j][dst] for j in jobs}
-            supported = {m for j in jobs for pair in eligible_paths[j] for m in pair}
-            for m in sorted(supported):
-                for o,a,_ in background[m]:
-                    calendar.commit(m,o,a)
-            members = []
+            additions = {m: list(v) for m,v in placed.items()}
             flow = 0.
-            for j in jobs:
-                a = 2*j
-                job=p.jobs[j]
-                onset=max(job.release, win*WINDOW)
-                if starts[a]//WINDOW == win:
-                    onset=max(onset,starts[a])
-                options=[]
-                for mp, md in eligible_paths[j]:
-                    ps=calendar.earliest(mp,a,onset)
-                    ready=ps+self.duration[a]+(job.kv_delay if mp!=md else 0.)
-                    ds=calendar.earliest(md,a+1,ready)
-                    end=ds+self.duration[a+1]
-                    if end<=self.horizon:
-                        same_atom = bool(members and mp == members[0][1][0] and md == members[0][1][1])
-                        options.append((end, not same_atom, mp!=md, ps,ds,mp,md))
-                if not options:
-                    break
-                end,_,_,ps,ds,mp,md=min(options)
-                calendar.commit(mp,a,ps)
-                calendar.commit(md,a+1,ds)
-                placed[mp].append((a,ps,ps+self.duration[a]))
-                placed[md].append((a+1,ds,end))
-                members.append((j,(mp,md),ps,ds))
-                flow += ds-starts[a+1]
-            if len(members) != len(jobs):
-                continue
-            added_cash, added = self._deltas(dst,placed,frozenset(),background)
-            saving=-saved-added_cash
-            new_peak = _peak(windows, dict(added))
-            entry = (new_peak-max(windows,default=0.0))*p.regions[dst].demand_rate
-            temporal = max(0., flow)/1800
-            local = 0 if pressure is None else dict(removed).get(pressure,0.0)
-            key=((saving+.12*max(0.,-local)-.15*entry)/(1.+temporal), -flow, -win)
-            if best_key is None or key>best_key:
-                best_key=key
-                best=_Unit(jobs,saving,tuple(members),added,removed,flow,win)
+            for j, (mp, md), ps, ds in members:
+                for o, m, a in ((2*j, mp, ps), (2*j+1, md, ds)):
+                    additions.setdefault(m, []).append((o, a, a+self.duration[o]))
+                flow += ds-parent.schedule.starts[2*j+1]
+            cash, delta = self._deltas(dst, additions, frozenset(), background)
+            peak = max(0., _peak(windows, dict(delta))-original)*region.demand_rate
+            # Use actual onset window after resource waiting, not the request.
+            actual = min(int(ps//WINDOW) for _,_,ps,_ in members)
+            key = (cash+peak+.00025*max(0., flow), used[actual], flow, actual)
+            if best_key is None or key < best_key:
+                best_key = key
+                best = _Placement(members, additions, cash, peak, flow, actual)
         return best
 
     def propose(
         self, parent: Candidate, mode: str, dual: DualMap | None = None,
         allowed: Callable[[], bool] = lambda: True,
-    ) -> tuple[Block,...]:
-        """Assemble threshold prefixes from the live parent without any job labels."""
-        if mode not in ("coalition_nodual","pdcs_full","random_block"):
+        *,
+        seen: Callable[[_MS], bool] = lambda _: False,
+        route_log: list[dict] | None = None,
+    ) -> tuple[Block, ...]:
+        """Generate common-sized prefixes, retrying bounded alternative directed routes."""
+        if mode not in ("coalition_nodual", "pdcs_full", "random_block"):
             raise ValueError(f"Unknown coalition mode {mode}")
-        routes = self._routes(parent, dual if mode=="pdcs_full" else None)
+        min_jobs = 2 if mode == "random_block" else BLOCK_SIZES[0]
+        routes = [r for r in self._routes(parent, dual if mode=="pdcs_full" else None)
+                  if len(r[3]) >= min_jobs]
         if not routes:
             return ()
         if mode == "random_block":
-            viable = [r for r in routes if len(r[3]) >= 2]
-            if not viable:
-                return ()
-            src,dst,_,jobs=self.rng.choice(viable)
+            src,dst,_,jobs=self.rng.choice(routes)
             jobs=sorted(jobs)
             self.rng.shuffle(jobs)
             blocks=[]
@@ -262,95 +304,118 @@ class CoalitionSearch:
                 blocks.append(Block(mutation,None,src,dst,(),(1,)*k,0.,0.,0.,0.,False,0))
             return tuple(blocks)
 
-        p=self.p
-        ms=parent.genotype.ms
-        starts=parent.schedule.starts
-        bg: dict[int,list[tuple[int,float,float]]] = defaultdict(list)
-        for o,m in enumerate(ms):
-            bg[m].append((o,starts[o],starts[o]+self.duration[o]))
-        # One directed transfer per pulse. Alternate basins appear as the parent changes.
-        src,dst,pressure,jobs=next((r for r in routes if len(r[3])>=2),routes[0])
-        if len(jobs)<2:
-            return ()
-        jobs=sorted(jobs,key=lambda j:(
-            -(sum(p.load_kw(o,ms[o])*self.duration[o] for o in (2*j,2*j+1))
-              if p.power_model.beta<.25 else sum(self.duration[o] for o in (2*j,2*j+1))),
-            starts[2*j], j,
-        ))[:64]
-        collection_limit = perf_counter() + .07
-        atoms = self._atoms(jobs,starts,ms)
-        units=[]
-        for jobs_ in atoms:
-            if not allowed() or perf_counter() >= collection_limit:
+        bg: dict[int, list[_Interval]] = defaultdict(list)
+        for o,m in enumerate(parent.genotype.ms):
+            a = parent.schedule.starts[o]
+            bg[m].append((o, a, a+self.duration[o]))
+
+        winners: dict[int, Block] = {}
+        for src,dst,pressure,jobs in routes[:3]:
+            if not allowed():
                 break
-            unit=self._unit(parent,src,dst,jobs_,bg,pressure,dual)
-            if unit is not None:
-                units.append(unit)
-        return self._assemble(parent,mode,src,dst,units,bg,allowed)
+            examined = dict(source=src, receiver=dst, jobs=len(jobs), seen=0, emitted=[],
+                            unplaced_atoms=0, ended="completed")
+            if route_log is not None:
+                route_log.append(examined)
+            self._assemble(parent, mode, src, dst, pressure, jobs, bg, dual, allowed,
+                           seen, winners, examined)
+            # Common sizes, with at most four complete evaluations per pulse.
+            if len(winners) == len(BLOCK_SIZES):
+                break
+        return tuple(winners[k] for k in sorted(winners))
 
     def _assemble(
-        self, parent: Candidate, mode: str, src: int, dst: int, units: list[_Unit],
-        background: Mapping[int, Sequence[tuple[int,float,float]]],
-        allowed: Callable[[], bool],
-    ) -> tuple[Block,...]:
-        p=self.p
-        out=[]
-        moves: dict[int,Pair]={}
-        anchors=list(parent.schedule.starts)
-        used: Counter[int]=Counter()
-        sizes=[]
-        to_add: dict[int,list[tuple[int,float,float]]] = defaultdict(list)
-        to_remove: dict[int,list[tuple[int,float,float]]] = defaultdict(list)
+        self, parent: Candidate, mode: str, src: int, dst: int, pressure: int | None,
+        jobs: list[int], background: Mapping[int, Sequence[_Interval]], dual: DualMap | None,
+        allowed: Callable[[], bool], seen: Callable[[_MS], bool], winners: dict[int, Block],
+        examined: dict,
+    ) -> None:
+        p = self.p
+        ms = parent.genotype.ms
+        starts = parent.schedule.starts
+        jobs = sorted(jobs, key=lambda j: (
+            -(sum(p.load_kw(o, ms[o])*self.duration[o] for o in (2*j, 2*j+1))
+              if p.power_model.beta < .25 else self.duration[2*j]+self.duration[2*j+1]),
+            starts[2*j], j,
+        ))[:48]
+        atoms = self._atoms(jobs, starts, ms)
+        candidate_atoms = []
+        for atom in atoms:
+            if not allowed():
+                examined["ended"] = "proposal_deadline"
+                break
+            removed = frozenset(o for j in atom for o in (2*j, 2*j+1))
+            src_machines: dict[int, list[_Interval]] = {ms[o]: [] for o in removed}
+            cash, delta = self._deltas(src, src_machines, removed, background)
+            pressure_gain = 0. if pressure is None else max(0., -dict(delta).get(pressure, 0.))
+            candidate_atoms.append(((-cash+.12*pressure_gain)/len(atom), atom))
+        atoms = [atom for _,atom in sorted(candidate_atoms, key=lambda a: (-a[0], a[1]))]
+        calendar = ResourceCalendar(p)
+        for m in range(len(p.instances)):
+            if p.instances[m].region == dst:
+                for o,a,_ in background[m]:
+                    calendar.commit(m,o,a)
+        moves: dict[int, Pair] = {}
+        anchors = list(starts)
+        used: Counter[int] = Counter()
+        sizes: list[int] = []
+        atom_windows: list[int] = []
+        to_add: dict[int, list[_Interval]] = {}
+        to_remove: dict[int, list[_Interval]] = {}
         removed_ops: set[int] = set()
-        target=parent.evaluation.windows[dst]
-        source=parent.evaluation.windows[src]
-        sr,dr=p.regions[src].demand_rate,p.regions[dst].demand_rate
-        totals=0.
-        flow=0.
-        crossed=False
-        deficit=0
-        goals = iter(_sizes(len(self.p.jobs)))
-        goal = next(goals, None)
-        while units and goal is not None and allowed():
-            def score(v: _Unit) -> tuple[float,float,int,int]:
-                return (
-                    v.saving/(1+max(0.,v.flow)/900)-.15*used[v.window],
-                    v.saving, -v.window, -v.jobs[0],
-                )
-            viable = [unit for unit in units if len(unit.jobs) <= goal-len(moves)]
-            if not viable:
-                goal = next(goals, None)
+        source = parent.evaluation.windows[src]
+        sr = p.regions[src].demand_rate
+        flow = 0.
+        crossed = False
+        deficit = 0
+        tried = 0
+        for goal in _sizes(len(jobs)):
+            while len(moves) < goal:
+                if not allowed():
+                    examined["ended"] = "proposal_deadline"
+                    return
+                i = next((i for i,a in enumerate(atoms) if len(a) <= goal-len(moves)), None)
+                if i is None:
+                    break
+                atom = atoms.pop(i)
+                tried += 1
+                placed = self._placement(parent, dst, atom, calendar, background, to_add, used,
+                                         dual, allowed)
+                if placed is None:
+                    examined["unplaced_atoms"] += 1
+                    # Don't consume the entire route budget on repeated impossible atoms.
+                    if tried >= 4 and len(moves) < 2 and examined["unplaced_atoms"] >= 3:
+                        break
+                    continue
+                to_add = placed.added
+                for j, (mp, md), ps, ds in placed.members:
+                    moves[j] = mp,md
+                    anchors[2*j:2*j+2] = ps,ds
+                    for o,m,a in ((2*j,mp,ps),(2*j+1,md,ds)):
+                        calendar.commit(m,o,a)
+                        to_remove.setdefault(ms[o], [])
+                        removed_ops.add(o)
+                sizes.append(len(atom))
+                flow += placed.flow
+                used[placed.window] += 1
+                atom_windows.append(placed.window)
+                removed_cash, removed = self._deltas(src,to_remove,frozenset(removed_ops),background)
+                totals = -removed_cash-placed.cash
+                entry = placed.peak
+                relieved = max(0.,max(source,default=0.)-_peak(source,dict(removed)))*sr
+                hit = totals+relieved > entry+1e-9
+                deficit += not hit
+                crossed = crossed or hit
+            if len(moves) != goal or goal in winners:
                 continue
-            u=max(viable,key=score)
-            units.remove(u)
-            for j,pair,ps,ds in u.members:
-                moves[j]=pair
-                anchors[2*j:2*j+2]=(ps,ds)
-            sizes.append(len(u.jobs))
-            used[u.window]+=1
-            for j, (mp, md), ps, ds in u.members:
-                for o, m, a in ((2*j, mp, ps), (2*j+1, md, ds)):
-                    to_add[m].append((o, a, a+self.duration[o]))
-                    to_remove[parent.genotype.ms[o]]
-                    removed_ops.add(o)
-            removed_cash, removed = self._deltas(src,to_remove,frozenset(removed_ops),background)
-            added_cash, added = self._deltas(dst,to_add,frozenset(),background)
-            totals = -removed_cash-added_cash
-            flow+=u.flow
-            entry=max(0.,_peak(target,dict(added))-max(target,default=0.))*dr
-            relieved=max(0.,max(source,default=0.)-_peak(source,dict(removed)))*sr
-            hit=totals+relieved>entry+1e-9
-            if not hit:
-                deficit+=1
-            crossed=crossed or hit
-            if len(moves) != goal:
+            mutation = apply_moves(p,parent.genotype.ms,mode,moves)
+            assert mutation is not None
+            if seen(mutation.ms):
+                examined["seen"] += 1
                 continue
-            goal = next(goals, None)
-            m=apply_moves(p,parent.genotype.ms,mode,moves)
-            assert m is not None
-            out.append(Block(m,tuple(anchors),src,dst,tuple(sorted(used)),tuple(sizes),
-                             totals,entry,relieved,flow,crossed,deficit))
-        return tuple(out)
+            examined["emitted"].append(goal)
+            winners[goal] = Block(mutation, tuple(anchors), src, dst, tuple(sorted(used)), tuple(sizes),
+                                  totals, entry, relieved, flow, crossed, deficit, tuple(atom_windows))
 
 
 def _peak(windows: Sequence[float], delta: Mapping[int,float]) -> float:

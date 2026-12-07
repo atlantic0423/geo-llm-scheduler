@@ -6,7 +6,7 @@ import copy
 import math
 from bisect import bisect_left, insort
 from collections import Counter
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from random import Random
 from typing import Any
@@ -114,6 +114,7 @@ def refine_archive(
     pass1_alternatives: int = 3,
     alternate_peak_only: bool = False,
     done_physical_keys: set[PhysicalKey] | None = None,
+    dispatch_floor_s: Mapping[str, float] | None = None,
 ) -> tuple[Archive, dict[str, Any], list[dict[str, Any]]]:
     """Spend the remaining common wall budget on exact terminal archive admission.
 
@@ -162,6 +163,7 @@ def refine_archive(
     visits_count = 0
     tariff_end = min(r.tariffs[-1].end for r in problem.regions) if dedup_terminal_sources else None
     late_proposal = late_exact = 0.0
+    operator_seconds: dict[str, float] = {}
     targets: list[Point] = []
     target_ms: dict[Point, set[tuple[int, ...]]] = {}
 
@@ -274,6 +276,12 @@ def refine_archive(
                 if call_start >= limit:
                     limit, phase = yield "deadline"
                     call_start = elapsed()
+                if dispatch_floor_s is not None:
+                    expected = max(dispatch_floor_s.get(name, 0.),
+                                   1.35*operator_seconds.get(name, 0.))
+                    if call_start + expected >= limit:
+                        limit, phase = yield "dispatch_guard"
+                        call_start = elapsed()
                 if dedup_terminal_sources and call_start + 1.25 * late_proposal + 0.005 >= limit:
                     limit, phase = yield "dispatch_guard"
                     call_start = elapsed()
@@ -284,6 +292,8 @@ def refine_archive(
                     visits_count += 1
                 batch = propose(problem, incumbent, _CANDIDATES_PER_CALL, _CONFIG, rng)
                 proposed = elapsed()
+                if dispatch_floor_s is not None:
+                    operator_seconds[name] = max(operator_seconds.get(name, 0.), proposed-call_start)
                 if dedup_terminal_sources:
                     late_proposal = max(late_proposal, proposed - call_start)
                 call: dict[str, Any] = {

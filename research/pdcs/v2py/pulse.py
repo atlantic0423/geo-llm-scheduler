@@ -63,7 +63,8 @@ class DualPulse:
 
     def run(
         self, label: str, domain: SpatialDomain, members: Sequence[Candidate],
-        started: float, cutoff_s: float, admit: Callable[[Candidate], bool],
+        started: float, cutoff_s: float, admit: Callable[[Candidate], float | None],
+        seen: Callable[[tuple[int, ...]], bool],
     ) -> tuple[tuple[Candidate,Block], ...]:
         """Read local duals and prepare one directed block batch under the run clock."""
         if not members:
@@ -103,7 +104,7 @@ class DualPulse:
                 self.lp_seconds+=dt
                 record["lp_seconds"]+=dt
                 ev=dict(corner=corner,cap=cap,wall_s=dt,outcome=note["outcome"],
-                        solves=note["solves"],admitted=False,dual=None)
+                        exact_checks=note.get("exact_checks", 0), solves=note["solves"],admitted=False,dual=None)
                 if v is not None and duals:
                     dual=duals[0]
                     ev["dual"]=dual.as_dict()
@@ -116,10 +117,10 @@ class DualPulse:
                         v.evaluation.flow < c.evaluation.flow-1e-7
                         and v.evaluation.bill <= c.evaluation.bill+1e-7
                     ):
-                        ev["admitted"]=admit(v)
-                        if ev["admitted"]:
-                            ev.update(primal=row(v), anchor=row(c), certificate=note,
-                                      committed_s=self.clock()-started)
+                        committed = admit(v)
+                        if committed is not None:
+                            ev.update(admitted=True, primal=row(v), anchor=row(c),
+                                      certificate=note, committed_s=committed)
                 record["roots"].append(ev)
         if pairs:
             parent,signal=max(pairs,key=lambda item:(
@@ -133,7 +134,9 @@ class DualPulse:
         record["parent_flow"],record["parent_bill"]=parent.evaluation.objectives
         record["proposal_started_s"]=self.clock()-started
         proposal_deadline=min(cutoff-.012,self.clock()+min(.25,.012*self.budget))
-        result=self._search.propose(parent,self.arm,signal,lambda:self.clock()<proposal_deadline)
+        record["routes"] = []
+        result = self._search.propose(parent, self.arm, signal, lambda: self.clock() < proposal_deadline,
+                                      seen=seen, route_log=record["routes"])
         record["proposal_seconds"]=self.clock()-started-record["proposal_started_s"]
         return tuple((parent,b) for b in result)
 

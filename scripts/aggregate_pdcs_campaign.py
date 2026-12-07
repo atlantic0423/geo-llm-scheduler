@@ -85,7 +85,8 @@ def table(campaign: Path) -> list[dict]:
         phys_span = [r-v for v,r in zip(phys["ideal"],phys["reference"],strict=True)]
         shared_flow = min(x[0] for x in reference["initial_front"])
         def rate(r):
-            return r["upper_counts"]["evaluated_skeletons"]/(r["config"]["budget_s"]*.94)
+            upper = r.get("spatial_cutoff_s", r["config"]["budget_s"]*.94)
+            return r["upper_counts"]["evaluated_skeletons"]/upper
         base_rate = rate(group["base"]) if "base" in group else None
         for arm, r in sorted(group.items()):
             q = [(v["flow"], v["bill"]) for v in r["archive"]]

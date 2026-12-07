@@ -16,3 +16,4 @@ bash scripts/pdcs_server.sh aggregate runs/quick --out runs/quick/summary
 
 预检复核源码、配置、58 个公开输入与 3 组冻结权重的 SHA256，打印 Python、NumPy、SciPy、HiGHS、PyTorch 和资源信息。随后对公开 F07_50 的两种功率口径各作 5 秒 PDCS 烟雾。正式预算包含该次算法初始化、T1 权重就地加载和所有求解。进程启动时只用合成一任务预热数值运行库。
 
+120 秒及以上的预算，末段八档 LP 保留至少 2.5 秒或总预算的 2%，取较大值。18 秒烟雾为八档 LP 保留 1.2 秒，另留交接余量。所有臂使用同一时钟。到期仍在执行的同步调用可晚返回，其结果不能在截止后提交。
