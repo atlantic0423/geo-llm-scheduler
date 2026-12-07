@@ -59,6 +59,7 @@ from geo_llm_scheduler.utils.numeric import TOL, close, less
 from .engine import PythonBatchEngine as BatchEngine
 from .pulse import DualPulse
 from ..oneb import row as exact_row
+from ..protocol import COMMON_CAPS, hv, physical_id
 from .canonical import CanonicalMachines, machine_groups
 
 if TYPE_CHECKING:
@@ -1011,6 +1012,10 @@ def search_spatial(
         if completion >= spatial_cutoff:
             raise _Deadline
         if trace is not None:
+            if trace.get("family") == "coalition":
+                trace["physical_ids"] = [
+                    physical_id(c.genotype.ms, c.schedule.starts) for c in physical.values()
+                ]
             trace["exact"] = exact_index()
             trace["elapsed_s"] = completion
             trace["est_objectives"] = (
@@ -1344,49 +1349,99 @@ def search_spatial(
 
     def pulse_step(label: str) -> None:
         assert pulse is not None
+        started = elapsed()
+        physical = getattr(pulse, "physical_frame", None)
+
+        def metrics() -> dict[str, float]:
+            assert physical is not None and initial_frame is not None
+            low, ref = physical["ideal"], physical["reference"]
+            return dict(
+                hv_physical=hv(archive_front, low, tuple(b-a for a,b in zip(low,ref,strict=True)), (1.,1.)),
+                hv_initial=hv(archive_front, initial_frame.low, initial_frame.span, initial_frame.reference),
+                min_bill=min(y for _,y in archive_front),
+                front_size=len(archive_front),
+            )
+
+        previous = pulse.ledger[-1] if pulse.ledger else None
+        first = metrics() if physical is not None else None
         proposals = pulse.run(label, domain, tuple(archive.members), began,
                               spatial_cutoff, pulse_admit, lambda ms: seen_key(ms) in seen)
         counts["pulse_lp_exact_checks"] += sum(
             item.get("exact_checks", 0) for item in pulse.ledger[-1]["roots"]
         )
-        for parent, block in proposals:
-            check()
-            ms = block.mutation.ms
-            key = seen_key(ms)
-            record: dict[str, Any] = {
-                "ms_id": _digest(ms), "source": block.source, "receiver": block.receiver,
-                "size": len(block.mutation.touched), "windows": block.windows,
-                "atom_sizes": block.atomic_sizes, "atom_windows": block.atom_windows,
-                "prefix_deficits": block.prefix_deficits,
-                "crossed_proxy_barrier": block.crossed_proxy_barrier,
-                "estimated_tou_saving": block.estimated_tou_saving,
-                "estimated_entry": block.estimated_entry,
-                "estimated_source_peak_saving": block.estimated_source_peak_saving,
-                "estimated_flow_change": block.estimated_flow_change,
-                "parent_objectives": parent.evaluation.objectives,
-            }
-            pulse.ledger[-1]["blocks"].append(record)
-            if key in seen:
-                record["outcome"] = "seen"
-                continue
-            before = archive.insertions
-            trace: dict[str, Any] = {"family": "coalition"}
-            record["outcome"] = "interrupted"
-            retained, _ = transaction(ms, f"pdcs:{pulse.arm}", block.mutation, trace)
-            seen.add(key)
-            point = trace.get("est_objectives")
-            record.update(outcome="exact" if point is not None else "failed",
-                          objectives=point, library=retained,
-                          committed_s=trace.get("elapsed_s"),
-                          admitted=archive.insertions > before)
-            if block.anchors is not None and spatial_cutoff-elapsed() > .02:
-                aligned = engine.aligned_candidate(ms, block.anchors)
-                if aligned is not None and elapsed() < spatial_cutoff:
-                    counts["python_exact_checks"] += 1
-                    committed = pulse_admit(aligned)
-                    record.update(aligned_objectives=aligned.evaluation.objectives,
-                                  aligned_witness=exact_row(aligned),
-                                  aligned_admitted=committed is not None, aligned_s=committed)
+        ledger = pulse.ledger[-1]
+        mid = metrics() if first is not None else None
+        try:
+            for parent, block in proposals:
+                check()
+                ms = block.mutation.ms
+                key = seen_key(ms)
+                record: dict[str, Any] = {
+                    "ms_id": _digest(ms), "source": block.source, "receiver": block.receiver,
+                    "size": len(block.mutation.touched), "windows": block.windows,
+                    "atom_sizes": block.atomic_sizes, "atom_windows": block.atom_windows,
+                    "prefix_deficits": block.prefix_deficits,
+                    "crossed_proxy_barrier": block.crossed_proxy_barrier,
+                    "estimated_tou_saving": block.estimated_tou_saving,
+                    "estimated_entry": block.estimated_entry,
+                    "estimated_source_peak_saving": block.estimated_source_peak_saving,
+                    "estimated_flow_change": block.estimated_flow_change,
+                    "parent_objectives": parent.evaluation.objectives,
+                }
+                pulse.ledger[-1]["blocks"].append(record)
+                if key in seen:
+                    record["outcome"] = "seen"
+                    continue
+                before = archive.insertions
+                trace: dict[str, Any] = {"family": "coalition"}
+                record["outcome"] = "interrupted"
+                retained, _ = transaction(ms, f"pdcs:{pulse.arm}", block.mutation, trace)
+                seen.add(key)
+                point = trace.get("est_objectives")
+                record.update(outcome="exact" if point is not None else "failed",
+                              physical_ids=trace.get("physical_ids", ()), objectives=point, library=retained,
+                              committed_s=trace.get("elapsed_s"),
+                              admitted=archive.insertions > before)
+                if block.anchors is not None and spatial_cutoff-elapsed() > .02:
+                    aligned = engine.aligned_candidate(ms, block.anchors)
+                    if aligned is not None and elapsed() < spatial_cutoff:
+                        counts["python_exact_checks"] += 1
+                        committed = pulse_admit(aligned)
+                        record.update(aligned_objectives=aligned.evaluation.objectives,
+                                      aligned_witness=exact_row(aligned),
+                                      aligned_id=physical_id(aligned.genotype.ms, aligned.schedule.starts),
+                                      aligned_admitted=committed is not None, aligned_s=committed)
+        except _Deadline:
+            ledger["block_deadline"] = True
+            raise
+        finally:
+            if first is not None:
+                assert mid is not None
+                after = metrics()
+                for k,v in first.items():
+                    ledger[f"{k}_before"] = v
+                    ledger[f"{k}_after"] = after[k]
+                for frame_name in ("physical", "initial"):
+                    k = f"hv_{frame_name}"
+                    ledger[f"delta_hv_from_pulse_lp_{frame_name}"] = mid[k]-first[k]
+                    ledger[f"delta_hv_from_blocks_{frame_name}"] = after[k]-mid[k]
+                    ledger[f"inter_pulse_delta_hv_{frame_name}"] = (
+                        first[k]-previous[f"{k}_after"] if previous else None)
+                for k in ("delta_hv_from_pulse_lp", "delta_hv_from_blocks", "inter_pulse_delta_hv"):
+                    ledger[k] = ledger[f"{k}_physical"]
+                shared_flow = min(x for x,_ in initial_front)
+                for block in ledger["blocks"]:
+                    points = [x for x in (block.get("objectives"), block.get("aligned_objectives")) if x is not None]
+                    ledger_caps = {}
+                    for cap in COMMON_CAPS:
+                        label = str(round(cap*100))
+                        ledger_caps[label] = any(
+                            flow <= shared_flow*cap+1e-7 and bill < block["parent_objectives"][1]-1e-7
+                            for flow,bill in points)
+                    block["common_cap_bill_hits"] = ledger_caps
+                ledger["proxy_k_star"] = min((route["proxy_k_star"] for route in ledger["routes"]
+                    if route.get("proxy_k_star") is not None), default=None)
+                ledger["pulse_total_s"] = elapsed()-started
 
     def spatial_loop() -> None:
         nonlocal stopped, pending, active_second_mode

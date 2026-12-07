@@ -10,24 +10,15 @@ from pathlib import Path
 from statistics import median
 from typing import Any
 
-CAPS = (1.05, 1.10, 1.50, 2.00)
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from research.pdcs.protocol import COMMON_CAPS as CAPS, checked_plan, digest, hv, physical_id, run_key
 
 
 def load(path: Path) -> Any:
     """Load a campaign manifest or hashed run."""
     return json.loads(path.read_bytes())
-
-
-def hv(points: list[tuple[float, float]], low: list, span: list, ref: list) -> float:
-    """Compute dominated area after normalization against a fixed reference."""
-    xref, yref = ref
-    ybest, area = yref, 0.
-    for x, y in sorted({((x-low[0])/span[0],(y-low[1])/span[1]) for x,y in points}):
-        if x >= xref or y >= ybest:
-            continue
-        area += (xref-x)*(ybest-y)
-        ybest = y
-    return area
 
 
 def blocks(run: dict, base_flow: float) -> dict:
@@ -55,22 +46,64 @@ def blocks(run: dict, base_flow: float) -> dict:
                 proxy_crossings=sum(r["crossed_proxy_barrier"] for r in rows))
 
 
-def table(campaign: Path) -> list[dict]:
-    """Validate identity, then compute paired metrics with base as throughput denominator."""
-    manifest = load(campaign/"CAMPAIGN.json")
-    configs = manifest["matrix"]
-    expected = {(v["case"],v["regime"],v["seed"],v["arm"]):v for v in configs}
+def checked_runs(campaigns: list[Path]) -> list[dict]:
+    """Read full validated matrices and require every planned run exactly once."""
+    source = None
+    plan = None
+    parsed = []
+    runs: dict[tuple,dict] = {}
+    seen_shards: set[int] = set()
+    for campaign in campaigns:
+        manifest = load(campaign/"CAMPAIGN.json")
+        index = manifest.get("shard_index")
+        if index is None:
+            if len(campaigns) != 1:
+                raise ValueError("Multiple campaign directories require a common global shard plan")
+        else:
+            document = load(campaign/"SHARD_PLAN.json")
+            if plan is None:
+                plan = checked_plan(document)
+            if (document["sha256"] != digest(plan) or document["plan"] != plan
+                    or index in seen_shards or not 0 <= index < len(plan["shards"])
+                    or manifest["shards_total"] != len(plan["shards"])
+                    or plan["source_sha256"] != manifest["source_sha256"]
+                    or manifest["shard_plan_sha256"] != document["sha256"]
+                    or plan["shards"][index] != manifest["matrix"]
+                    or manifest["workers"] != plan["capacities"][index]):
+                raise ValueError("Invalid, duplicated or mismatched shard manifest")
+            seen_shards.add(index)
+        if source is None:
+            source = manifest["source_sha256"]
+        if source != manifest["source_sha256"]:
+            raise ValueError("Mixed campaign source")
+        expected = {run_key(v):v for v in manifest["matrix"]}
+        if len(expected) != len(manifest["matrix"]):
+            raise ValueError("Duplicate planned run")
+        paths = {"__".join(map(str,key))+".json": key for key in expected}
+        if {p.name for p in (campaign/"runs").glob("*.json")} != set(paths):
+            raise ValueError(f"Unexpected or missing run file in {campaign}")
+        parsed.append((campaign, expected, paths))
+    if plan is not None and seen_shards != set(range(len(plan["shards"]))):
+        raise ValueError("The full set of planned shards is required")
+    for campaign,expected,paths in parsed:
+        for name,key in paths.items():
+            doc = load(campaign/"runs"/name)
+            run = doc["result"]
+            if (key in runs or doc["sha256"] != digest(run) or run["config"] != expected[key]
+                    or run["config"]["source_sha256"] != source
+                    or run["verification"]["errors"] or run["verification"]["late"]):
+                raise ValueError(f"Duplicate, unverified or mismatched run {name}")
+            runs[key] = run
+    return list(runs.values())
+
+
+def table(campaign: Path | list[Path], *, loaded: list[dict] | None = None) -> list[dict]:
+    """Compute paired metrics with base as throughput denominator."""
+    available = checked_runs([campaign] if isinstance(campaign,Path) else campaign) if loaded is None else loaded
     groups = defaultdict(dict)
-    for key,cfg in expected.items():
-        path = campaign/"runs"/("__".join(map(str,key))+".json")
-        if not path.exists():
-            raise ValueError(f"Missing scheduled run {path.name}")
-        doc = load(path)
-        run = doc["result"]
-        serialized = json.dumps(run,sort_keys=True,separators=(",",":"),allow_nan=False).encode()
-        if doc["sha256"] != sha256(serialized).hexdigest() or run["config"] != cfg:
-            raise ValueError(f"Invalid run digest or matrix mismatch {path.name}")
-        groups[key[:3]][key[-1]] = run
+    for r in available:
+        key = run_key(r["config"])
+        groups[key[:3]][key[-1]] = r
     rows = []
     for (case, regime, seed), group in sorted(groups.items()):
         reference = group.get("base") or next(iter(group.values()))
@@ -117,18 +150,87 @@ def table(campaign: Path) -> list[dict]:
     return rows
 
 
+def pulse_attribution(runs: list[dict]) -> list[dict]:
+    """Aggregate by run size, regime, arm and pulse index, using physical witnesses."""
+    grouped = defaultdict(list)
+    clock_keys = (
+        "hv_physical_before","hv_physical_after","hv_initial_before","hv_initial_after",
+        "min_bill_before","min_bill_after","front_size_before","front_size_after",
+        "delta_hv_from_pulse_lp","delta_hv_from_blocks","inter_pulse_delta_hv","pulse_total_s",
+        "delta_hv_from_pulse_lp_initial","delta_hv_from_blocks_initial","inter_pulse_delta_hv_initial",
+    )
+    for run in runs:
+        cfg = run["config"]
+        pre, end = ({physical_id(v["ms"],v["starts"]) for v in run[k]} for k in ("pre_lp","archive"))
+        for i,pulse in enumerate(run["pulses"], 1):
+            if "pulse_total_s" not in pulse:
+                continue
+            assert pulse["pulse_index"] == i
+            key = int(cfg["case"].rsplit("_",1)[1]),cfg["regime"],cfg["arm"],i
+            exact = [b for b in pulse["blocks"] if b["outcome"]=="exact"]
+            hits = [b for b in exact
+                    if any(p[1] < b["parent_objectives"][1]-1e-7 for p in
+                           (b.get("objectives"),b.get("aligned_objectives")) if p is not None)]
+            roots = [r for r in pulse["roots"] if r.get("admitted")]
+            ids = {physical_id(r["primal"]["ms"],r["primal"]["starts"]) for r in roots}
+            block_ids = set()
+            for block in exact:
+                block_ids.update(block.get("physical_ids",()))
+                if block.get("aligned_id"):
+                    block_ids.add(block["aligned_id"])
+            ids.update(block_ids)
+            numbers = dict(blocks_exact=len(exact), blind_hits=len(hits),
+                           block_admissions=sum(bool(b.get("admitted") or b.get("aligned_admitted"))
+                                                for b in exact),
+                           lp_admissions=len(roots), candidate_count=len(ids),
+                           block_witness_count=len(block_ids), kept_pre_lp=len(ids & pre),
+                           kept_final=len(ids & end), proposal_truncated=int(pulse["proposal_truncated"]),
+                           block_deadline=int(pulse.get("block_deadline",False)),
+                           lp_budget_truncations=int("lp_truncated" in pulse),
+                           lp_timeouts=sum(r["outcome"] in ("deadline","solver_timeout") for r in pulse["roots"]),
+                           repeated_roots=sum(bool(r.get("repeat_root")) or
+                                              r["outcome"]=="repeated_local_saturation" for r in pulse["roots"]))
+            numbers.update({f"blind_hits_cap_{round(cap*100)}":sum(
+                b["common_cap_bill_hits"][str(round(cap*100))] for b in exact)
+                for cap in CAPS})
+            grouped[key].append((pulse,numbers))
+    result = []
+    for (size,regime,arm,index),pairs in sorted(grouped.items()):
+        pulses, numbers = zip(*pairs,strict=True)
+        row = dict(size=size, regime=regime, arm=arm, pulse_index=index, runs=len(pairs))
+        for k in clock_keys:
+            values = [p[k] for p in pulses if p[k] is not None]
+            row[f"{k}_mean"] = sum(values)/len(values) if values else None
+        stars = [p["proxy_k_star"] for p in pulses if p["proxy_k_star"] is not None]
+        row.update(proxy_k_star_observations=len(stars), proxy_k_star_median=median(stars) if stars else None)
+        row.update({k:sum(n[k] for n in numbers) for k in numbers[0]})
+        row["blind_hit_rate"] = row["blind_hits"]/row["blocks_exact"] if row["blocks_exact"] else None
+        for kind in ("pre_lp","final"):
+            row[f"candidate_survival_{kind}"] = (
+                row[f"kept_{kind}"]/row["candidate_count"] if row["candidate_count"] else None)
+        result.append(row)
+    return result
+
+
 def main() -> None:
     """Publish per-instance paired CSV and a compact machine-readable rollup."""
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("campaign",type=Path)
+    p.add_argument("campaign",type=Path,nargs="+")
     p.add_argument("--out",type=Path,required=True)
     args = p.parse_args()
-    rows = table(args.campaign)
+    runs = checked_runs(args.campaign)
+    rows = table(args.campaign,loaded=runs)
     args.out.mkdir(parents=True,exist_ok=True)
     with (args.out/"PAIRED.csv").open("w",encoding="utf-8-sig",newline="") as f:
         writer = csv.DictWriter(f,fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
+    pulse_rows = pulse_attribution(runs)
+    with (args.out/"PULSE_ATTRIBUTION.csv").open("w",encoding="utf-8-sig",newline="") as f:
+        fields = list(pulse_rows[0]) if pulse_rows else ["size","regime","arm","pulse_index","runs"]
+        writer = csv.DictWriter(f,fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(pulse_rows)
     groups = defaultdict(list)
     for r in rows:
         groups[r["regime"], r["arm"]].append(r)

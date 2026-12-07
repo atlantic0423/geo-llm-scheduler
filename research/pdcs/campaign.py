@@ -37,7 +37,8 @@ from geo_llm_scheduler.neural_timing.run2 import infer
 from geo_llm_scheduler.neural_timing.space_policy import StateTrigger
 from geo_llm_scheduler.neural_timing.data import derive
 from research.pdcs.oneb import cap_anchor, cert, independent, oneb, row
-from research.pdcs.v2py.pulse import ARMS, DualPulse
+from research.pdcs.v2py.pulse import ARMS, DualPulse, LONG_OPPORTUNITIES
+from research.pdcs.protocol import canonical, checked_plan, lane_for, run_key, shard_plan
 from research.pdcs.v2py.spatial_search_iso import search_spatial
 from research.pdcs.v2py.tail import neural_terminal, stage_deadlines
 
@@ -49,12 +50,7 @@ WEIGHTS = {
     200: "db604d6e2b6038c177200378abe582d2b9ccbd6ee7554538ef32131c9db5685c",
 }
 DEFAULT_REGIMES = ("legacy:1:1:1", "varfreq:0.35:1:0.35")
-VERSION = 2
-
-
-def canonical(value: Any) -> bytes:
-    """Serialize finite JSON deterministically."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+VERSION = 3
 
 
 def sha(path: Path) -> str:
@@ -175,7 +171,19 @@ def verify(problem: Any, result: dict) -> int:
     for event in result["upper_history"]:
         assert 0 <= event["elapsed_s"] < tail_cutoff
     count = 0
-    for pulse in result["pulses"]:
+    pulses = result["pulses"]
+    if budget in LONG_OPPORTUNITIES:
+        expected = LONG_OPPORTUNITIES[budget] if result["config"]["arm"] != "base" else 0
+        assert len(pulses) == expected, "Incomplete fixed pulse schedule"
+    for i, pulse in enumerate(pulses, 1):
+        assert pulse["pulse_index"] == i
+        for name in ("physical", "initial"):
+            hv_before, hv_after = (pulse[f"hv_{name}_{part}"] for part in ("before", "after"))
+            delta = sum(pulse[f"delta_hv_from_{kind}_{name}"] for kind in ("pulse_lp","blocks"))
+            assert abs(hv_after-hv_before-delta) < 1e-10
+        assert pulse["pulse_total_s"] >= pulse["lp_seconds"]
+        if pulse["scheduled_s"] is not None:
+            assert 0 <= pulse["scheduled_s"] <= pulse["elapsed_s"] < spatial_cutoff
         for block in pulse["blocks"]:
             for key in ("committed_s", "aligned_s"):
                 if block.get(key) is not None:
@@ -234,7 +242,14 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
                 return dict(path=str(output), state="verified_skip", **payload["verification"])
         except (AssertionError, AttributeError, ValueError, KeyError, TypeError):
             previous = None
+    progress_path = output.parent.parent / "progress" / output.name
     started = perf_counter()
+
+    def progress(update: dict) -> None:
+        if config["budget_s"] >= 600:
+            save(progress_path, dict(update, pid=os.getpid(), cpu=core))
+
+    progress(dict(state="running", stage="initialization", elapsed_s=0., counts={}))
     problem = replace(load_instance(instance), power_model=PowerModel(*model))
     frame = physical_frame(problem)
     budget = config["budget_s"]
@@ -243,7 +258,8 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     expander = prepare(weights, loaded)
     arm, seed = config["arm"], config["seed"]
     from random import Random
-    pulse = DualPulse(arm, budget, Random(derive(seed, "pdcs-block"))) if arm != "base" else None
+    pulse = (DualPulse(arm, budget, Random(derive(seed, "pdcs-block")), physical_frame=frame)
+             if arm != "base" else None)
     terminal = partial(neural_terminal, prepare=lambda: expander,
                        t1_budget_share=.5, pass1_budget_share=1., handoff_guard=True)
     result = search_spatial(
@@ -252,6 +268,7 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
         macro_selector=StateTrigger(), protect_macro_parent_slots=True,
         retain_proposal_trace=False, compact_seen=True, committed_terminal_prefix=True,
         spatial_fraction=spatial_cutoff/tail_cutoff, pulse=pulse,
+        on_progress=progress if budget >= 600 else None,
     )
     pre_lp = result["archive"]
     if not pre_lp or not result["initialization"]:
@@ -264,6 +281,7 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     slots = []
     replayed = {}
     lp_started = perf_counter()-started
+    progress(dict(state="running", stage="terminal_lp", elapsed_s=lp_started, counts=result["counts"]))
     for index, (label, cap) in enumerate(labels):
         t = perf_counter()
         remaining = started + budget - t
@@ -303,6 +321,8 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     )
     payload["verification"] = dict(exact=verify(problem, payload), errors=0, late=0)
     save(output, dict(sha256=sha256(canonical(payload)).hexdigest(), result=payload))
+    progress(dict(state="complete", stage="verified", elapsed_s=perf_counter()-started,
+                  counts=result["counts"]))
     return dict(path=str(output), state="complete", **payload["verification"])
 
 
@@ -421,6 +441,10 @@ def tasks_cli() -> None:
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--pin-cores", nargs="+", type=int)
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--write-shard-plan", type=Path)
+    parser.add_argument("--shard-workers", nargs="+", type=int)
+    parser.add_argument("--shard-plan", type=Path)
+    parser.add_argument("--shard")
     args = parser.parse_args()
     args.data, args.output = args.data.resolve(), args.output.resolve()
     if not 1 <= args.workers <= available_cpus():
@@ -460,7 +484,39 @@ def tasks_cli() -> None:
         path = args.output / "runs" / f"{case}__{tag}__{seed}__{arm}.json"
         matrix.append((config, path))
     matrix.sort(key=lambda x: (-x[0]["budget_s"], -int(x[0]["case"].rsplit("_",1)[1]), x[0]["case"]))
-    campaign = dict(source_sha256=source, matrix=[config for config, _ in matrix])
+    configs = [config for config, _ in matrix]
+    if args.write_shard_plan:
+        if args.shard or args.shard_plan or not args.shard_workers:
+            parser.error("planning requires --shard-workers and no shard index")
+        document = shard_plan(configs, args.shard_workers)
+        save(args.write_shard_plan, document)
+        print(json.dumps({k: document["plan"][k] for k in ("worker_budget_s","eta_s")}))
+        return
+    campaign = dict(source_sha256=source, matrix=configs)
+    if args.shard or args.shard_plan:
+        if not (args.shard and args.shard_plan):
+            parser.error("--shard and --shard-plan must be used together")
+        document = read(args.shard_plan)
+        plan = checked_plan(document)
+        try:
+            index, total = map(int,args.shard.split("/"))
+        except ValueError:
+            parser.error("--shard must be INDEX/TOTAL")
+        if not 0 <= index < total == len(plan["shards"]):
+            parser.error("--shard must match the global plan")
+        if args.workers != plan["capacities"][index]:
+            parser.error("--workers differs from the signed plan")
+        if {run_key(c): c for c in configs} != {run_key(c):c for c in plan["matrix"]}:
+            parser.error("runtime matrix differs from the global plan")
+        paths = {run_key(c): p for c,p in matrix}
+        matrix = [(c,paths[run_key(c)]) for c in plan["shards"][index]]
+        campaign.update(matrix=[c for c,_ in matrix], shard_index=index, shards_total=total,
+                        shard_plan_sha256=document["sha256"], workers=args.workers,
+                        pin_cores=args.pin_cores)
+        local_plan = args.output / "SHARD_PLAN.json"
+        if local_plan.exists() and read(local_plan) != document:
+            parser.error("output already has a different global plan")
+        save(local_plan,document)
     if (args.output / "CAMPAIGN.json").exists() and read(args.output/"CAMPAIGN.json") != campaign:
         parser.error("output is occupied by a different campaign matrix or source")
     save(args.output / "CAMPAIGN.json", campaign)
@@ -474,7 +530,7 @@ def tasks_cli() -> None:
             futures = []
             work = [0.]*len(pools)
             for config,path in matrix:
-                i = min(range(len(pools)), key=work.__getitem__)
+                i = lane_for(work)
                 work[i] += config["budget_s"]
                 futures.append(pools[i].submit(run,config,args.data,path,args.pin_cores[i]))
             for task in as_completed(futures):

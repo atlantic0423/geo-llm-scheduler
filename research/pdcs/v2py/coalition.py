@@ -314,7 +314,7 @@ class CoalitionSearch:
             if not allowed():
                 break
             examined = dict(source=src, receiver=dst, jobs=len(jobs), seen=0, emitted=[],
-                            unplaced_atoms=0, ended="completed")
+                            unplaced_atoms=0, ended="completed", proxy_k_star=None)
             if route_log is not None:
                 route_log.append(examined)
             self._assemble(parent, mode, src, dst, pressure, jobs, bg, dual, allowed,
@@ -405,6 +405,8 @@ class CoalitionSearch:
                 relieved = max(0.,max(source,default=0.)-_peak(source,dict(removed)))*sr
                 hit = totals+relieved > entry+1e-9
                 deficit += not hit
+                if hit and not crossed:
+                    examined["proxy_k_star"] = len(moves)
                 crossed = crossed or hit
             if len(moves) != goal or goal in winners:
                 continue

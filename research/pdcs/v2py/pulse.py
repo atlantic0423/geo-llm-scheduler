@@ -14,8 +14,9 @@ from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
 from ..duals import DualMap
 from ..oneb import oneb, row
 from .coalition import Block, CoalitionSearch
+from ..protocol import ARMS
 
-ARMS = ("base", "random_block", "coalition_nodual", "pdcs_full")
+LONG_OPPORTUNITIES = {600: 8, 1200: 12, 2400: 16}
 
 
 @dataclass
@@ -38,6 +39,15 @@ class DualPulse:
     _search: CoalitionSearch | None = None
     _stall_fired: bool = False
     _max_lp: float = 0.0
+    _stalled: bool = False
+    _recent_roots: dict[tuple[int, ...], int] = field(default_factory=dict)
+    physical_frame: dict[str, tuple[float, float]] | None = None
+
+    @property
+    def fixed_fractions(self) -> tuple[float, ...]:
+        """Return evenly spaced common long-run opportunities, leaving both ends clear."""
+        count = LONG_OPPORTUNITIES.get(self.budget, 0)
+        return tuple(i/(count+1) for i in range(1, count+1)) if self.arm != "base" else ()
 
     def due(self, elapsed: float, cutoff: float, draws: int, front_version: int) -> str | None:
         """Decide at a clean committed boundary without changing spatial RNG."""
@@ -45,6 +55,14 @@ class DualPulse:
             return None
         if front_version != self._index:
             self._last_changed, self._change_draw, self._index = elapsed, draws, front_version
+        if self.budget in LONG_OPPORTUNITIES:
+            n = LONG_OPPORTUNITIES[self.budget]
+            fraction = (self._next+1)/(n+1)
+            if self._next < n and cutoff*fraction <= elapsed < cutoff-.15:
+                self._stalled = elapsed-self._last_changed >= 30 or draws-self._change_draw >= 1200
+                self._next += 1
+                return f"fixed_{self._next:02d}"
+            return None
         if self._last_trigger >= 0 and elapsed-self._last_trigger < max(.25, .08*cutoff):
             return None
         if cutoff-elapsed < min(.15, .03*cutoff):
@@ -75,6 +93,11 @@ class DualPulse:
         cutoff=started+cutoff_s
         record: dict[str,Any]=dict(trigger=label,elapsed_s=tick-started,roots=[],blocks=[],lp_seconds=0.)
         self.ledger.append(record)
+        fixed = self.budget in LONG_OPPORTUNITIES
+        record["pulse_index"] = len(self.ledger)
+        record["stalled"] = self._stalled
+        record["scheduled_s"] = (cutoff_s*self.fixed_fractions[self._next-1]
+                                 if fixed and self._next else None)
         front=sorted(members,key=lambda c:(*c.evaluation.objectives,c.genotype.ms,c.schedule.starts))
         tight=front[0]
         cheap=min(front,key=lambda c:(c.evaluation.bill,c.evaluation.flow,c.genotype.ms))
@@ -84,8 +107,13 @@ class DualPulse:
             unique.setdefault(c.genotype.ms,(corner,c))
         parent=front[len(front)//2]
         pairs: list[tuple[Candidate,DualMap]]=[]
+        if fixed and self._stalled and len(unique) > 1:
+            parent = min(unique.values(), key=lambda x: self._recent_roots.get(x[1].genotype.ms, 0))[1]
         if self.arm=="pdcs_full":
-            for corner, c in sorted(unique.values(), key=lambda item:self._saturated[item[1].genotype.ms]):
+            for corner, c in sorted(unique.values(), key=lambda item:(
+                self._saturated[item[1].genotype.ms],
+                self._recent_roots.get(item[1].genotype.ms, 0) if fixed and self._stalled else 0,
+            )):
                 if self._saturated[c.genotype.ms] >= 2 and len(unique) > 1:
                     record["roots"].append(dict(corner=corner,outcome="repeated_local_saturation"))
                     continue
@@ -93,6 +121,7 @@ class DualPulse:
                 reserve = max(.034, 1.40*self._max_lp)
                 allowance=min(.15,remaining-.006,cutoff-self.clock()-.015)
                 if remaining < reserve or allowance < .013:
+                    record["lp_truncated"] = "budget" if remaining < reserve else "deadline"
                     break
                 duals: list[DualMap]=[]
                 t=self.clock()
@@ -105,6 +134,9 @@ class DualPulse:
                 record["lp_seconds"]+=dt
                 ev=dict(corner=corner,cap=cap,wall_s=dt,outcome=note["outcome"],
                         exact_checks=note.get("exact_checks", 0), solves=note["solves"],admitted=False,dual=None)
+                if fixed:
+                    ev["repeat_root"] = c.genotype.ms in self._recent_roots
+                    self._recent_roots[c.genotype.ms] = len(self.ledger)
                 if v is not None and duals:
                     dual=duals[0]
                     ev["dual"]=dual.as_dict()
@@ -137,6 +169,10 @@ class DualPulse:
         record["routes"] = []
         result = self._search.propose(parent, self.arm, signal, lambda: self.clock() < proposal_deadline,
                                       seen=seen, route_log=record["routes"])
+        if fixed and self.arm != "pdcs_full":
+            self._recent_roots[parent.genotype.ms] = len(self.ledger)
         record["proposal_seconds"]=self.clock()-started-record["proposal_started_s"]
+        record["proposal_truncated"] = (self.clock() >= proposal_deadline or any(
+            route["ended"] == "proposal_deadline" for route in record["routes"]))
         return tuple((parent,b) for b in result)
 
