@@ -371,6 +371,7 @@ class LSV2Search:
         self.engine_config = engine_config
         self.operator_config = operator_config
         self.timer = timer
+        self.active_elapsed: Callable[[float], float] | None = None
         self.retain_steps = retain_steps
         self.lambdas = weights(engine_config.population)
         self.neighbors = neighborhoods(self.lambdas, engine_config.neighborhood)
@@ -424,8 +425,9 @@ class LSV2Search:
     ) -> None:
         """Run LS trajectories while LS time is below its share of search time."""
         now = budget_elapsed()
+        active = self.active_elapsed or (lambda elapsed: elapsed)
         if self.search_start is None:
-            self.search_start = now
+            self.search_start = active(now)
             self.sampler = SeedSampler(
                 self.config.seed_rule,
                 streams.stream("lsv2:seed"),
@@ -435,7 +437,7 @@ class LSV2Search:
         if self.terminal_share is not None and self._terminal_due(now):
             self._terminal_sweep(population, gateway, streams, budget_elapsed)
             now = budget_elapsed()
-        while not self._deadline(now) and self.ls_seconds < self._ls_allowance(now):
+        while not self._deadline(now) and self.ls_seconds < self._ls_allowance(active(now)):
             started = self.timer()
             self._trajectory(population, gateway, streams, budget_elapsed)
             self.ls_seconds += self.timer() - started

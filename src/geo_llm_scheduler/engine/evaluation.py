@@ -2,6 +2,7 @@
 
 import time
 from collections import Counter, OrderedDict, defaultdict
+from copy import copy
 from typing import Callable
 
 from geo_llm_scheduler.archive.pareto import Archive
@@ -19,6 +20,10 @@ from geo_llm_scheduler.scheduling.ssgs import decode
 
 class EvaluationCapReached(RuntimeError):
     """The run has consumed its frozen exact-evaluation allowance."""
+
+
+class CommitDeadlineReached(RuntimeError):
+    """An evaluated candidate could not commit before the experiment boundary."""
 
 
 class EvaluationGateway:
@@ -57,6 +62,7 @@ class EvaluationGateway:
         self.candidate_sink: Callable[[Candidate], None] | None = None
         self.decode_cache_size = decode_cache_size
         self.audit_decode_cache = False
+        self.commit_guard: Callable[[], bool] | None = None
         self.refine: Callable[[Genotype, Schedule, int], Schedule] | None = None
         self.refine_class = 0
         self._decoded: OrderedDict[object, tuple[Schedule, EvaluationResult]] = OrderedDict()
@@ -105,6 +111,9 @@ class EvaluationGateway:
         prefill_context: PrefillEvaluationContext | None = None,
     ) -> Candidate:
         """Rebuild structural proposals; directly evaluate retained timing proposals."""
+        guard = self.commit_guard
+        if guard is not None and not guard():
+            raise CommitDeadlineReached
         if self.exact_cap is not None and self.counts["exact"] >= self.exact_cap:
             raise EvaluationCapReached("Exact evaluation cap reached")
         if prefill_context is not None and (
@@ -141,17 +150,31 @@ class EvaluationGateway:
         if prefill_context is not None:
             self.counts["prefill_exact_reuse"] += 1
         candidate = Candidate(genotype, schedule, result, origin)
+        staged = None
+        if guard is not None:
+            if result.feasible and guard():
+                started_archive = time.perf_counter()
+                staged = copy(self.archive)
+                staged.consider(candidate)
+                self.seconds["archive"] += time.perf_counter() - started_archive
+                self.seconds["archive:" + origin] += time.perf_counter() - started_archive
+            if not guard():
+                self.counts["late_uncommitted"] += 1
+                raise CommitDeadlineReached
         if result.feasible:
             self.counts["feasible"] += 1
             self.counts["feasible:" + origin] += 1
             self.ideal = (min(self.ideal[0], result.flow), min(self.ideal[1], result.bill))
             self.counts["archive_attempts:" + origin] += 1
             insertions = self.archive.insertions
-            start = time.perf_counter()
-            self.archive.consider(candidate)
-            duration = time.perf_counter() - start
-            self.seconds["archive"] += duration
-            self.seconds["archive:" + origin] += duration
+            if staged is None:
+                start = time.perf_counter()
+                self.archive.consider(candidate)
+                duration = time.perf_counter() - start
+                self.seconds["archive"] += duration
+                self.seconds["archive:" + origin] += duration
+            else:
+                self.archive.__dict__.update(staged.__dict__)
             self.counts["archive_insertions:" + origin] += self.archive.insertions - insertions
         if self.candidate_sink is not None:
             self.candidate_sink(candidate)

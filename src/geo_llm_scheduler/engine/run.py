@@ -8,7 +8,11 @@ from typing import Callable
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.config import Config
 from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance
-from geo_llm_scheduler.engine.evaluation import EvaluationCapReached, EvaluationGateway
+from geo_llm_scheduler.engine.evaluation import (
+    CommitDeadlineReached,
+    EvaluationCapReached,
+    EvaluationGateway,
+)
 from geo_llm_scheduler.engine.offspring import create_offspring
 from geo_llm_scheduler.engine.trajectory import improve
 from geo_llm_scheduler.engine.trigger import triggered
@@ -58,6 +62,7 @@ def run(
     offspring_transform: Callable[[Candidate, bool, EvaluationGateway, RNGManager], Candidate]
     | None = None,
     safe_boundary_deadline: bool = False,
+    gateway_setup: Callable[[EvaluationGateway], None] | None = None,
     budget_excluded_seconds: Callable[[], float] | None = None,
     started_at: float | None = None,
     generation_transform: Callable[
@@ -173,6 +178,8 @@ def run(
     gateway = EvaluationGateway(
         problem, Archive(), config.exact_evaluation_cap, config.decode_cache_size
     )
+    if gateway_setup is not None:
+        gateway_setup(gateway)
     if observer is not None:
 
         def observe_candidate(candidate: Candidate) -> None:
@@ -388,6 +395,8 @@ def run(
                     "subproblem": i,
                 },
             )
+            if gateway.commit_guard is not None and not gateway.commit_guard():
+                raise CommitDeadlineReached
             replaced = replace_neighbors(
                 population, child, replacement_order, lambdas, context, config.replacement_cap
             )

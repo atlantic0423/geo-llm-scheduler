@@ -1,0 +1,394 @@
+"""Opt-in GS4/I05 research bridge with separate raw, P1, and LP commit paths."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from time import perf_counter
+from typing import Callable
+
+from geo_llm_scheduler.archive.pareto import Archive
+from geo_llm_scheduler.default_algorithm import DEFAULT_ALGORITHM as GS4
+from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance
+from geo_llm_scheduler.engine.evaluation import CommitDeadlineReached, EvaluationGateway
+from geo_llm_scheduler.experiments.rl23 import run_policy
+from geo_llm_scheduler.experiments.s4_moead import arm_config, guided_options, make_search
+from geo_llm_scheduler.lsv2.guided_variation import GuidedVariation
+from geo_llm_scheduler.lsv2.moead_search import MoeadMixin
+from geo_llm_scheduler.lsv2.residual_circuit import Frame, Group, RootIndex, generate, materialize
+from geo_llm_scheduler.moead.core import maximum
+from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
+from geo_llm_scheduler.utils.rng import RNGManager
+from research.pdcs.oneb import oneb
+from research.pdcs.v2py.shadow_pulse import ShadowPulse
+
+ARMS = ("GS4_base", "GS4_shadow_lp", "GS4_I05_raw", "GS4_I05_shadow_lp")
+CAPS = (1.0, 1.02, 1.05, 1.10, 1.25, 1.50, 2.0)
+
+
+@dataclass(slots=True)
+class ActiveClock:
+    """Expose inclusive wall time and subtract synchronous pulse work for feedback."""
+
+    wall: Callable[[], float] = perf_counter
+    excluded: float = 0.0
+    paused: float | None = None
+
+    def active(self) -> float:
+        """Return monotonic time available to the structural search."""
+        return (self.wall() if self.paused is None else self.paused) - self.excluded
+
+    def run_excluded(self, call: Callable[[], None]) -> None:
+        """Execute an isolated interval without changing the active clock."""
+        if self.paused is not None:
+            raise RuntimeError("Nested excluded interval")
+        self.paused = self.wall()
+        try:
+            call()
+        finally:
+            self.excluded += self.wall() - self.paused
+            self.paused = None
+
+
+@dataclass(slots=True)
+class Pending:
+    """A second bracket point tied to one complete incumbent witness."""
+
+    root: Candidate
+    index: RootIndex
+    group: Group
+    first: Genotype
+
+
+class ProposalRouter:
+    """Adapt a bounded I05 batch to one guided child per unchanged MOEA/D slot."""
+
+    def __init__(self, deadline: float, clock: Callable[[], float] = perf_counter) -> None:
+        self.deadline = deadline
+        self.clock = clock
+        self.pending: dict[int, Pending] = {}
+        self.generated = 0
+        self.cancelled = 0
+        self.second = 0
+        self.first: dict[int, tuple[Genotype, float, float | None]] = {}
+        self.missed: set[int] = set()
+        self.calls = 0
+        self.total_seconds = 0.0
+
+    def observe(self, subproblem: int, candidate: Candidate) -> None:
+        """Keep a bracket only when the first point falls short in true evaluation."""
+        first = self.first.pop(subproblem, None)
+        if first is None:
+            return
+        genotype, bill, cap = first
+        value = candidate.evaluation
+        if candidate.genotype != genotype or (
+            value.feasible and (cap is None or value.flow <= cap) and bill - value.bill >= 0.02
+        ):
+            if self.pending.pop(subproblem, None) is not None:
+                self.cancelled += 1
+            return
+        self.missed.add(subproblem)
+
+    def clear(self) -> None:
+        """Cancel all bracket reservations when the structure phase ends."""
+        self.cancelled += len(self.pending)
+        self.pending.clear()
+        self.first.clear()
+        self.missed.clear()
+
+    def __call__(
+        self,
+        population: list[Candidate],
+        slot: int,
+        weights: tuple[tuple[float, float], ...],
+        gateway: EvaluationGateway,
+        streams: RNGManager,
+    ) -> Genotype | None:
+        """Generate at most one validated MS/OS genotype for this slot."""
+        started = self.clock()
+        if started >= self.deadline:
+            self.clear()
+            return None
+        self.calls += 1
+        try:
+            root = population[slot]
+            pending = self.pending.pop(slot, None)
+            if pending is not None:
+                failed = slot in self.missed
+                self.missed.discard(slot)
+                self.first.pop(slot, None)
+                if failed and root == pending.root and self.clock() < self.deadline:
+                    self.second += 1
+                    return materialize(pending.index, pending.group)
+                self.cancelled += 1
+            if not root.evaluation.feasible:
+                return None
+            frame = Frame(
+                weights[slot], gateway.ideal, maximum(population), tight=weights[slot][0] >= 0.8
+            )
+            index = RootIndex(gateway.problem, root)
+            batch = generate(
+                index,
+                frame,
+                streams,
+                deadline=min(self.deadline, started + 0.015),
+                clock=self.clock,
+            )
+            first = next((g for g in batch.groups if g.bracket == 0), None)
+            if first is None or self.clock() >= self.deadline:
+                return None
+            genotype = materialize(index, first)
+            self.generated += 1
+            for group in batch.groups:
+                if (
+                    group.bracket
+                    and group.k_star == len(first.moves)
+                    and group.moves[: len(first.moves)] == first.moves
+                ):
+                    self.pending[slot] = Pending(root, index, group, genotype)
+                    self.first[slot] = genotype, root.evaluation.bill, frame.cap
+                    break
+            return genotype
+        finally:
+            self.total_seconds += self.clock() - started
+
+
+def _seed_archive(values: list[Candidate]) -> Archive:
+    archive = Archive()
+    # The caller supplies a certified archive snapshot. Moving immutable
+    # members does not recompute or mix its provenance with this archive.
+    archive.members = list(values)
+    return archive
+
+
+def run_combined(
+    problem: ProblemInstance, arm: str, seed: int, budget: float, calibration: dict
+) -> tuple[dict, list[Candidate], list[Candidate], list[Candidate], list[Candidate]]:
+    """Execute one budgeted comparison arm and return separate exact witness sets."""
+    if arm not in ARMS:
+        raise ValueError(f"Unknown bridge arm: {arm}")
+    wall = perf_counter
+    start = wall()
+    end = start + budget
+    shadow_enabled = arm.endswith("_lp")
+    # The base spends its last 5% on legacy P1. LP arms reserve a separately
+    # declared final 5% slice, preceding it with the same P1 allocation.
+    raw_budget = (0.90 if shadow_enabled else 0.95) * budget
+    timing_end = start + (0.95 * budget if shadow_enabled else budget)
+    raw_end = start + raw_budget
+    active = ActiveClock(wall)
+    config = arm_config(GS4, seed, raw_budget)
+    search = make_search(GS4, config, calibration)
+    assert isinstance(search, MoeadMixin)
+    search.timer = active.active
+    search.active_elapsed = lambda elapsed: elapsed - active.excluded
+    search.terminal_share = None
+    opt = guided_options(GS4)
+    assert opt is not None
+    router = ProposalRouter(raw_end, wall) if "_I05_" in arm else None
+    guided = GuidedVariation(
+        config,
+        opt,
+        gain_probe=search.last_gain,
+        terminal_probe=search.in_terminal,
+        timer=active.active,
+        group_proposal=router,
+    )
+    search.guided = guided
+    pulse_rng = RNGManager(seed).stream("I05:shadow")
+    pulse = (
+        ShadowPulse("early_lp_only", budget, pulse_rng, milestones=(0.35, 0.70))
+        if shadow_enabled
+        else None
+    )
+    domain = SpatialDomain(problem) if pulse is not None else None
+    references: dict = {}
+    last_commit: dict[str, float] = {}
+    processed = 0
+
+    def setup(gateway: EvaluationGateway) -> None:
+        references["gateway"] = gateway
+        gateway.commit_guard = lambda: wall() < raw_end
+
+    def observer(event: str, data: dict) -> None:
+        nonlocal processed
+        if event == "candidate":
+            last_commit["raw"] = float(data["elapsed"])
+        if event == "initialization":
+            references.update(population=data["population"], streams=data["streams"])
+            if pulse is not None:
+                pulse.initial_min_flow = min(c.evaluation.flow for c in data["population"])
+        if event == "before_replacement" and router is not None:
+            router.observe(data["subproblem"], data["candidate"])
+        if event != "offspring":
+            return
+        processed = data["processed"]
+        if pulse is None or domain is None:
+            return
+        gw = data["gateway"]
+        elapsed = wall() - start
+        label = pulse.due(elapsed, raw_budget, processed, gw.archive.insertions)
+        if label is None:
+            return
+
+        def run_pulse() -> None:
+            pulse.run(
+                label,
+                domain,
+                tuple(gw.archive.members),
+                start,
+                raw_budget,
+                lambda _: None,
+                lambda _: False,
+            )
+
+        active.run_excluded(run_pulse)
+
+    stop_reason = "engine"
+    try:
+        run_policy(
+            problem,
+            "BILL_PERMUTED",
+            config,
+            {},
+            observer=observer,
+            interleave=search,
+            guided_offspring=guided,
+            ordinary_path=guided.ordinary,
+            gateway_setup=setup,
+            started_at=start,
+        )
+    except CommitDeadlineReached:
+        stop_reason = "deadline_guard"
+    if router is not None:
+        router.clear()
+    if "population" not in references:
+        raise RuntimeError("Initialization ran beyond its budget; no complete raw run")
+    raw_gateway = references["gateway"]
+    raw = list(raw_gateway.archive.members)
+    raw_ideal = raw_gateway.ideal
+    raw_fingerprint = tuple(raw)
+    streams = references["streams"]
+    raw_rng = streams.snapshot()
+    raw_seconds = wall() - start
+
+    timing_gateway = EvaluationGateway(problem, _seed_archive(raw))
+    timing_gateway.ideal = raw_ideal
+    timing_gateway.commit_guard = lambda: wall() < timing_end
+    timing_gateway.candidate_sink = lambda _: last_commit.update(p1=wall() - start)
+    search.engine_config = arm_config(GS4, seed, timing_end - start)
+    search.timer = wall
+    tick = wall()
+    try:
+        search._terminal_sweep(
+            references["population"], timing_gateway, RNGManager(seed), lambda: wall() - start
+        )
+    except CommitDeadlineReached:
+        pass
+    p1_seconds = wall() - tick
+    search.active_elapsed = None
+    p1 = [x for x in timing_gateway.archive.members if x not in raw_fingerprint]
+    lp = list(pulse.lp_archive.members) if pulse is not None else []
+    pre_lp = Archive()
+    for c in raw + p1 + lp:
+        pre_lp.consider(c)
+    slots: list[dict] = []
+    tail: list[Candidate] = []
+    tail_tick = wall()
+    if shadow_enabled:
+        lo = min(c.evaluation.flow for c in pre_lp.members)
+        hi = max(c.evaluation.flow for c in pre_lp.members)
+        for i, cap in enumerate([*(lo * r for r in CAPS), hi]):
+            now = wall()
+            hard = min(end, now + min(2.0, max(0.0, end - now) / (8 - i)))
+            anchor = min(
+                pre_lp.members,
+                key=lambda c: (
+                    c.evaluation.flow > cap + 1e-9,
+                    c.evaluation.bill if c.evaluation.flow <= cap + 1e-9 else c.evaluation.flow,
+                    c.evaluation.objectives,
+                    c.genotype.ms,
+                    c.genotype.os,
+                ),
+            )
+            witness, note = oneb(problem, anchor, cap, deadline=hard, clock=wall, diagnostics=False)
+            commit = wall()
+            if witness is not None and commit < hard:
+                tail.append(witness)
+                last_commit["terminal_lp"] = commit - start
+            else:
+                witness = None
+            slots.append(
+                dict(
+                    cap=cap,
+                    success=witness is not None,
+                    outcome=note["outcome"],
+                    elapsed_s=commit - start if witness is not None else None,
+                )
+            )
+    tail_seconds = wall() - tail_tick
+    if (
+        tuple(raw_gateway.archive.members) != raw_fingerprint
+        or raw_gateway.ideal != raw_ideal
+        or raw_rng != streams.snapshot()
+    ):
+        raise AssertionError("Timing path changed raw archive, ideal or RNG")
+    end_stamp = wall()
+    raw_active = max(0.0, raw_seconds - active.excluded)
+    init_s = raw_gateway.seconds["initialization"]
+    ls_s = search.ls_seconds
+    evo_s = max(0.0, raw_active - init_s - ls_s)
+    commit_violations = sum(
+        last_commit.get(key, 0.0) >= threshold
+        for key, threshold in (
+            ("raw", raw_budget),
+            ("p1", timing_end - start),
+            ("terminal_lp", budget),
+        )
+    )
+    if pulse is not None:
+        commit_violations += sum(
+            root.get("committed_s", 0.0) >= raw_budget for p in pulse.ledger for root in p["roots"]
+        )
+    if commit_violations:
+        raise AssertionError("A candidate committed after its phase deadline")
+    ledger = dict(
+        arm=arm,
+        seed=seed,
+        budget_s=budget,
+        elapsed_s=end_stamp - start,
+        raw_cutoff_s=raw_budget,
+        p1_cutoff_s=timing_end - start,
+        raw_stop=stop_reason,
+        last_commit=last_commit,
+        commits_after_deadline=commit_violations,
+        seconds=dict(
+            init=init_s,
+            evo=evo_s,
+            ls=ls_s,
+            pulse=active.excluded,
+            p1=p1_seconds,
+            terminal_lp=tail_seconds,
+            other=max(0.0, end_stamp - start - raw_seconds - p1_seconds - tail_seconds),
+        ),
+        n7_diagnostics=dict(
+            times=getattr(search, "_mtime", {}), gains=getattr(search, "_mgain", {})
+        ),
+        raw_ideal=raw_ideal,
+        raw_rng_equal=True,
+        raw_processed=processed,
+        slots=slots,
+        pulses=pulse.ledger if pulse is not None else [],
+        raw_exact=raw_gateway.counts["exact"],
+        raw_late_uncommitted=raw_gateway.counts["late_uncommitted"],
+        i05=dict(
+            calls=router.calls,
+            generated=router.generated,
+            seconds=router.total_seconds,
+            bracket_second=router.second,
+            bracket_cancelled=router.cancelled,
+        )
+        if router is not None
+        else None,
+    )
+    return ledger, raw, p1, lp, tail

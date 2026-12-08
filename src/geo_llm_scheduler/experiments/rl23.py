@@ -30,6 +30,8 @@ def run_policy(
     post_replacement: Callable[..., None] | None = None,
     traversal: Callable[..., list[int]] | None = None,
     topology: Callable[..., tuple] | None = None,
+    gateway_setup: Callable[[EvaluationGateway], None] | None = None,
+    started_at: float | None = None,
 ) -> RunResult:
     """Charge common BILL4 initialization; keep study policies outside engine defaults.
 
@@ -105,6 +107,9 @@ def run_policy(
         post_replacement=post_replacement,
         traversal=traversal,
         topology=topology,
+        gateway_setup=gateway_setup,
+        started_at=started_at,
+        safe_boundary_deadline=gateway_setup is not None,
     )
 
 
