@@ -6,10 +6,14 @@ import argparse
 import json
 import subprocess
 from concurrent.futures import ProcessPoolExecutor
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 from geo_llm_scheduler.archive.pareto import Archive
+from geo_llm_scheduler.domain.models import PowerModel
 from geo_llm_scheduler.experiments.trans_runner import digest, write_json
+from geo_llm_scheduler.io.loaders import load_instance
 from research.i05.bridge import ARMS, run_combined
 from research.i05.resources import bind_worker, check_workers, output_lock
 from research.i05.stage1 import (
@@ -27,22 +31,60 @@ from research.i05.stage1 import (
 )
 
 
+def _ood_entry(ood_dir: Path, case: str) -> dict[str, Any]:
+    resolved_dir = ood_dir.resolve()
+    if any("frozen" in part.lower() for part in resolved_dir.parts):
+        raise ValueError("Frozen suites are forbidden here")
+    manifest = _read(resolved_dir / "manifest.json")
+    row = next((item for item in manifest["instances"] if item["key"] == case), None)
+    if row is None:
+        raise KeyError(f"Unknown OOD case: {case}")
+    path = (resolved_dir / row["path"]).resolve()
+    if resolved_dir not in path.parents or any("frozen" in part.lower() for part in path.parts):
+        raise ValueError(f"Invalid OOD path for {case}")
+    if digest(path) != row["sha256"]:
+        raise ValueError(f"OOD input SHA mismatch: {case}")
+    return dict(row, resolved=path)
+
+
+def _lpt_assignments(matrix: list[tuple[str, str, int, float]], n_workers: int) -> list[int]:
+    if n_workers < 1:
+        raise ValueError("Positive worker count required")
+    loads = [0.0] * n_workers
+    slots: list[int] = []
+    for _, _, _, budget in matrix:
+        slot = min(range(n_workers), key=lambda idx: (loads[idx], idx))
+        loads[slot] += budget
+        slots.append(slot)
+    return slots
+
+
 def _run(spec: tuple) -> dict:
-    dev, cal, out, case, arm, seed, budget, cpu, source = spec
+    dev, cal, out, case, arm, seed, budget, cpu, source, ood_dir = spec
     bind_worker(cpu)
-    problem = _problem(dev, case)
-    key, calfile, calibration = _calibration(cal, case)
-    settings = dict(
+    if ood_dir is None:
+        problem = _problem(dev, case)
+        key, calfile, calibration = _calibration(cal, case)
+        input_sha = digest(_public(dev, "dev_30", case))
+    else:
+        entry = _ood_entry(ood_dir, case)
+        problem = replace(load_instance(entry["resolved"]), power_model=PowerModel(*POWER))
+        cal_case = f"{str(entry['family']).upper()}_{entry['jobs']}"
+        key, calfile, calibration = _calibration(cal, cal_case)
+        input_sha = entry["sha256"]
+    settings: dict[str, Any] = dict(
         case=case,
         arm=arm,
         seed=seed,
         budget=budget,
         power=POWER,
-        input=digest(_public(dev, "dev_30", case)),
+        input=input_sha,
         calibration_key=key,
         calibration_sha256=digest(calfile),
         source=source,
     )
+    if ood_dir is not None:
+        settings["ood_suite"] = "mechanism_stress120"
     target = out / "runs" / f"{case}-{seed}-{arm}.json"
     lock = target.with_suffix(".lock")
     if target.exists():
@@ -97,31 +139,64 @@ def main() -> None:
     p.add_argument("--workers", type=int, default=1)
     p.add_argument("--cpus", type=int, nargs="+")
     p.add_argument("--shard", type=int, choices=(0, 1))
+    p.add_argument("--ood-dir", type=Path)
     p.add_argument("--preflight", action="store_true")
     a = p.parse_args()
     pins = check_workers(a.workers, a.cpus)
-    cases = a.case or (
-        ["F01_50"]
-        if a.mode == "smoke"
-        else [f"F{f:02}_{n}" for n in reversed(BUDGET) for f in range(1, 11)]
-    )
     seeds = a.seeds[:1] if a.mode == "smoke" else a.seeds
-    matrix = [
-        (case, arm, seed, 15.0 if a.mode == "smoke" else float(BUDGET[int(case.split("_")[1])]))
-        for case in cases
-        for seed in seeds
-        for arm in ARMS
-        if a.shard is None or int(case[1:3]) % 2 == a.shard
-    ]
+    if a.ood_dir is None:
+        cases = a.case or [f"F{f:02}_{n}" for n in reversed(BUDGET) for f in range(1, 11)]
+        matrix = [
+            (case, arm, seed, 15.0 if a.mode == "smoke" else float(BUDGET[int(case.split("_")[1])]))
+            for case in cases
+            for seed in seeds
+            for arm in ARMS
+            if a.shard is None or int(case[1:3]) % 2 == a.shard
+        ]
+        inputs = {c: digest(_public(a.dev, "dev_30", c)) for c, _, _, _ in matrix}
+        calibrations = {c: digest(_calibration(a.cal, c)[1]) for c, _, _, _ in matrix}
+    else:
+        ood_entries: dict[str, dict[str, Any]] = {}
+        if a.case:
+            raw_cases = a.case
+        else:
+            mf = _read(a.ood_dir / "manifest.json")
+            raw_cases = [r["key"] for r in mf["instances"]]
+        for c in raw_cases:
+            ood_entries[c] = _ood_entry(a.ood_dir, c)
+        cases = sorted(raw_cases, key=lambda c: (-int(ood_entries[c]["jobs"]), c))
+        matrix = [
+            (
+                case,
+                arm,
+                seed,
+                15.0 if a.mode == "smoke" else float(BUDGET[int(ood_entries[case]["jobs"])]),
+            )
+            for case in cases
+            for seed in seeds
+            for arm in ARMS
+            if a.shard is None or int(str(ood_entries[case]["family"])[1:]) % 2 == a.shard
+        ]
+        inputs = {c: ood_entries[c]["sha256"] for c, _, _, _ in matrix}
+        calibrations = {
+            c: digest(
+                _calibration(
+                    a.cal, f"{str(ood_entries[c]['family']).upper()}_{ood_entries[c]['jobs']}"
+                )[1]
+            )
+            for c, _, _, _ in matrix
+        }
     source = _sha_json(_source())
-    master = dict(
+    master: dict[str, Any] = dict(
         matrix=matrix,
         source_sha256=source,
         commit=subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-        inputs={c: digest(_public(a.dev, "dev_30", c)) for c, _, _, _ in matrix},
-        calibration={c: digest(_calibration(a.cal, c)[1]) for c, _, _, _ in matrix},
+        inputs=inputs,
+        calibration=calibrations,
         power=POWER,
     )
+    if a.ood_dir is not None:
+        master["ood_suite"] = "mechanism_stress120"
     manifest = dict(master, config_sha256=_sha_json(master))
     if a.preflight:
         print(
@@ -143,8 +218,10 @@ def main() -> None:
     if path.is_file() and _read(path)["config_sha256"] != manifest["config_sha256"]:
         raise ValueError("Resume manifest does not match")
     write_json(path, manifest)
+    slots = _lpt_assignments(matrix, len(pins))
     queue = [
-        (a.dev, a.cal, a.output, *m, pins[i % a.workers], source) for i, m in enumerate(matrix)
+        (a.dev, a.cal, a.output, *m, pins[slots[i]], source, a.ood_dir)
+        for i, m in enumerate(matrix)
     ]
     # One single-worker executor per physical core. This keeps promises about
     # affinity even when differently sized tasks finish at different times.
@@ -153,7 +230,7 @@ def main() -> None:
     else:
         pools = [ProcessPoolExecutor(max_workers=1) for _ in pins]
         try:
-            futures = [pools[i % len(pins)].submit(_run, spec) for i, spec in enumerate(queue)]
+            futures = [pools[slots[i]].submit(_run, spec) for i, spec in enumerate(queue)]
             results = [f.result() for f in futures]
         finally:
             for pool in pools:

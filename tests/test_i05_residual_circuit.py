@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -24,17 +27,22 @@ from geo_llm_scheduler.domain.models import (
 from geo_llm_scheduler.engine.evaluation import CommitDeadlineReached, EvaluationGateway
 from geo_llm_scheduler.evaluation.exact import evaluate, tied_peaks
 from geo_llm_scheduler.lsv2.residual_circuit import (
+    Batch,
     Delta,
     Frame,
     Group,
     Move,
     RootIndex,
     _build,
+    _closed,
     _flow_pruned,
+    _Graph,
+    _lands_in_valley,
     _move_key,
     _Offer,
     _pack_offer,
     _Prefix,
+    _source_peak_credit,
     _track,
     assignment_bound,
     generate,
@@ -44,6 +52,7 @@ from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
 from geo_llm_scheduler.scheduling.ssgs import decode
 from geo_llm_scheduler.utils.rng import RNGManager
 from research.i05.bridge import ActiveClock, Pending, ProposalRouter, RootIndexCache, tail_budgets
+from research.i05.end_to_end import _lpt_assignments, _ood_entry
 from research.pdcs.v2py.shadow_pulse import ShadowPulse
 
 
@@ -460,3 +469,159 @@ def test_bridge_cache_is_physical_bounded_and_tails_share_raw() -> None:
     assert raw == tail_budgets(15, False)[0] == 14.25
     assert min(p1, lp) > 0.30
     assert raw + p1 + lp == pytest.approx(15.0)
+
+
+def test_pack_offer_does_not_artificially_delay_past_window_boundary() -> None:
+    p = tiny()
+    # Keep horizon > 900 so a 900 s window-boundary shift would fit if attempted.
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0, 10, 0, 10, 920, 930))
+    idx = RootIndex(p, root)
+    frame = Frame((0.0, 1.0), (0.0, 0.0), root.evaluation.objectives)
+    offer = _Offer(0, (Move(0, 1, 1, 0, 10, 0),))
+    trial, blocked = _pack_offer(
+        idx, _Prefix(idx), offer, 0, frame, 0.0, float("inf"), lambda: 0.0, promote=False
+    )
+    assert trial is None and blocked
+
+
+def test_closed_loop_closes_asymmetric_physical_arc() -> None:
+    p = tiny()
+    machines = (p.instances[0], replace(p.instances[1], active_kw=0.5), p.instances[2])
+    p = replace(
+        p,
+        jobs=(p.jobs[0], replace(p.jobs[1], decode=Profile(20.0, 0.25, 0.2)), p.jobs[2]),
+        instances=machines,
+    )
+    root = cand(p, (1, 1, 0, 0, 2, 2), (0, 10, 0, 10, 30, 40))
+    idx = RootIndex(p, root)
+    frame = Frame((0.5, 0.5), (0.0, 0.0), root.evaluation.objectives)
+    # Provide only the forward arc 0 -> 1; _closed must still close back to 0.
+    graph = _Graph({0: [Move(0, 0, 0, 0.0, 10.0, 1, 0.0)]}, {}, 1)
+    groups = _closed(idx, graph, frame, Batch(), float("inf"), lambda: 0.0)
+    assert len(groups) == 1
+    assert {m.job for m in groups[0].moves} == {0, 1}
+    assert groups[0].delta.bill < 0.0
+
+
+def test_bill_focused_pack_offer_reuses_warm_primary_pair() -> None:
+    p = tiny(vram=0.6)
+    root = cand(p, (2, 2, 1, 1, 1, 1), (0, 10, 0, 10, 30, 40))
+    idx = RootIndex(p, root)
+    frame = Frame((0.0, 1.0), (0.0, 0.0), (100.0, 100.0))
+    offered = _Offer(0, (Move(0, 1, 1, 0, 10, 0), Move(0, 0, 0, 0, 10, 0)))
+    trial, _ = _pack_offer(
+        idx, _Prefix(idx), offered, 0, frame, float("inf"), float("inf"), lambda: 0.0
+    )
+    assert trial is not None and (trial.move.p, trial.move.d) == (1, 1)
+
+
+def test_valley_prepass_prefers_source_peak_shaving_with_zero_target_peak() -> None:
+    src_tariffs = (Tariff(0, 900, 10), Tariff(900, 1800, 3), Tariff(1800, 3600, 10))
+    dst_tariffs = (Tariff(0, 3600, 1),)
+    small = Profile(50.0, 0.8, 0.2)
+    medium = Profile(200.0, 0.8, 0.2)
+    heavy = Profile(300.0, 0.8, 0.2)
+    p = ProblemInstance(
+        (
+            Job("j0", 600.0, small, small, 0),
+            Job("j1", 900.0, medium, medium, 0),
+            Job("j2", 0.0, heavy, heavy, 0),
+            Job("j3", 1800.0, small, small, 0),
+        ),
+        (Region("a", src_tariffs, 10.0), Region("b", dst_tariffs, 10.0)),
+        (
+            ServingInstance("a0", 0, 1.0, 0.2, 1.2),
+            ServingInstance("a1", 0, 1.0, 0.1, 1.1),
+            ServingInstance("b0", 1, 1.0, 0.4, 1.4),
+        ),
+        PowerModel(0.35, 1.0, 0.35),
+    )
+    g = Genotype((0, 0, 0, 0, 2, 2, 0, 0), (0, 0, 1, 1, 2, 2, 3, 3))
+    s = Schedule((600.0, 650.0, 900.0, 1100.0, 0.0, 300.0, 1800.0, 1850.0))
+    e = evaluate(p, g, s)
+    assert e.feasible, e.violations
+    root = Candidate(g, s, e, "fixture")
+    idx = RootIndex(p, root)
+    frame = Frame(
+        (0.05, 0.95),
+        (e.flow, e.bill),
+        (e.flow + 1000.0, e.bill + 10.0),
+    )
+    assert _source_peak_credit(idx, 1) > _source_peak_credit(idx, 3) == 0.0
+    assert not _lands_in_valley(idx, Move(0, 2, 2, 600.0, 650.0, 1))
+    assert _lands_in_valley(idx, Move(1, 2, 2, 900.0, 1100.0, 1))
+
+    batch = generate(idx, frame, RNGManager(0), mode="AB")
+    valley_groups = [
+        group
+        for group in batch.groups
+        if group.mode == "B" and group.moves and group.moves[0].job == 1
+    ]
+    assert valley_groups
+    best_valley = valley_groups[0]
+    assert best_valley.delta.peaks[1] == pytest.approx(idx.peaks[1])
+    assert best_valley.delta.peaks[0] < idx.peaks[0]
+
+    new_ms = list(g.ms)
+    for m in best_valley.moves:
+        new_ms[2 * m.job : 2 * m.job + 2] = m.p, m.d
+    new_g = Genotype(tuple(new_ms), g.os)
+    truth = evaluate(p, new_g, decode(p, new_g))
+    assert truth.feasible and truth.bill < e.bill
+
+
+def test_end_to_end_ood_lpt_and_manifest_guard(tmp_path: Path) -> None:
+    matrix_dev = (
+        [("c200", "arm", i, 2400.0) for i in range(40)]
+        + [("c100", "arm", i, 1200.0) for i in range(40)]
+        + [("c050", "arm", i, 600.0) for i in range(40)]
+    )
+    slots_dev = _lpt_assignments(matrix_dev, 18)
+    loads_dev = [0.0] * 18
+    for item, slot in zip(matrix_dev, slots_dev, strict=True):
+        loads_dev[slot] += item[3]
+    assert max(loads_dev) == 9600.0
+
+    matrix_ood = (
+        [("o200", "arm", i, 2400.0) for i in range(16)]
+        + [("o100", "arm", i, 1200.0) for i in range(16)]
+        + [("o050", "arm", i, 600.0) for i in range(16)]
+    )
+    slots_ood = _lpt_assignments(matrix_ood, 18)
+    loads_ood = [0.0] * 18
+    for item, slot in zip(matrix_ood, slots_ood, strict=True):
+        loads_ood[slot] += item[3]
+    assert max(loads_ood) == 4200.0
+
+    ood = tmp_path / "ood"
+    (ood / "instances").mkdir(parents=True)
+    inst = ood / "instances" / "mx_n050_f02_r01.json"
+    inst.write_bytes(b"{}")
+    good_sha = hashlib.sha256(b"{}").hexdigest()
+    (ood / "manifest.json").write_text(
+        json.dumps(
+            {
+                "instances": [
+                    {
+                        "key": "mx_n050_f02_r01",
+                        "family": "F02",
+                        "jobs": 50,
+                        "path": "instances/mx_n050_f02_r01.json",
+                        "sha256": good_sha,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    row = _ood_entry(ood, "mx_n050_f02_r01")
+    assert row["resolved"] == inst.resolve() and row["sha256"] == good_sha
+
+    inst.write_bytes(b'{"tampered": true}')
+    with pytest.raises(ValueError, match="SHA mismatch"):
+        _ood_entry(ood, "mx_n050_f02_r01")
+
+    frozen_dir = tmp_path / "frozen_holdout"
+    frozen_dir.mkdir()
+    with pytest.raises(ValueError, match="Frozen"):
+        _ood_entry(frozen_dir, "mx_n050_f02_r01")

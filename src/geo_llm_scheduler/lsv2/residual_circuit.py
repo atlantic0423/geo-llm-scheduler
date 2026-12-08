@@ -609,6 +609,23 @@ def _eligible_pairs(
     return tuple(pair for pair in dict.fromkeys(choices) if pair != old)[:3]
 
 
+def _arc(idx: RootIndex, j: int, i: int) -> Move | None:
+    o = 2 * j
+    pm, dm = idx.ms[2 * i : 2 * i + 2]
+    if (pm, dm) == (idx.ms[o], idx.ms[o + 1]):
+        return None
+    release = idx.problem.jobs[j].release
+    sp = max(idx.starts[2 * i], release)
+    sd = max(
+        idx.starts[2 * i + 1],
+        sp + idx.duration[o] + idx.problem.jobs[j].kv_delay * (pm != dm),
+    )
+    move = Move(j, pm, dm, sp, sd, i)
+    if not _legal(idx, move):
+        return None
+    return Move(j, pm, dm, sp, sd, i, _hint(idx, move))
+
+
 def _physical_neighbors(
     idx: RootIndex,
     j: int,
@@ -624,7 +641,7 @@ def _physical_neighbors(
         stage = idx.starts[op]
         own = idx.ms[op]
         t = bisect_left(by_phase[phase], (stage, -1))
-        nearby = by_phase[phase][max(0, t - 3) : t + 4]
+        nearby = by_phase[phase][max(0, t - 4) : t + 5]
         resident = by_machine[own]
         ready = (
             idx.problem.jobs[j].release
@@ -648,8 +665,8 @@ def _physical_neighbors(
             v = (idx.vram[op] + idx.vram[other_op]) / idx.problem.instances[machine].vram
             complement = min(c, v) if c <= 1.0 and v <= 1.0 else 0.0
             block = idx.ms[other_op] == own and begin < stage and idx.ends[other_op] > ready
-            peak = peak_support[other_op]
-            if not (block or (overlap > 0.0 and complement > 0.0) or peak > 0.0):
+            peak = max(peak_support[op], peak_support[other_op])
+            if not (block or overlap > 0.0 or peak > 0.0):
                 continue
             closeness = 1 / (1 + abs(stage - begin) / WINDOW)
             value = (
@@ -690,7 +707,7 @@ def _build(
         key=lambda r: (idx.tariff_floor[r], problem.regions[r].demand_rate, r),
     )
     machine_order = [
-        tuple(sorted(machines, key=lambda m: (len(idx.rows[m]), idx.floor[m], m)))
+        tuple(sorted(machines, key=lambda m: (idx._load(m, 0) + idx.floor[m], len(idx.rows[m]), m)))
         for machines in idx.machine_ids
     ]
     by_phase = (
@@ -698,33 +715,29 @@ def _build(
         sorted((idx.starts[2 * j + 1], 2 * j + 1) for j in selected),
     )
     by_machine = tuple([(a, o) for o, a, _ in row] for row in idx.rows)
-    peak_support = tuple(
-        _peak_slot_score(idx, m, idx.starts[o], idx.ends[o]) for o, m in enumerate(idx.ms)
-    )
+    peak_scores = [0.0] * len(idx.ms)
+    for j in selected:
+        for o in (2 * j, 2 * j + 1):
+            peak_scores[o] = _peak_slot_score(idx, idx.ms[o], idx.starts[o], idx.ends[o])
+    peak_support = tuple(peak_scores)
     for j in selected:
         if clock() >= deadline:
             break
         o = 2 * j
         release = problem.jobs[j].release
         neighbors = _physical_neighbors(idx, j, by_phase, by_machine, sample, peak_support)
-        for i in neighbors[:2] if build_b else neighbors[:3]:
-            pm, dm = idx.ms[2 * i : 2 * i + 2]
-            sp = max(idx.starts[2 * i], release)
-            sd = max(
-                idx.starts[2 * i + 1], sp + idx.duration[o] + problem.jobs[j].kv_delay * (pm != dm)
-            )
-            move = Move(j, pm, dm, sp, sd, i)
+        for i in neighbors[:2] if build_b else neighbors[:4]:
             templates += 1
-            if _legal(idx, move):
-                arcs[j].append(Move(j, pm, dm, sp, sd, i, _hint(idx, move)))
+            arc = _arc(idx, j, i)
+            if arc is not None:
+                arcs[j].append(arc)
         if not build_b:
             continue
-        # Leave at most six B templates per Job after two A attempts. The
-        # home region and the two best eligible foreign regions keep two
-        # paths each. With fewer sinks the same budget allows three paths.
-        own = idx.region[idx.ms[o]]
+        # Leave at most six B templates per Job after two A attempts. Keep
+        # up to three cheapest eligible regions (two paths each, or three paths
+        # with fewer sinks) so foreign regions are not crowded out by home.
         sinks_for_job: list[tuple[int, tuple[tuple[int, int], ...]]] = []
-        for r in (own, *(r for r in regions if r != own)):
+        for r in regions:
             if len(sinks_for_job) == 3:
                 break
             pairs = _eligible_pairs(idx, j, r, machine_order[r])
@@ -813,15 +826,21 @@ def _closed(
     frontier: list[tuple[Move, ...]] = [(e,) for j in list(graph.arcs)[:16] for e in graph.arcs[j]]
     n = len(idx.problem.jobs)
     limit = 96 if n <= 50 else 128 if n <= 100 else 176
-    expanded = 0
+    delta_limit = 24 if n <= 100 else 32
+    expanded = delta_checks = 0
     for depth in (2, 3, 4, 5, 6):
         if depth > 4 and (frame.tight or frame.weight[0] >= 0.8) and completed:
             break
         following = []
         for path in frontier:
-            if clock() >= deadline or expanded >= limit:
+            if clock() >= deadline or expanded >= limit or delta_checks >= delta_limit:
                 break
-            for e in graph.arcs.get(path[-1].target, ()):
+            outgoing = list(graph.arcs.get(path[-1].target, ()))
+            if depth == 2 and not any(e.target == path[0].job for e in outgoing):
+                closing = _arc(idx, path[-1].target, path[0].job)
+                if closing is not None:
+                    outgoing.insert(0, closing)
+            for e in outgoing:
                 expanded += 1
                 chain = (*path, e)
                 jobs = tuple(x.job for x in chain)
@@ -832,6 +851,7 @@ def _closed(
                     if key in visited:
                         continue
                     visited.add(key)
+                    delta_checks += 1
                     delta = idx.delta(chain)
                     if delta.feasible:
                         track = _track(idx, delta, frame, "A")
@@ -842,9 +862,17 @@ def _closed(
                             completed.append(group)
                         else:
                             batch.audit.append(group)
+                    if delta_checks >= delta_limit:
+                        break
                 elif e.target not in jobs:
                     following.append(chain)
-        if len(completed) >= 4 or not following or expanded >= limit or clock() >= deadline:
+        if (
+            len(completed) >= 4
+            or not following
+            or expanded >= limit
+            or delta_checks >= delta_limit
+            or clock() >= deadline
+        ):
             break
         following.sort(key=lambda path: (-sum(m.hint for m in path), tuple(m.job for m in path)))
         frontier = following[:32]
@@ -891,23 +919,30 @@ def _pack_offer(
     job = offer.job
     o = 2 * job
     removed = prefix.removed | {o, o + 1}
+    release = idx.problem.jobs[job].release
     best = promoted = None
     memo: dict[tuple[int, tuple[Span, ...]], _MachineDelta | None] = {}
     excluded_by_peak = False
+    bill_focused = frame.weight[0] < 0.2 and not tight
     for edge in offer.paths:
         if clock() >= deadline:
             break
         move = _place(
             idx, job, edge.p, edge.d, region, edge.sp, edge.sd, removed, prefix.adds, idx.limit
         )
-        if move is None or move.sd > edge.sd + WINDOW:
+        earliest_sd = (
+            release + idx.duration[o] + idx.problem.jobs[job].kv_delay * (edge.p != edge.d)
+        )
+        if (move is None or move.sd > edge.sd + WINDOW) and (
+            edge.sp > release + TOL.time or edge.sd > earliest_sd + TOL.time
+        ):
             alternate = _place(
                 idx,
                 job,
                 edge.p,
                 edge.d,
                 region,
-                idx.problem.jobs[job].release,
+                release,
                 0.0,
                 removed,
                 prefix.adds,
@@ -928,41 +963,19 @@ def _pack_offer(
                 or _placement_key(idx, frame, trial) < _placement_key(idx, frame, promoted)
             ):
                 promoted = trial
-            # One subsequent billed-window boundary gives a shared regional
-            # capacity alternative without making placement enumeration dense.
-            boundary = (int(move.sp // WINDOW) + 1) * WINDOW
-            if boundary < idx.horizon and clock() < deadline:
-                shift = _place(
-                    idx,
-                    job,
-                    edge.p,
-                    edge.d,
-                    region,
-                    boundary,
-                    0.0,
-                    removed,
-                    prefix.adds,
-                    min(idx.limit, idx.horizon),
-                )
-                alternate_trial = prefix.trial(shift, memo) if shift is not None else None
-                if (
-                    alternate_trial is not None
-                    and alternate_trial.delta.peaks[region] - idx.peaks[region]
-                    <= ceiling + TOL.power
-                ):
-                    trial = alternate_trial
-                else:
-                    continue
-            else:
-                continue
+            if bill_focused and move.sp <= edge.sp + TOL.time and move.sd <= edge.sd + TOL.time:
+                break
+            continue
         if (
             tight
             and frame.cap is not None
-            and (less(frame.cap, idx.root.evaluation.flow + trial.delta.flow, TOL.time))
+            and less(frame.cap, idx.root.evaluation.flow + trial.delta.flow, TOL.time)
         ):
             continue
         if best is None or _placement_key(idx, frame, trial) < _placement_key(idx, frame, best):
             best = trial
+        if bill_focused or (move.sp <= edge.sp + TOL.time and move.sd <= edge.sd + TOL.time):
+            break
     return best if best is not None else promoted, excluded_by_peak
 
 
@@ -979,6 +992,56 @@ def _peak_tiers(idx: RootIndex, region: int, initial: list[_Offer]) -> list[floa
     if not values:
         return [0.0]
     return sorted({0.0, values[(len(values) - 1) // 2], values[-1]})
+
+
+def _source_peak_credit(idx: RootIndex, job: int) -> float:
+    """Upper-bound demand bill credit (CNY) from removing `job` from source near-peak windows."""
+    o = 2 * job
+    credit = 0.0
+    for op in (o, o + 1):
+        m = idx.ms[op]
+        src = idx.region[m]
+        rate = idx.problem.regions[src].demand_rate
+        peak = idx.peaks[src]
+        wins = idx.windows[src]
+        a, b = idx.starts[op], idx.ends[op]
+        if rate <= 0.0 or peak <= TOL.power or b <= a:
+            continue
+        kw = idx._load(m, op) + idx.floor[m]
+        for w in range(int(a // WINDOW), ceil(b / WINDOW)):
+            if w < len(wins) and wins[w] >= 0.95 * peak - TOL.power:
+                width = min(b, (w + 1) * WINDOW) - max(a, w * WINDOW)
+                if width > 0.0:
+                    credit += rate * kw * (width / WINDOW) * ((wins[w] / peak) ** 2)
+    return credit
+
+
+def _lands_in_valley(idx: RootIndex, move: Move) -> bool:
+    """Return True if all touched target windows are existing valleys that fit marginal load."""
+    region = move.target
+    peak = idx.peaks[region]
+    wins = idx.windows[region]
+    if peak <= TOL.power or not wins:
+        return False
+    added: dict[int, float] = {}
+    for op, machine, start in (
+        (2 * move.job, move.p, move.sp),
+        (2 * move.job + 1, move.d, move.sd),
+    ):
+        end = start + idx.duration[op]
+        if end <= start:
+            continue
+        kw = idx._load(machine, op)
+        for w in range(int(start // WINDOW), ceil(end / WINDOW)):
+            if w >= len(wins):
+                return False
+            width = min(end, (w + 1) * WINDOW) - max(start, w * WINDOW)
+            if width > 0.0:
+                added[w] = added.get(w, 0.0) + kw * width / WINDOW
+    return bool(added) and all(
+        wins[w] < peak - TOL.power and wins[w] + delta <= peak + TOL.power
+        for w, delta in added.items()
+    )
 
 
 def _open(
@@ -1020,30 +1083,48 @@ def _open(
             )
             continue
         initial = sorted(edges, key=lambda x: (-x.primary.hint, x.primary.sp, x.job))
-        priorities = (
-            initial,
-            sorted(
-                edges,
-                key=lambda x: (
-                    -x.primary.hint / (1 + x.primary.sd - idx.problem.jobs[x.job].release),
-                    x.job,
-                ),
+        ranked_ratio = sorted(
+            edges,
+            key=lambda x: (
+                -x.primary.hint / (1 + x.primary.sd - idx.problem.jobs[x.job].release),
+                x.job,
             ),
         )
         tiers = [0.0] if tight else _peak_tiers(idx, region, initial)
         batch.counts["tiers"] = batch.counts.get("tiers", 0) + len(tiers)
-        # The low-tier branch has a fixed sampled ceiling. A separate
-        # promotion branch may pay a bounded number of observed new peaks.
-        for rank, ordered in enumerate(priorities):
+        # Try a bounded zero-target-peak valley pre-pass first when initial
+        # offers would lift target peak, then dynamically share remaining budget.
+        branches: list[tuple[list[_Offer], float, int, int, bool]] = []
+        if not tight and tiers[-1] > TOL.power:
+            valley = [x for x in edges if any(_lands_in_valley(idx, m) for m in x.paths)]
+            if valley:
+                valley.sort(
+                    key=lambda x: (
+                        -(x.primary.hint + _source_peak_credit(idx, x.job)),
+                        x.primary.sp,
+                        x.job,
+                    )
+                )
+                branches.append((valley, 0.0, 0, min(12, len(valley)), True))
+        branches.append((initial, tiers[-1], 0, -1, False))
+        branches.append((ranked_ratio, tiers[-1], 0 if tight else 4, -2, False))
+        rem_after_valley = limit - tried
+        for ordered, start_ceiling, start_promos, budget_code, is_valley in branches:
+            if budget_code == -1:
+                rem_after_valley = max(0, limit - tried)
+                budget = max(16, (rem_after_valley * 2) // 3)
+            elif budget_code == -2:
+                budget = max(16, rem_after_valley - (rem_after_valley * 2) // 3)
+            else:
+                budget = budget_code
             prefix = _Prefix(idx)
-            ceiling = tiers[-1]
-            promotions_left = 0 if tight or rank == 0 else 4
+            ceiling = start_ceiling
+            promotions_left = start_promos
             first = 0
             first_track: Track = "direct"
             fallback: Group | None = None
-            # Give the alternate ordering a share of the bounded work, even on a root
-            # where the low-tier ordering rejects every proposed prefix.
-            branch_end = min(limit, tried + limit // 2)
+            best_after: Group | None = None
+            branch_end = min(limit, tried + budget)
             for offer in ordered:
                 if clock() >= deadline or tried >= branch_end or len(prefix.moves) >= maximum:
                     break
@@ -1087,33 +1168,32 @@ def _open(
                     track or "direct",
                     tight,
                 )
-                if first and k == min(first + 2, maximum):
-                    if not tight or track == "direct":
-                        best.append(
-                            Group(
-                                "B",
-                                group.moves,
-                                delta,
-                                group.score,
-                                1,
-                                first,
-                                track or first_track,
-                                tight,
-                            )
+                if first:
+                    if (not tight or track == "direct") and (
+                        best_after is None or group.score < best_after.score
+                    ):
+                        best_after = Group(
+                            "B",
+                            group.moves,
+                            delta,
+                            group.score,
+                            0 if is_valley else 1,
+                            first,
+                            track or first_track,
+                            tight,
                         )
-                    break
-                if (
-                    not first
-                    and track is not None
-                    and (k >= 2 or delta.peaks[region] <= idx.peaks[region] + TOL.power)
+                    if k == min(first + 2, maximum):
+                        break
+                elif track is not None and (
+                    k >= 2 or delta.peaks[region] <= idx.peaks[region] + TOL.power
                 ):
                     first = k
                     first_track = track
                     best.append(Group("B", group.moves, delta, group.score, 0, first, track, tight))
-                elif (
-                    not first and k >= 2 and (fallback is None or delta.bill < fallback.delta.bill)
-                ):
+                elif k >= 2 and (fallback is None or delta.bill < fallback.delta.bill):
                     fallback = group
+            if best_after is not None:
+                best.append(best_after)
             if fallback is not None:
                 batch.audit.append(fallback)
             if len(prefix.moves) >= maximum:
