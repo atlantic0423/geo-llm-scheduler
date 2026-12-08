@@ -98,3 +98,110 @@ def test_attribution_counts_physical_witness_retention_and_split_metrics():
     assert row["blind_hit_rate"] == 1 and row["blind_hits_cap_125"] == 1
     assert row["delta_hv_from_blocks_mean"] == .2
 
+
+def synthetic_front():
+    """Three regions of a raw front, with physically distinguishable witnesses."""
+    from geo_llm_scheduler.domain.models import Candidate, EvaluationResult, Genotype, Schedule
+
+    members = []
+    for i, (flow, bill) in enumerate(((100., 30.), (105., 27.), (124., 23.), (149., 20.), (170., 17.))):
+        members.append(Candidate(Genotype((i,i), (0,0)), Schedule((0., 1.)),
+                                 EvaluationResult(True, flow, bill, (), ()), "fixture"))
+    return members
+
+
+def test_shadow_matched_prices_and_empty_parent_fallback(monkeypatch):
+    from types import SimpleNamespace
+    from research.pdcs.v2py import shadow_pulse as sp
+
+    raw = synthetic_front()
+    def seen(ms):
+        return ms == raw[1].genotype.ms
+    price = SimpleNamespace(is_timing_saturated=False, as_dict=lambda: {"pricing": 1})
+    probes = []
+    blocks = []
+
+    def oneb(problem, parent, cap, *, deadline, clock, diagnostics, dual_out, corner):
+        probes.append((sp.witness_id(parent), cap, corner))
+        assert deadline - clock() <= .15 + 1e-9
+        dual_out.append(price)
+        return parent, {"outcome": "certified", "solves": 1}
+
+    class Constructor:
+        def __init__(self, domain, rng):
+            pass
+
+        def propose(self, parent, mode, signal, allowed, *, seen, route_log):
+            assert allowed() and mode == "pdcs_full"
+            blocks.append((parent, signal))
+            route_log.append({"seen": int(seen(parent.genotype.ms)), "ended": "completed"})
+            return () if seen(parent.genotype.ms) else ("block",)
+
+    monkeypatch.setattr(sp, "oneb", oneb)
+    monkeypatch.setattr(sp, "CoalitionSearch", Constructor)
+    outcomes = {}
+    for arm in ("early_lp_only", "early_lp_coalition_nodual", "pdcs_full"):
+        probes.clear()
+        blocks.clear()
+        pulse = sp.ShadowPulse(arm, 600., Random(52001), clock=lambda: 70., initial_min_flow=100.)
+        result = pulse.run("unit", SimpleNamespace(problem=None), raw, 0., 564.,
+                           lambda _: pytest.fail("raw admission"), seen)
+        ledger = pulse.ledger[-1]
+        outcomes[arm] = list(probes)
+        if arm == "early_lp_only":
+            assert not result and not blocks and pulse._search is None
+        else:
+            assert result == ((raw[2], "block"),)
+            assert ledger["parent_corner"] == "cap_125" and ledger["fallback_count"] == 1
+            assert [r["outcome"] for r in ledger["parent_attempts"]] == ["empty", "proposed"]
+            assert [r["price_available"] for r in ledger["parent_attempts"]] == [True, False]
+            assert blocks == [(raw[1], price if arm == "pdcs_full" else None), (raw[2], None)]
+    assert list(outcomes.values())[0] == list(outcomes.values())[1] == list(outcomes.values())[2]
+
+
+def test_shadow_reuses_later_physical_bill_root_without_raw_admission(monkeypatch):
+    from dataclasses import replace
+    from types import SimpleNamespace
+    from geo_llm_scheduler.domain.models import Schedule
+    from research.pdcs.v2py import shadow_pulse as sp
+
+    raw = synthetic_front()
+    price = SimpleNamespace(is_timing_saturated=False, as_dict=lambda: {"pricing": 1})
+
+    def improve(problem, parent, cap, **kwargs):
+        kwargs["dual_out"].append(price)
+        if kwargs["corner"] == "bill_min":
+            t = parent.schedule.starts[0] + 1
+            score = replace(parent.evaluation, tou=parent.evaluation.bill-1.)
+            return replace(parent, schedule=Schedule((t,t+1)), evaluation=score), {"outcome": "certified", "solves": 1}
+        return parent, {"outcome": "certified", "solves": 1}
+
+    monkeypatch.setattr(sp, "oneb", improve)
+    pulse = sp.ShadowPulse("early_lp_only", 600., Random(52001), clock=lambda: 70., initial_min_flow=100.)
+    def reject_raw(_):
+        pytest.fail("LP tried to enter the raw archive")
+    for _ in range(2):
+        pulse.run("unit", SimpleNamespace(problem=None), raw, 0., 564., reject_raw, lambda _: False)
+    old, new = (next(e for e in p["roots"] if e["admitted"]) for p in pulse.ledger)
+    assert new["anchor_archive"] == "lp"
+    assert new["root_id"] == physical_id(old["primal"]["ms"], old["primal"]["starts"])
+    assert len(pulse.lp_archive.members) == 1
+    assert raw[-1].evaluation.bill == 17.
+    aligned = replace(raw[-1], evaluation=replace(raw[-1].evaluation, tou=13.))
+    assert pulse.admit_timing(aligned, aligned=True) == 70.
+    assert pulse.front([(v.evaluation.flow, v.evaluation.bill) for v in raw])[-1] == (170., 13.)
+    assert len(pulse.lp_archive.members) == len(pulse.aligned_archive.members) == 1
+    pulse.clock = lambda: 564.
+    rejected = replace(aligned, evaluation=replace(aligned.evaluation, tou=12.))
+    assert pulse.admit_timing(rejected, aligned=True) is None
+    assert pulse.aligned_archive.members == [aligned]
+
+
+def test_original_four_arm_plan_remains_replayable():
+    from research.pdcs.protocol import LEGACY_ARMS
+    assert checked_plan(shard_plan([
+        dict(case="F07_50", regime="varfreq", seed=52001, arm=arm,
+             budget_s=600., source_sha256="original", version=3)
+        for arm in LEGACY_ARMS
+    ], [1,1]))["eta_s"] == 2400.
+

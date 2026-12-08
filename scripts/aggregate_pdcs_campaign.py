@@ -146,6 +146,35 @@ def table(campaign: Path | list[Path], *, loaded: list[dict] | None = None) -> l
                        lp_certified=sum(s["cert"] is not None for s in r["slots"]),
                        exact_replays=r["verification"]["exact"], exact_errors=r["verification"]["errors"],
                        late=r["verification"]["late"], **cap_bills, **blocks(r,shared_flow))
+            if "upper_history" in r:
+                shadow = r.get("shadow")
+                before_t1 = (shadow["joint_before_t1"] if shadow else next(
+                    (v["front"] for v in reversed(r["upper_history"])
+                     if v["elapsed_s"] < r["spatial_cutoff_s"]), r["initial_front"]
+                ))
+                after_t1 = (shadow["joint_after_t1"] if shadow else
+                            [(v["flow"], v["bill"]) for v in r["pre_lp"]])
+                for label, lo, span, ref in (
+                    ("physical", phys["ideal"], phys_span, (1., 1.)),
+                    ("initial", initial["low"], initial["span"], initial["reference"]),
+                ):
+                    seed_hv = hv(r["initial_front"], lo, span, ref)
+                    before_hv, after_hv = hv(before_t1, lo, span, ref), hv(after_t1, lo, span, ref)
+                    key_lp, key_block = (f"delta_hv_from_{stage}_{label}" for stage in ("pulse_lp", "blocks"))
+                    lp_gain = sum(p[key_lp] for p in r["pulses"])
+                    block_gain = sum(p[key_block] for p in r["pulses"])
+                    row.update({
+                        f"hv_{label}_raw_search_delta_in_union": before_hv-seed_hv-lp_gain-block_gain,
+                        f"hv_{label}_pulse_lp_delta": lp_gain,
+                        f"hv_{label}_blocks_delta": block_gain,
+                        f"hv_{label}_t1_pass1_delta_in_union": after_hv-before_hv,
+                        f"hv_{label}_terminal_lp_delta": row[f"hv_{label}"]-after_hv,
+                    })
+                row.update(raw_pre_lp_ms=(shadow["raw_pre_lp_ms"] if shadow else
+                                          len({tuple(v["ms"]) for v in r["pre_lp"]})),
+                           raw_pre_lp_count=len(shadow["raw_pre_lp"] if shadow else r["pre_lp"]),
+                           lp_shadow_count=len(shadow["lp_archive"]) if shadow else 0,
+                           aligned_shadow_count=len(shadow["aligned_archive"]) if shadow else 0)
             rows.append(row)
     return rows
 
@@ -159,6 +188,9 @@ def pulse_attribution(runs: list[dict]) -> list[dict]:
         "delta_hv_from_pulse_lp","delta_hv_from_blocks","inter_pulse_delta_hv","pulse_total_s",
         "delta_hv_from_pulse_lp_initial","delta_hv_from_blocks_initial","inter_pulse_delta_hv_initial",
     )
+    split_keys = tuple(f"{field}_{when}" for field in
+                       ("raw_archive_size", "raw_archive_ms", "lp_archive_size", "aligned_archive_size")
+                       for when in ("before", "after_lp", "after"))
     for run in runs:
         cfg = run["config"]
         pre, end = ({physical_id(v["ms"],v["starts"]) for v in run[k]} for k in ("pre_lp","archive"))
@@ -193,13 +225,23 @@ def pulse_attribution(runs: list[dict]) -> list[dict]:
             numbers.update({f"blind_hits_cap_{round(cap*100)}":sum(
                 b["common_cap_bill_hits"][str(round(cap*100))] for b in exact)
                 for cap in CAPS})
+            if "parent_attempts" in pulse:
+                attempts = pulse["parent_attempts"]
+                numbers.update(fallbacks=pulse["fallback_count"], block_parent_attempts=len(attempts),
+                               priced_parents=sum(x["priced"] for x in attempts),
+                               price_available_parents=sum(x["price_available"] for x in attempts),
+                               lp_relay_roots=sum(x["anchor_archive"] == "lp" for x in pulse["roots"]),
+                               lp_relay_admitted=sum(x["anchor_archive"] == "lp" for x in roots))
+                numbers.update({f"parent_{x}_used": int(pulse["parent_corner"] == x) for x in
+                                ("cap_105", "cap_125", "cap_150", "bill_min")})
             grouped[key].append((pulse,numbers))
     result = []
     for (size,regime,arm,index),pairs in sorted(grouped.items()):
         pulses, numbers = zip(*pairs,strict=True)
         row = dict(size=size, regime=regime, arm=arm, pulse_index=index, runs=len(pairs))
-        for k in clock_keys:
-            values = [p[k] for p in pulses if p[k] is not None]
+        keys = (*clock_keys, *split_keys) if "parent_attempts" in pulses[0] else clock_keys
+        for k in keys:
+            values = [p[k] for p in pulses if p.get(k) is not None]
             row[f"{k}_mean"] = sum(values)/len(values) if values else None
         stars = [p["proxy_k_star"] for p in pulses if p["proxy_k_star"] is not None]
         row.update(proxy_k_star_observations=len(stars), proxy_k_star_median=median(stars) if stars else None)

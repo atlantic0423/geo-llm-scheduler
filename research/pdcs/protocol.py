@@ -6,7 +6,8 @@ from hashlib import sha256
 import json
 from typing import Any
 
-ARMS = ("base", "random_block", "coalition_nodual", "pdcs_full")
+LEGACY_ARMS = ("base", "random_block", "coalition_nodual", "pdcs_full")
+ARMS = ("base", "early_lp_only", "early_lp_coalition_nodual", "pdcs_full")
 COMMON_CAPS = (1.05, 1.10, 1.25, 1.50, 2.00)
 
 
@@ -55,8 +56,12 @@ def shard_plan(matrix: list[dict], capacities: list[int]) -> dict:
     groups = defaultdict(list)
     for config in matrix:
         groups[run_key(config)[:3]].append(config)
+    versions = {c.get("version", 4) for c in matrix}
+    if len(versions) != 1 or not versions <= {3, 4}:
+        raise ValueError("Mixed or unsupported campaign protocols")
+    arms = LEGACY_ARMS if versions == {3} else ARMS
     for rows in groups.values():
-        if {c["arm"] for c in rows} != set(ARMS) or len(rows) != len(ARMS):
+        if {c["arm"] for c in rows} != set(arms) or len(rows) != len(arms):
             raise ValueError("Each indivisible pair group must contain exactly four arms")
         if any({k:v for k,v in row.items() if k != "arm"}
                != {k:v for k,v in rows[0].items() if k != "arm"} for row in rows):

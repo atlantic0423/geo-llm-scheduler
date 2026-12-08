@@ -12,7 +12,7 @@ bash scripts/pdcs_server.sh full --seeds 52001 52002 52003 52004 52005 --workers
 bash scripts/pdcs_server.sh aggregate runs/quick --out runs/quick/summary
 ```
 
-四臂和两种功率配置默认全部启用。用 `--arms base pdcs_full` 限定算法，用 `--power-regimes legacy:1:1:1 varfreq:0.35:1:0.35` 明确指定参数。重复使用完全相同的命令，会重放已有结果的 exact、核对摘要，再跳过已验证组合。不同实验矩阵用独立目录。Linux 可通过 `--workers 4 --pin-cores 2 3 4 5` 为每个工作进程指定一颗处在进程有效 CPU 范围内的独立核心。
+协议 v4 默认四臂为 base、early_lp_only、early_lp_coalition_nodual 和 pdcs_full。三个研究臂共享早期调时，两个搬块臂共用父本轮换并且仅通过是否使用已计算的影子价格区分。两种功率配置默认全部启用。用 `--arms base pdcs_full` 限定算法，用 `--power-regimes legacy:1:1:1 varfreq:0.35:1:0.35` 明确指定参数。重复使用完全相同的命令，会重放已有结果的 exact、核对摘要，再跳过已验证组合。不同实验矩阵用独立目录。Linux 可通过 `--workers 4 --pin-cores 2 3 4 5` 为每个工作进程指定一颗处在进程有效 CPU 范围内的独立核心。
 
 预检复核源码、配置、58 个公开输入与 3 组冻结权重的 SHA256，打印 Python、NumPy、SciPy、HiGHS、PyTorch 和资源信息。随后对公开 F07_50 的两种功率口径各作 5 秒 PDCS 烟雾。正式预算包含该次算法初始化、T1 权重就地加载和所有求解。进程启动时只用合成一任务预热数值运行库。
 
@@ -28,4 +28,4 @@ bash scripts/pdcs_server.sh full --power-regimes varfreq:0.35:1:0.35 --seeds 520
 bash scripts/pdcs_server.sh aggregate runs/shard0 runs/shard1 --out runs/summary
 ```
 
-绑核数字仅作示例。正式启动使用最新资源采样中两个容器互斥的物理核。三个块臂在 600、1200 和 2400 秒预算共享 8、12 和 16 次脉冲。逐脉冲的物理和初始 HV 归因在运行记录和汇总表中保存。留存以 MS 和开始时刻相同的物理见证计，原解在 LP 或对齐后换时刻会改变身份。共同 cap 使用同组初始化最小 Flow，包含 1.25 档。
+绑核数字仅作示例。正式启动使用最新资源采样中两个容器互斥的物理核。三个研究臂在 600、1200 和 2400 秒预算共享 8、12 和 16 次脉冲。粗排档独立供 T1 与 Pass1 使用。早期 LP 允许沿精排档接力，迁移对齐解独立保存。两类精排在 T1 与 Pass1 完成后进入共同终端 LP 档。协议 v3 的历史四臂计划仍可独立读入和汇总。逐脉冲的物理和初始 HV 归因在运行记录和汇总表中保存。留存以 MS 和开始时刻相同的物理见证计，原解在 LP 或对齐后换时刻会改变身份。共同 cap 使用同组初始化最小 Flow，包含 1.25 档。

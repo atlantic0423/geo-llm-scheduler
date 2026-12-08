@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from functools import partial
@@ -30,15 +31,18 @@ import numpy as np
 import scipy
 import torch
 
+from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import PowerModel
 from geo_llm_scheduler.io.loaders import load_instance
+from geo_llm_scheduler.neural_timing.curve_union import local_front
 from geo_llm_scheduler.neural_timing.model import TimingPolicy
 from geo_llm_scheduler.neural_timing.run2 import infer
 from geo_llm_scheduler.neural_timing.space_policy import StateTrigger
 from geo_llm_scheduler.neural_timing.data import derive
 from research.pdcs.oneb import cap_anchor, cert, independent, oneb, row
 from research.pdcs.v2py.pulse import ARMS, DualPulse, LONG_OPPORTUNITIES
-from research.pdcs.protocol import canonical, checked_plan, lane_for, run_key, shard_plan
+from research.pdcs.protocol import canonical, checked_plan, hv, lane_for, physical_id, run_key, shard_plan
+from research.pdcs.v2py.shadow_pulse import ShadowPulse, witness_id
 from research.pdcs.v2py.spatial_search_iso import search_spatial
 from research.pdcs.v2py.tail import neural_terminal, stage_deadlines
 
@@ -50,7 +54,7 @@ WEIGHTS = {
     200: "db604d6e2b6038c177200378abe582d2b9ccbd6ee7554538ef32131c9db5685c",
 }
 DEFAULT_REGIMES = ("legacy:1:1:1", "varfreq:0.35:1:0.35")
-VERSION = 3
+VERSION = 4
 
 
 def sha(path: Path) -> str:
@@ -164,6 +168,11 @@ def pareto(rows: list[dict]) -> list[dict]:
     return out
 
 
+def objective_front(rows: list[dict]) -> list[tuple[float, float]]:
+    """Project serialized exact witnesses onto their two-objective envelope."""
+    return list(local_front([(v["flow"], v["bill"]) for v in rows]))
+
+
 def verify(problem: Any, result: dict) -> int:
     """Replay exact using serialized witnesses and check every commit clock."""
     budget = result["config"]["budget_s"]
@@ -172,6 +181,30 @@ def verify(problem: Any, result: dict) -> int:
         assert 0 <= event["elapsed_s"] < tail_cutoff
     count = 0
     pulses = result["pulses"]
+    arm = result["config"]["arm"]
+    split = result["config"].get("version") == VERSION and arm != "base"
+    if split:
+        pricing = arm == "pdcs_full"
+        lp, aligned = Archive(), Archive()
+        assert "shadow" in result
+        history = result["upper_history"]
+        times = [event["elapsed_s"] for event in history]
+        assert times == sorted(times)
+        physical, initial = result["physical_frame"], result["initial_frame"]
+        span = tuple(b-a for a,b in zip(physical["ideal"], physical["reference"], strict=True))
+
+        def raw_at(tick: float) -> list[tuple[float, float]]:
+            i = bisect_right(times, tick)
+            points = history[i-1]["front"] if i else result["initial_front"]
+            return [tuple(point) for point in points]
+
+        def measure(points: list[tuple[float, float]]) -> dict[str, float]:
+            front = local_front(points+[c.evaluation.objectives for c in lp.members+aligned.members])
+            return dict(hv_physical=hv(front, physical["ideal"], span, (1.,1.)),
+                        hv_initial=hv(front, initial["low"], initial["span"], initial["reference"]),
+                        min_bill=min(y for _,y in front), front_size=len(front))
+
+        previous = None
     if budget in LONG_OPPORTUNITIES:
         expected = LONG_OPPORTUNITIES[budget] if result["config"]["arm"] != "base" else 0
         assert len(pulses) == expected, "Incomplete fixed pulse schedule"
@@ -184,12 +217,53 @@ def verify(problem: Any, result: dict) -> int:
         assert pulse["pulse_total_s"] >= pulse["lp_seconds"]
         if pulse["scheduled_s"] is not None:
             assert 0 <= pulse["scheduled_s"] <= pulse["elapsed_s"] < spatial_cutoff
+        if split:
+            before = pulse["elapsed_s"]
+            raw_before = raw_at(before)
+            first = measure(raw_before)
+            assert (pulse["lp_archive_size_before"], pulse["aligned_archive_size_before"]) == (
+                len(lp.members), len(aligned.members)
+            )
+            assert pulse["raw_archive_size_before"] == pulse["raw_archive_size_after_lp"]
+            assert pulse["raw_archive_ms_before"] == pulse["raw_archive_ms_after_lp"]
+            available_lp = {witness_id(c) for c in lp.members}
+            available_duals = {(e["root_id"], e["cap"]) for e in pulse["roots"] if e.get("dual")}
+            attempted = pulse["parent_attempts"]
+            assert len(attempted) <= 4 and len(pulse["blocks"]) <= 4 and len(pulse["roots"]) <= 3
+            assert pulse["fallback_count"] == max(0, len(attempted)-1)
+            assert all(x["price_available"] == ((x["parent_id"], x["cap"]) in available_duals)
+                       and x["priced"] == (pricing and x["price_available"]) for x in attempted)
+            if pulse["parent_corner"] is not None:
+                assert pulse["parent_corner"] == attempted[-1]["corner"] and attempted[-1]["generated"]
+                assert all(x["generated"] == 0 for x in attempted[:-1])
+            if arm == "early_lp_only":
+                assert not (attempted or pulse["routes"] or pulse["blocks"])
+            latest = before
+            for root in pulse["roots"]:
+                if root["anchor_archive"] == "lp":
+                    assert root["root_id"] in available_lp
+                if root["admitted"]:
+                    assert root["archive_target"] == "lp"
+                    assert root["root_id"] == physical_id(root["anchor"]["ms"], root["anchor"]["starts"])
+                    assert latest <= root["committed_s"] < spatial_cutoff
+                    latest = root["committed_s"]
+                    assert lp.consider(cert(problem, root["primal"]))
+            assert len(lp.members) == pulse["lp_archive_size_after_lp"] == pulse["lp_archive_size_after"]
+            assert pulse["aligned_archive_size_before"] == pulse["aligned_archive_size_after_lp"]
+            middle = measure(raw_before)
         for block in pulse["blocks"]:
             for key in ("committed_s", "aligned_s"):
                 if block.get(key) is not None:
                     assert 0 <= block[key] < spatial_cutoff
             if (saved := block.get("aligned_witness")) is not None:
-                e = cert(problem, saved).evaluation
+                candidate = cert(problem, saved)
+                e = candidate.evaluation
+                if split and block["aligned_admitted"]:
+                    assert block["aligned_archive_target"] == "aligned"
+                    assert latest <= block["aligned_s"] < spatial_cutoff
+                    assert block["aligned_id"] == witness_id(candidate)
+                    latest = block["aligned_s"]
+                    assert aligned.consider(candidate)
                 assert e.feasible and (e.flow,e.bill,e.tou,e.demand) == (
                     saved["flow"],saved["bill"],saved["tou"],tuple(saved["demand"])
                 )
@@ -199,12 +273,48 @@ def verify(problem: Any, result: dict) -> int:
                 assert 0 <= root["committed_s"] < spatial_cutoff
                 independent(problem, root["anchor"], root["cap"], root["primal"], root["certificate"])
                 count += 1
+        if split:
+            assert len(aligned.members) == pulse["aligned_archive_size_after"]
+            assert before <= pulse["finished_s"] and latest <= pulse["finished_s"]
+            final = measure(raw_at(pulse["finished_s"]))
+            for key in final:
+                assert abs(first[key]-pulse[f"{key}_before"]) < 1e-10
+                assert abs(final[key]-pulse[f"{key}_after"]) < 1e-10
+            for frame in ("physical", "initial"):
+                key = f"hv_{frame}"
+                assert abs(middle[key]-first[key]-pulse[f"delta_hv_from_pulse_lp_{frame}"]) < 1e-10
+                inter = pulse[f"inter_pulse_delta_hv_{frame}"]
+                if previous is None:
+                    assert inter is None
+                else:
+                    assert abs(first[key]-previous[key]-inter) < 1e-10
+            previous = final
         assert 0 <= pulse["elapsed_s"] < spatial_cutoff
         if pulse["lp_seconds"]:
             assert pulse["elapsed_s"]+pulse["lp_seconds"] < spatial_cutoff
     assert sum(p["lp_seconds"] for p in result["pulses"]) < .01*budget
-    for key in ("pre_lp", "archive"):
-        for v in result[key]:
+    active_sets = [result["pre_lp"], result["archive"]]
+    if split:
+        shadow = result["shadow"]
+        raw = shadow["raw_pre_lp"]
+        lp_rows, aligned_rows = [row(x) for x in lp.members], [row(x) for x in aligned.members]
+        assert canonical(shadow["lp_archive"]) == canonical(lp_rows)
+        assert canonical(shadow["aligned_archive"]) == canonical(aligned_rows)
+        assert canonical(result["pre_lp"]) == canonical(pareto(raw + lp_rows + aligned_rows))
+        assert canonical(shadow["raw_after_t1"]) == canonical(objective_front(raw))
+        assert canonical(shadow["raw_before_t1"]) == canonical(raw_at(spatial_cutoff))
+        assert canonical(shadow["joint_after_t1"]) == canonical(objective_front(result["pre_lp"]))
+        assert canonical(shadow["joint_before_t1"]) == canonical(local_front(
+            list(map(tuple, shadow["raw_before_t1"])) + objective_front(lp_rows + aligned_rows)
+        ))
+        assert shadow["raw_pre_lp_ms"] == len({tuple(x["ms"]) for x in raw})
+        assert spatial_cutoff <= shadow["merged_at_s"] == result["lp_started_s"] < budget
+        assert canonical(result["archive"]) == canonical(pareto(result["pre_lp"] + [
+            slot["cert"] for slot in result["slots"] if slot["cert"]
+        ]))
+        active_sets.append(raw)
+    for points in active_sets:
+        for v in points:
             c = cert(problem, v)
             e = c.evaluation
             assert e.feasible and (e.flow, e.bill, e.tou) == (v["flow"], v["bill"], v["tou"])
@@ -258,7 +368,8 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     expander = prepare(weights, loaded)
     arm, seed = config["arm"], config["seed"]
     from random import Random
-    pulse = (DualPulse(arm, budget, Random(derive(seed, "pdcs-block")), physical_frame=frame)
+    pulse_class = ShadowPulse if config["version"] == VERSION else DualPulse
+    pulse = (pulse_class(arm, budget, Random(derive(seed, "pdcs-block")), physical_frame=frame)
              if arm != "base" else None)
     terminal = partial(neural_terminal, prepare=lambda: expander,
                        t1_budget_share=.5, pass1_budget_share=1., handoff_guard=True)
@@ -270,17 +381,32 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
         spatial_fraction=spatial_cutoff/tail_cutoff, pulse=pulse,
         on_progress=progress if budget >= 600 else None,
     )
-    pre_lp = result["archive"]
-    if not pre_lp or not result["initialization"]:
+    raw_pre_lp = result["archive"]
+    if not raw_pre_lp or not result["initialization"]:
         raise RuntimeError("No committed initialization and archive under deadline")
-    for v in pre_lp:
+    for v in raw_pre_lp:
         v.setdefault("os", [i//2 for i in range(problem.operation_count)])
+    terminal_ledger = result["terminal"]
+    pre_lp = raw_pre_lp
+    shadow = None
+    if isinstance(pulse, ShadowPulse):
+        lp_rows = [row(c) for c in pulse.lp_archive.members]
+        aligned_rows = [row(c) for c in pulse.aligned_archive.members]
+        before = terminal_ledger["before"]["archive"] if terminal_ledger is not None else raw_pre_lp
+        raw_front = objective_front(before)
+        pre_lp = pareto(raw_pre_lp + lp_rows + aligned_rows)
+        shadow = dict(raw_before_t1=raw_front, joint_before_t1=pulse.front(raw_front),
+                      raw_after_t1=objective_front(raw_pre_lp), joint_after_t1=objective_front(pre_lp),
+                      raw_pre_lp=raw_pre_lp, lp_archive=lp_rows, aligned_archive=aligned_rows,
+                      raw_pre_lp_ms=len({tuple(v["ms"]) for v in raw_pre_lp}))
     minimum = min(v["flow"] for v in pre_lp)
     maximum = max(v["flow"] for v in pre_lp)
     labels = [(f"{r:.2f}", r*minimum) for r in RATIOS]+[("max", maximum)]
     slots = []
     replayed = {}
     lp_started = perf_counter()-started
+    if shadow is not None:
+        shadow["merged_at_s"] = lp_started
     progress(dict(state="running", stage="terminal_lp", elapsed_s=lp_started, counts=result["counts"]))
     for index, (label, cap) in enumerate(labels):
         t = perf_counter()
@@ -305,7 +431,6 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
                            elapsed_s=instant-started if point is not None else None)
         receipt["wall_s"] = perf_counter()-t
         slots.append(receipt)
-    terminal_ledger = result["terminal"]
     t1 = None
     if terminal_ledger:
         t1 = {k: v for k, v in terminal_ledger.items() if k not in ("before", "polish")}
@@ -319,6 +444,8 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
         slots=slots, pre_lp=pre_lp, archive=pareto(pre_lp+[s["cert"] for s in slots if s["cert"]]),
         pulses=pulse.ledger if pulse is not None else [], wall_s=perf_counter()-started,
     )
+    if shadow is not None:
+        payload["shadow"] = shadow
     payload["verification"] = dict(exact=verify(problem, payload), errors=0, late=0)
     save(output, dict(sha256=sha256(canonical(payload)).hexdigest(), result=payload))
     progress(dict(state="complete", stage="verified", elapsed_s=perf_counter()-started,

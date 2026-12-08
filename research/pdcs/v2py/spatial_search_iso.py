@@ -58,6 +58,7 @@ from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL, close, less
 from .engine import PythonBatchEngine as BatchEngine
 from .pulse import DualPulse
+from .shadow_pulse import ShadowPulse
 from ..oneb import row as exact_row
 from ..protocol import COMMON_CAPS, hv, physical_id
 from .canonical import CanonicalMachines, machine_groups
@@ -1351,16 +1352,23 @@ def search_spatial(
         assert pulse is not None
         started = elapsed()
         physical = getattr(pulse, "physical_frame", None)
+        shadow = pulse if isinstance(pulse, ShadowPulse) else None
+        if shadow is not None and shadow.initial_min_flow is None:
+            shadow.initial_min_flow = min(x for x, _ in initial_front)
 
         def metrics() -> dict[str, float]:
             assert physical is not None and initial_frame is not None
             low, ref = physical["ideal"], physical["reference"]
-            return dict(
-                hv_physical=hv(archive_front, low, tuple(b-a for a,b in zip(low,ref,strict=True)), (1.,1.)),
-                hv_initial=hv(archive_front, initial_frame.low, initial_frame.span, initial_frame.reference),
-                min_bill=min(y for _,y in archive_front),
-                front_size=len(archive_front),
+            front = shadow.front(archive_front) if shadow is not None else archive_front
+            values = dict(
+                hv_physical=hv(front, low, tuple(b-a for a,b in zip(low,ref,strict=True)), (1.,1.)),
+                hv_initial=hv(front, initial_frame.low, initial_frame.span, initial_frame.reference),
+                min_bill=min(y for _,y in front),
+                front_size=len(front),
             )
+            if shadow is not None:
+                values.update(shadow.archive_sizes(archive.members))
+            return values
 
         previous = pulse.ledger[-1] if pulse.ledger else None
         first = metrics() if physical is not None else None
@@ -1406,7 +1414,12 @@ def search_spatial(
                     aligned = engine.aligned_candidate(ms, block.anchors)
                     if aligned is not None and elapsed() < spatial_cutoff:
                         counts["python_exact_checks"] += 1
-                        committed = pulse_admit(aligned)
+                        if shadow is None:
+                            committed = pulse_admit(aligned)
+                        else:
+                            committed = shadow.admit_timing(aligned, aligned=True)
+                            if committed is not None:
+                                record["aligned_archive_target"] = "aligned"
                         record.update(aligned_objectives=aligned.evaluation.objectives,
                                       aligned_witness=exact_row(aligned),
                                       aligned_id=physical_id(aligned.genotype.ms, aligned.schedule.starts),
@@ -1418,6 +1431,11 @@ def search_spatial(
             if first is not None:
                 assert mid is not None
                 after = metrics()
+                if shadow is not None:
+                    assert first["raw_archive_size"] == mid["raw_archive_size"]
+                    assert first["raw_archive_ms"] == mid["raw_archive_ms"]
+                    for key in shadow.archive_sizes(archive.members):
+                        ledger[f"{key}_after_lp"] = mid[key]
                 for k,v in first.items():
                     ledger[f"{k}_before"] = v
                     ledger[f"{k}_after"] = after[k]
@@ -1441,7 +1459,10 @@ def search_spatial(
                     block["common_cap_bill_hits"] = ledger_caps
                 ledger["proxy_k_star"] = min((route["proxy_k_star"] for route in ledger["routes"]
                     if route.get("proxy_k_star") is not None), default=None)
-                ledger["pulse_total_s"] = elapsed()-started
+                finished = elapsed()
+                ledger["pulse_total_s"] = finished-started
+                if shadow is not None:
+                    ledger["finished_s"] = finished
 
     def spatial_loop() -> None:
         nonlocal stopped, pending, active_second_mode
