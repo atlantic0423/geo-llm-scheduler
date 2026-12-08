@@ -8,6 +8,7 @@ from typing import Any
 
 LEGACY_ARMS = ("base", "random_block", "coalition_nodual", "pdcs_full")
 ARMS = ("base", "early_lp_only", "early_lp_coalition_nodual", "pdcs_full")
+CAMPAIGN_VERSION = 5
 COMMON_CAPS = (1.05, 1.10, 1.25, 1.50, 2.00)
 
 
@@ -56,8 +57,8 @@ def shard_plan(matrix: list[dict], capacities: list[int]) -> dict:
     groups = defaultdict(list)
     for config in matrix:
         groups[run_key(config)[:3]].append(config)
-    versions = {c.get("version", 4) for c in matrix}
-    if len(versions) != 1 or not versions <= {3, 4}:
+    versions = {c.get("version", CAMPAIGN_VERSION) for c in matrix}
+    if len(versions) != 1 or not versions <= {3, 4, CAMPAIGN_VERSION}:
         raise ValueError("Mixed or unsupported campaign protocols")
     arms = LEGACY_ARMS if versions == {3} else ARMS
     for rows in groups.values():

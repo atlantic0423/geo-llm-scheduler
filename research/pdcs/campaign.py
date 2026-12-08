@@ -41,7 +41,7 @@ from geo_llm_scheduler.neural_timing.space_policy import StateTrigger
 from geo_llm_scheduler.neural_timing.data import derive
 from research.pdcs.oneb import cap_anchor, cert, independent, oneb, row
 from research.pdcs.v2py.pulse import ARMS, DualPulse, LONG_OPPORTUNITIES
-from research.pdcs.protocol import canonical, checked_plan, hv, lane_for, physical_id, run_key, shard_plan
+from research.pdcs.protocol import CAMPAIGN_VERSION, canonical, checked_plan, hv, lane_for, physical_id, run_key, shard_plan
 from research.pdcs.v2py.shadow_pulse import ShadowPulse, witness_id
 from research.pdcs.v2py.spatial_search_iso import search_spatial
 from research.pdcs.v2py.tail import neural_terminal, stage_deadlines
@@ -54,7 +54,8 @@ WEIGHTS = {
     200: "db604d6e2b6038c177200378abe582d2b9ccbd6ee7554538ef32131c9db5685c",
 }
 DEFAULT_REGIMES = ("legacy:1:1:1", "varfreq:0.35:1:0.35")
-VERSION = 4
+VERSION = CAMPAIGN_VERSION
+SHADOW_VERSIONS = (4, VERSION)
 
 
 def sha(path: Path) -> str:
@@ -182,8 +183,11 @@ def verify(problem: Any, result: dict) -> int:
     count = 0
     pulses = result["pulses"]
     arm = result["config"]["arm"]
-    split = result["config"].get("version") == VERSION and arm != "base"
+    version = result["config"].get("version")
+    split = version in SHADOW_VERSIONS and arm != "base"
     if split:
+        cached_prices = version == VERSION
+        known_duals: set[tuple[str, float]] = set()
         pricing = arm == "pdcs_full"
         lp, aligned = Archive(), Archive()
         assert "shadow" in result
@@ -231,8 +235,20 @@ def verify(problem: Any, result: dict) -> int:
             attempted = pulse["parent_attempts"]
             assert len(attempted) <= 4 and len(pulse["blocks"]) <= 4 and len(pulse["roots"]) <= 3
             assert pulse["fallback_count"] == max(0, len(attempted)-1)
-            assert all(x["price_available"] == ((x["parent_id"], x["cap"]) in available_duals)
-                       and x["priced"] == (pricing and x["price_available"]) for x in attempted)
+            if cached_prices:
+                assert all(e["outcome"] == "certified" and e["solves"] == 1
+                           for e in pulse["roots"] if e.get("dual"))
+            for attempt in attempted:
+                key = (attempt["parent_id"], attempt["cap"])
+                source = "current" if key in available_duals else (
+                    "cached" if key in known_duals else "none"
+                )
+                if cached_prices:
+                    assert attempt["dual_source"] == source
+                assert attempt["price_available"] == (source != "none")
+                assert attempt["priced"] == (pricing and attempt["price_available"])
+            if cached_prices:
+                known_duals |= available_duals
             if pulse["parent_corner"] is not None:
                 assert pulse["parent_corner"] == attempted[-1]["corner"] and attempted[-1]["generated"]
                 assert all(x["generated"] == 0 for x in attempted[:-1])
@@ -368,9 +384,14 @@ def run(config: dict, data: Path, output: Path, core: int | None = None) -> dict
     expander = prepare(weights, loaded)
     arm, seed = config["arm"], config["seed"]
     from random import Random
-    pulse_class = ShadowPulse if config["version"] == VERSION else DualPulse
-    pulse = (pulse_class(arm, budget, Random(derive(seed, "pdcs-block")), physical_frame=frame)
-             if arm != "base" else None)
+    pulse: DualPulse | None = None
+    if arm != "base":
+        rng = Random(derive(seed, "pdcs-block"))
+        if config["version"] in SHADOW_VERSIONS:
+            pulse = ShadowPulse(arm, budget, rng, physical_frame=frame,
+                                reuse_duals=config["version"] == VERSION)
+        else:
+            pulse = DualPulse(arm, budget, rng, physical_frame=frame)
     terminal = partial(neural_terminal, prepare=lambda: expander,
                        t1_budget_share=.5, pass1_budget_share=1., handoff_guard=True)
     result = search_spatial(

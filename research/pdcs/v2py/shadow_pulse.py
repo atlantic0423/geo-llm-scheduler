@@ -1,4 +1,4 @@
-"""Version 4 pulse protocol with isolated exact timing and matched block policies."""
+"""Pulse protocol with isolated exact timing and matched block policies."""
 
 from __future__ import annotations
 
@@ -64,6 +64,8 @@ class ShadowPulse(DualPulse):
     lp_archive: Archive = field(default_factory=Archive, init=False)
     aligned_archive: Archive = field(default_factory=Archive, init=False)
     initial_min_flow: float | None = None
+    reuse_duals: bool = True
+    _dual_cache: dict[tuple[str, float], DualMap] = field(default_factory=dict, init=False)
     _clock_origin: float = field(default=0.0, init=False)
     _spatial_deadline: float = field(default=0.0, init=False)
     _root_uses: Counter[tuple[str, float]] = field(default_factory=Counter, init=False)
@@ -183,7 +185,12 @@ class ShadowPulse(DualPulse):
             if not allowed():
                 break
             ident = witness_id(parent)
-            eligible = signals.get((ident, cap))
+            key = (ident, cap)
+            current = signals.get(key)
+            eligible = current or (self._dual_cache.get(key) if self.reuse_duals else None)
+            dual_source = (
+                "current" if current is not None else "cached" if eligible is not None else "none"
+            )
             signal = eligible if self.arm == "pdcs_full" else None
             routes: list[dict[str, Any]] = []
             # Both arms run the same constructor. Its only treatment input is the map.
@@ -198,6 +205,7 @@ class ShadowPulse(DualPulse):
                     cap=cap,
                     objectives=parent.evaluation.objectives,
                     price_available=eligible is not None,
+                    dual_source=dual_source,
                     priced=signal is not None,
                     generated=len(blocks),
                     seen=sum(r["seen"] for r in routes),
@@ -281,6 +289,9 @@ class ShadowPulse(DualPulse):
                 price = prices[0]
                 ev["dual"] = price.as_dict()
                 signals[key] = price
+                if self.reuse_duals:
+                    # A run fixes the problem and power model. Only this physical root and cap match.
+                    self._dual_cache[key] = price
                 if price.is_timing_saturated:
                     self._cell_saturation[key] += 1
                 else:

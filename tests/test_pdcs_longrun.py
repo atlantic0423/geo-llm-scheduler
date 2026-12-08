@@ -155,9 +155,85 @@ def test_shadow_matched_prices_and_empty_parent_fallback(monkeypatch):
             assert ledger["parent_corner"] == "cap_125" and ledger["fallback_count"] == 1
             assert [r["outcome"] for r in ledger["parent_attempts"]] == ["empty", "proposed"]
             assert [r["price_available"] for r in ledger["parent_attempts"]] == [True, False]
+            assert [r["dual_source"] for r in ledger["parent_attempts"]] == ["current", "none"]
             assert blocks == [(raw[1], price if arm == "pdcs_full" else None), (raw[2], None)]
     assert list(outcomes.values())[0] == list(outcomes.values())[1] == list(outcomes.values())[2]
 
+
+
+def test_shadow_reuses_saturated_and_fallback_prices_without_extra_solves(monkeypatch):
+    from types import SimpleNamespace
+
+    from research.pdcs.v2py import shadow_pulse as sp
+
+    raw = synthetic_front()
+    tight = ("cap_105", raw[1], 105.)
+    fallback = ("cap_125", raw[2], 125.)
+    different_cap = ("cap_125", raw[2], 125.5)
+    queues = [[fallback], [tight], [tight], [tight, fallback], [different_cap]]
+    price = SimpleNamespace(is_timing_saturated=True, as_dict=lambda: {"pricing": 1})
+
+    def queue(_members, _initial_flow, index):
+        return queues[index - 1]
+
+    probes = []
+    proposals = []
+
+    def oneb(_problem, parent, cap, **kwargs):
+        probes.append((sp.witness_id(parent), cap))
+        if cap == different_cap[2]:
+            return None, {"outcome": "solver_timeout", "solves": 1}
+        kwargs["dual_out"].append(price)
+        return parent, {"outcome": "certified", "solves": 1}
+
+    class Constructor:
+        def __init__(self, _domain, _rng):
+            pass
+
+        def propose(self, parent, _mode, signal, _allowed, *, seen, route_log):
+            rejected = seen(parent.genotype.ms)
+            proposals.append((parent, signal))
+            route_log.append({"seen": int(rejected), "ended": "completed"})
+            return () if rejected else ("block",)
+
+    monkeypatch.setattr(sp, "block_queue", queue)
+    monkeypatch.setattr(sp, "oneb", oneb)
+    monkeypatch.setattr(sp, "CoalitionSearch", Constructor)
+    outcomes = {}
+    for arm in ("early_lp_only", "early_lp_coalition_nodual", "pdcs_full"):
+        pulse = sp.ShadowPulse(arm, 600., Random(52001), clock=lambda: 70., initial_min_flow=100.)
+        per_pulse_calls = []
+        for i in range(len(queues)):
+            probes.clear()
+            proposals.clear()
+
+            def seen(ms):
+                return i == 3 and ms == raw[1].genotype.ms
+
+            result = pulse.run("unit", SimpleNamespace(problem=None), raw, 0., 564.,
+                               lambda _: pytest.fail("raw admission"), seen)
+            per_pulse_calls.append(tuple(probes))
+            ledger = pulse.ledger[-1]
+            if i == 3:
+                assert not probes
+                assert any(r["corner"] == "cap_105" and r["outcome"] == "repeated_local_saturation"
+                           for r in ledger["roots"])
+                assert all(r["corner"] != "cap_125" for r in ledger["roots"])
+                if arm != "early_lp_only":
+                    assert result == ((raw[2], "block"),)
+                    assert ledger["fallback_count"] == 1
+                    assert [a["dual_source"] for a in ledger["parent_attempts"]] == ["cached", "cached"]
+                    used = price if arm == "pdcs_full" else None
+                    assert proposals == [(raw[1], used), (raw[2], used)]
+            if i == 4 and arm != "early_lp_only":
+                [attempt] = ledger["parent_attempts"]
+                assert attempt["dual_source"] == "none" and not attempt["price_available"]
+                assert proposals == [(raw[2], None)]
+            if arm == "early_lp_only":
+                assert not proposals
+
+        outcomes[arm] = per_pulse_calls
+    assert outcomes["early_lp_only"] == outcomes["early_lp_coalition_nodual"] == outcomes["pdcs_full"]
 
 def test_shadow_reuses_later_physical_bill_root_without_raw_admission(monkeypatch):
     from dataclasses import replace

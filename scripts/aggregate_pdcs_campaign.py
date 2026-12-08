@@ -232,6 +232,10 @@ def pulse_attribution(runs: list[dict]) -> list[dict]:
                                price_available_parents=sum(x["price_available"] for x in attempts),
                                lp_relay_roots=sum(x["anchor_archive"] == "lp" for x in pulse["roots"]),
                                lp_relay_admitted=sum(x["anchor_archive"] == "lp" for x in roots))
+                if cfg.get("version", 0) >= 5:
+                    numbers.update(cached_price_parents=sum(x["dual_source"] == "cached" for x in attempts),
+                                   cached_priced_parents=sum(x["dual_source"] == "cached" and x["priced"]
+                                                             for x in attempts))
                 numbers.update({f"parent_{x}_used": int(pulse["parent_corner"] == x) for x in
                                 ("cap_105", "cap_125", "cap_150", "bill_min")})
             grouped[key].append((pulse,numbers))
