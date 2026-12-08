@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from time import perf_counter
 from typing import Callable
@@ -23,6 +24,9 @@ from research.pdcs.v2py.shadow_pulse import ShadowPulse
 
 ARMS = ("GS4_base", "GS4_shadow_lp", "GS4_I05_raw", "GS4_I05_shadow_lp")
 CAPS = (1.0, 1.02, 1.05, 1.10, 1.25, 1.50, 2.0)
+# Public 30-root calibration put the 100/200-task cold p95 at about
+# 62/74 ms. These per-call ceilings allow headroom; raw commits have their own guard.
+GENERATION_LIMITS = {50: 0.04, 100: 0.08, 200: 0.12}
 
 
 @dataclass(slots=True)
@@ -59,12 +63,65 @@ class Pending:
     first: Genotype
 
 
+class RootIndexCache:
+    """Bounded run-local cache keyed by complete immutable physical witness."""
+
+    def __init__(self, capacity: int = 8) -> None:
+        if capacity < 1:
+            raise ValueError("Root cache capacity must be positive")
+        self.capacity = capacity
+        self.problem: ProblemInstance | None = None
+        self.entries: OrderedDict[tuple, RootIndex] = OrderedDict()
+
+    def lookup(self, problem: ProblemInstance, root: Candidate) -> tuple[RootIndex, bool]:
+        """Return an index and whether this problem/MS/OS/timing was cached."""
+        if self.problem is not problem:
+            self.problem = problem
+            self.entries.clear()
+        key = (root.genotype, root.schedule.starts, root.evaluation)
+        cached = self.entries.get(key)
+        if cached is not None:
+            self.entries.move_to_end(key)
+            return cached, True
+        index = RootIndex(problem, root)
+        self.entries[key] = index
+        if len(self.entries) > self.capacity:
+            self.entries.popitem(last=False)
+        return index, False
+
+    def clear(self) -> None:
+        """Discard every index at the run boundary."""
+        self.entries.clear()
+        self.problem = None
+
+
+def tail_budgets(seconds: float, with_lp: bool) -> tuple[float, float, float]:
+    """Return common raw seconds, reserved P1 seconds and reserved LP seconds."""
+    if seconds <= 0:
+        raise ValueError("Positive inclusive budget required")
+    tail = 0.05 * seconds
+    lp = min(16.0, tail * (0.55 if seconds < 60 else 0.25)) if with_lp else 0.0
+    return 0.95 * seconds, tail - lp, lp
+
+
 class ProposalRouter:
     """Adapt a bounded I05 batch to one guided child per unchanged MOEA/D slot."""
 
-    def __init__(self, deadline: float, clock: Callable[[], float] = perf_counter) -> None:
+    def __init__(
+        self,
+        deadline: float,
+        clock: Callable[[], float] = perf_counter,
+        *,
+        generation_limit: float | None = None,
+    ) -> None:
         self.deadline = deadline
         self.clock = clock
+        self.generation_limit = generation_limit
+        self.cache = RootIndexCache()
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.hot_index_seconds = 0.0
+        self.cold_index_seconds = 0.0
         self.pending: dict[int, Pending] = {}
         self.generated = 0
         self.cancelled = 0
@@ -95,6 +152,7 @@ class ProposalRouter:
         self.pending.clear()
         self.first.clear()
         self.missed.clear()
+        self.cache.clear()
 
     def __call__(
         self,
@@ -118,26 +176,43 @@ class ProposalRouter:
                 self.missed.discard(slot)
                 self.first.pop(slot, None)
                 if failed and root == pending.root and self.clock() < self.deadline:
-                    self.second += 1
-                    return materialize(pending.index, pending.group)
+                    child = materialize(pending.index, pending.group)
+                    if self.clock() < self.deadline:
+                        self.second += 1
+                        return child
+                    self.cancelled += 1
+                    return None
                 self.cancelled += 1
             if not root.evaluation.feasible:
                 return None
             frame = Frame(
                 weights[slot], gateway.ideal, maximum(population), tight=weights[slot][0] >= 0.8
             )
-            index = RootIndex(gateway.problem, root)
+            tick = self.clock()
+            index, hit = self.cache.lookup(gateway.problem, root)
+            spent = self.clock() - tick
+            if hit:
+                self.cache_hits += 1
+                self.hot_index_seconds += spent
+            else:
+                self.cache_misses += 1
+                self.cold_index_seconds += spent
+            allowance = self.generation_limit or GENERATION_LIMITS.get(
+                len(gateway.problem.jobs), 0.12
+            )
             batch = generate(
                 index,
                 frame,
                 streams,
-                deadline=min(self.deadline, started + 0.015),
+                deadline=min(self.deadline, started + allowance),
                 clock=self.clock,
             )
             first = next((g for g in batch.groups if g.bracket == 0), None)
             if first is None or self.clock() >= self.deadline:
                 return None
             genotype = materialize(index, first)
+            if self.clock() >= self.deadline:
+                return None
             self.generated += 1
             for group in batch.groups:
                 if (
@@ -171,10 +246,8 @@ def run_combined(
     start = wall()
     end = start + budget
     shadow_enabled = arm.endswith("_lp")
-    # The base spends its last 5% on legacy P1. LP arms reserve a separately
-    # declared final 5% slice, preceding it with the same P1 allocation.
-    raw_budget = (0.90 if shadow_enabled else 0.95) * budget
-    timing_end = start + (0.95 * budget if shadow_enabled else budget)
+    raw_budget, p1_budget, lp_budget = tail_budgets(budget, shadow_enabled)
+    timing_end = min(end, start + raw_budget + p1_budget)
     raw_end = start + raw_budget
     active = ActiveClock(wall)
     config = arm_config(GS4, seed, raw_budget)
@@ -295,12 +368,13 @@ def run_combined(
     slots: list[dict] = []
     tail: list[Candidate] = []
     tail_tick = wall()
+    lp_end = min(end, tail_tick + lp_budget)
     if shadow_enabled:
         lo = min(c.evaluation.flow for c in pre_lp.members)
         hi = max(c.evaluation.flow for c in pre_lp.members)
         for i, cap in enumerate([*(lo * r for r in CAPS), hi]):
             now = wall()
-            hard = min(end, now + min(2.0, max(0.0, end - now) / (8 - i)))
+            hard = min(lp_end, now + min(2.0, max(0.0, lp_end - now) / (8 - i)))
             anchor = min(
                 pre_lp.members,
                 key=lambda c: (
@@ -359,6 +433,8 @@ def run_combined(
         elapsed_s=end_stamp - start,
         raw_cutoff_s=raw_budget,
         p1_cutoff_s=timing_end - start,
+        p1_reserve_s=p1_budget,
+        terminal_lp_reserve_s=lp_budget,
         raw_stop=stop_reason,
         last_commit=last_commit,
         commits_after_deadline=commit_violations,
@@ -387,6 +463,11 @@ def run_combined(
             seconds=router.total_seconds,
             bracket_second=router.second,
             bracket_cancelled=router.cancelled,
+            cache_hits=router.cache_hits,
+            cache_misses=router.cache_misses,
+            hot_index_seconds=router.hot_index_seconds,
+            cold_index_seconds=router.cold_index_seconds,
+            generation_limit_s=GENERATION_LIMITS.get(len(problem.jobs), 0.12),
         )
         if router is not None
         else None,

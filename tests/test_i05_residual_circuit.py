@@ -7,6 +7,7 @@ from dataclasses import replace
 
 import pytest
 
+import geo_llm_scheduler.lsv2.residual_circuit as circuit
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import (
     Candidate,
@@ -23,10 +24,18 @@ from geo_llm_scheduler.domain.models import (
 from geo_llm_scheduler.engine.evaluation import CommitDeadlineReached, EvaluationGateway
 from geo_llm_scheduler.evaluation.exact import evaluate, tied_peaks
 from geo_llm_scheduler.lsv2.residual_circuit import (
+    Delta,
     Frame,
     Group,
     Move,
     RootIndex,
+    _build,
+    _flow_pruned,
+    _move_key,
+    _Offer,
+    _pack_offer,
+    _Prefix,
+    _track,
     assignment_bound,
     generate,
     materialize,
@@ -34,7 +43,7 @@ from geo_llm_scheduler.lsv2.residual_circuit import (
 from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
 from geo_llm_scheduler.scheduling.ssgs import decode
 from geo_llm_scheduler.utils.rng import RNGManager
-from research.i05.bridge import ActiveClock, Pending, ProposalRouter
+from research.i05.bridge import ActiveClock, Pending, ProposalRouter, RootIndexCache, tail_budgets
 from research.pdcs.v2py.shadow_pulse import ShadowPulse
 
 
@@ -271,3 +280,183 @@ def test_bracket_consumer_requires_same_root_slot_and_deadline() -> None:
     now[0] = 1.0
     assert router([root, root], 1, ((0.0, 1.0),) * 2, gw, RNGManager(2)) is None
     assert router.second == 1 and router.cancelled == 2
+
+
+@pytest.mark.parametrize(
+    "root_starts,moves",
+    [
+        (
+            (860, 870, 870, 880, 0, 10),
+            (
+                Move(0, 1, 1, 20, 30, 0),
+                Move(1, 1, 1, 22, 32, 0),
+                Move(2, 2, 2, 890, 900, 1),
+            ),
+        ),
+        (
+            (0, 10, 900, 910, 1780, 1790),
+            (
+                Move(0, 1, 1, 0, 10, 0),
+                Move(1, 1, 1, 900, 910, 0),
+                Move(2, 2, 2, 1780, 1790, 1),
+            ),
+        ),
+    ],
+)
+def test_incremental_prefix_matches_full_and_independent_exact(
+    root_starts: tuple[float, ...], moves: tuple[Move, ...]
+) -> None:
+    p = tiny()
+    if root_starts[-1] > 900:
+        p = replace(
+            p, instances=(p.instances[0], replace(p.instances[1], active_kw=0.1), p.instances[2])
+        )
+    root = cand(p, (0, 0, 0, 0, 1, 1), root_starts)
+    index = RootIndex(p, root)
+    prefix = _Prefix(index)
+    for i, move in enumerate(moves):
+        trial = prefix.trial(move)
+        assert trial is not None
+        exact, full = diff(p, root, moves[: i + 1])
+        assert trial.delta.feasible == exact.feasible
+        assert trial.delta.flow == pytest.approx(full.flow, abs=1e-9)
+        assert trial.delta.tou == pytest.approx(full.tou, abs=1e-9)
+        assert trial.delta.demand == pytest.approx(full.demand, abs=1e-9)
+        assert trial.delta.peaks == pytest.approx(full.peaks, abs=1e-9)
+        previous = {m: d for m, d in prefix.machines.items() if m not in trial.machines}
+        assert not prefix.trial(Move(move.job, 0, 2, move.sp, move.sd, 1))
+        prefix.commit(trial)
+        assert all(prefix.machines[m] is d for m, d in previous.items())
+    if root_starts[-1] < 900:
+        assert index.decode_order[:2] == (3, 1)
+        assert index._horizon({0, 1}, 42.0) == 42.0
+        assert index._horizon(prefix.jobs, prefix.newest_end) == 910.0
+
+
+def test_multi_pair_offer_uses_feasible_alternative() -> None:
+    p = tiny(vram=0.6)
+    root = cand(p, (2, 2, 1, 1, 1, 1), (0, 10, 0, 10, 30, 40))
+    idx = RootIndex(p, root)
+    graph = _build(idx, RNGManager(12), float("inf"), lambda: 0.0)
+    choices = next(offer.paths for offer in graph.sinks[0] if offer.job == 0)
+    assert len({(m.p, m.d) for m in choices}) >= 2
+    frame = Frame((0.75, 0.25), (0.0, 0.0), (100.0, 100.0))
+    offered = _Offer(0, (Move(0, 1, 1, 0, 10, 0), Move(0, 0, 0, 0, 10, 0)))
+    trial, _ = _pack_offer(
+        idx, _Prefix(idx), offered, 0, frame, float("inf"), float("inf"), lambda: 0.0
+    )
+    assert trial and (trial.move.p, trial.move.d) == (0, 0)
+    assert trial.move.sd == 10.0
+
+
+def test_physical_arcs_have_overlap_and_identity_is_full_mapping() -> None:
+    p = tiny()
+    root = cand(p, (0, 0, 1, 1, 2, 2), (0, 10, 0, 10, 30, 40))
+    graph = _build(RootIndex(p, root), RNGManager(9), float("inf"), lambda: 0.0)
+    assert any(m.target == 1 for m in graph.arcs[0])
+    assert any(m.target == 0 for m in graph.arcs[1])
+    c = (Move(0, 1, 1, 0, 10, 1), Move(1, 2, 2, 0, 10, 2), Move(2, 0, 0, 0, 10, 0))
+    opposite = (Move(0, 2, 2, 0, 10, 2), Move(1, 0, 0, 0, 10, 0), Move(2, 1, 1, 0, 10, 1))
+    assert _move_key(c) == _move_key(c[1:] + c[:1])
+    assert _move_key(c) != _move_key(opposite)
+
+
+def test_recovery_and_direct_use_different_flow_certificates() -> None:
+    p = tiny()
+    root = cand(p, (0, 0, 1, 1, 2, 2), (0, 10, 0, 10, 30, 40))
+    index = RootIndex(p, root)
+    f = root.evaluation.flow
+    frame = Frame((0.9, 0.1), (0.0, 0.0), (f, 10.0), f - 20, True)
+    assert _track(index, Delta(True, -5.0), frame, "A") == "recovery"
+    assert _track(index, Delta(True, -25.0), frame, "A") == "direct"
+    assert _track(index, Delta(True, 0.0, -1.0), frame, "A") is None
+    assert _flow_pruned(index, frame, "direct", f - 10)
+    assert not _flow_pruned(index, frame, "recovery", f - 10)
+    assert _flow_pruned(index, frame, "recovery", f)
+
+
+def test_tight_B_is_opt_in_and_zero_peak() -> None:
+    p = tiny()
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0, 10, 0, 10, 30, 40))
+    idx = RootIndex(p, root)
+    f = root.evaluation.flow
+    frame = Frame((0.9, 0.1), (0.0, 0.0), (100.0, 100.0), f + 1, True)
+    for mode in ("A", "AB"):
+        batch = generate(idx, frame, RNGManager(5), mode=mode)
+        assert "open_states" not in batch.counts
+    batch = generate(idx, frame, RNGManager(5), mode="AB_tightB")
+    assert "open_states" in batch.counts
+    for group in batch.groups:
+        if group.mode == "B":
+            region = group.moves[0].target
+            assert group.tight_b and len(group.moves) <= 4
+            assert group.delta.peaks[region] <= idx.peaks[region] + 1e-9
+    offer = _Offer(0, (Move(0, 1, 1, 0, 10, 0),))
+    trial, blocked = _pack_offer(
+        idx, _Prefix(idx), offer, 0, frame, 0.0, float("inf"), lambda: 0.0, tight=True
+    )
+    assert trial is None and blocked
+
+
+def test_tight_b_generates_an_exactly_cap_feasible_zero_peak_move() -> None:
+    p = tiny()
+    heavy = Profile(400.0, 0.8, 0.5)
+    cheap = replace(p.regions[1], tariffs=(Tariff(0, 3600, 0.2),))
+    p = replace(
+        p,
+        jobs=(*p.jobs[:2], replace(p.jobs[2], release=900.0, prefill=heavy, decode=heavy)),
+        regions=(p.regions[0], cheap),
+    )
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0, 10, 0, 10, 900, 1300))
+    idx = RootIndex(p, root)
+    f, b = root.evaluation.objectives
+    frame = Frame((0.95, 0.05), (0.0, 0.0), (f, b), f * 1.05, True)
+    assert all(g.mode == "A" for g in generate(idx, frame, RNGManager(5), mode="AB").groups)
+    groups = generate(idx, frame, RNGManager(5), mode="AB_tightB").groups
+    group = next(g for g in groups if g.mode == "B")
+    assert group.tight_b and len(group.moves) <= 4
+    assert idx.peaks[1] == pytest.approx(group.delta.peaks[1])
+    genotype = materialize(idx, group)
+    assert genotype is not None
+    truth = evaluate(p, genotype, decode(p, genotype))
+    assert truth.feasible and truth.flow <= frame.cap
+    assert truth.bill < b
+
+
+def test_peak_promotion_recovers_a_group_above_sampled_ceiling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    p = tiny()
+    cheap = replace(p.regions[1], tariffs=(Tariff(0, 3600, 0.2),), demand_rate=0.0)
+    p = replace(p, regions=(replace(p.regions[0], demand_rate=0.0), cheap))
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0, 10, 0, 10, 30, 40))
+    idx = RootIndex(p, root)
+    frame = Frame((0.0, 1.0), (0.0, 0.0), root.evaluation.objectives)
+    monkeypatch.setattr(circuit, "_peak_tiers", lambda *_: [0.0])
+    batch = generate(idx, frame, RNGManager(5))
+    promoted = [g for g in batch.groups if g.mode == "B" and g.delta.peaks[1] > idx.peaks[1] + 1e-9]
+    assert batch.counts["tier_rejections"] > 0
+    assert 0 < batch.counts["peak_promotions"] <= 4 * len(p.regions)
+    assert any(len(g.moves) >= 2 and g.delta.bill < 0.0 for g in promoted)
+    assert not any("tier" in cert["domain"] for cert in batch.certificates)
+
+
+def test_bridge_cache_is_physical_bounded_and_tails_share_raw() -> None:
+    p = tiny()
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0, 10, 0, 10, 30, 40))
+    cache = RootIndexCache(1)
+    first, hit = cache.lookup(p, root)
+    assert not hit
+    assert cache.lookup(p, replace(root)) == (first, True)
+    shifted = cand(p, root.genotype.ms, (1, 11, 1, 11, 31, 41))
+    assert not cache.lookup(p, shifted)[1]
+    assert not cache.lookup(p, root)[1]
+    assert not cache.lookup(replace(p), root)[1]
+    cache.clear()
+    assert not cache.entries
+    assert tail_budgets(2400, False) == (2280.0, 120.0, 0.0)
+    assert tail_budgets(2400, True) == (2280.0, 104.0, 16.0)
+    raw, p1, lp = tail_budgets(15, True)
+    assert raw == tail_budgets(15, False)[0] == 14.25
+    assert min(p1, lp) > 0.30
+    assert raw + p1 + lp == pytest.approx(15.0)

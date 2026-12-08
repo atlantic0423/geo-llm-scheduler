@@ -9,7 +9,7 @@ from random import Random
 from geo_llm_scheduler.domain.models import Candidate, Genotype, Schedule
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.experiments.trans_runner import write_json
-from geo_llm_scheduler.lsv2.residual_circuit import Move, RootIndex, assignment_bound
+from geo_llm_scheduler.lsv2.residual_circuit import Move, RootIndex, _Prefix, assignment_bound
 from geo_llm_scheduler.scheduling.ssgs import decode
 from geo_llm_scheduler.utils.numeric import TOL, close, less
 from research.i05.stage1 import _problem, _read
@@ -113,7 +113,16 @@ def main() -> None:
                 continue
             truth = evaluate(problem, g, Schedule(tuple(starts)))
             trial = index.delta((moved,))
-            assert trial.feasible == truth.feasible, name
+            incremental = _Prefix(index).trial(moved)
+            assert (incremental is not None) == trial.feasible == truth.feasible, name
+            if incremental is not None:
+                assert close(incremental.delta.tou, trial.tou, TOL.cost), name
+                assert close(incremental.delta.demand, trial.demand, TOL.cost), name
+                assert close(incremental.delta.flow, trial.flow, TOL.time), name
+                assert all(
+                    close(a, b, TOL.power)
+                    for a, b in zip(incremental.delta.peaks, trial.peaks, strict=True)
+                ), name
             if truth.feasible:
                 error = max(
                     abs(trial.flow - (truth.flow - exact.flow)),
@@ -136,6 +145,7 @@ def main() -> None:
     summary = dict(
         cases=cases,
         false_prunes=0,
+        incremental_checks=sum(x["delta_checks"] for x in cases),
         timings=sum(x["timings"] for x in cases),
         delta_checks=sum(x["delta_checks"] for x in cases),
         max_abs_delta_error=max(x["max_abs_delta_error"] for x in cases),

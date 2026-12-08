@@ -35,12 +35,15 @@ from geo_llm_scheduler.lsv2.residual_circuit import (
     Frame,
     Group,
     RootIndex,
+    Route,
     _build,
+    _move_key,
     _place,
     generate,
     materialize,
 )
 from geo_llm_scheduler.scheduling.ssgs import decode
+from geo_llm_scheduler.utils.numeric import TOL, less
 from geo_llm_scheduler.utils.rng import RNGManager
 from research.i05.resources import bind_worker, check_workers, output_lock
 
@@ -49,6 +52,7 @@ POWER = (0.35, 1.0, 0.35)
 SMOKE = {"F10_100": "bill", "F02_100": "tight", "F05_100": "tight"}
 PRIMARY = (2, 3, 4, 5, 6, 9, 10)
 ARMS = ("G4", "R", "G", "A", "AB")
+TIGHT_CONTROL = "AB_tightB"
 ROOT = Path(__file__).resolve().parents[2]
 BASE = "e2b1df98d06cb23f30b5e2b66b53c50183b754fd"
 
@@ -274,11 +278,12 @@ def _alternative(
         if random_mode:
             choices.shuffle(edges)
         else:
-            edges.sort(key=lambda e: (-e.hint, e.job))
+            edges.sort(key=lambda e: (-e.primary.hint, e.job))
         moves = []
         removed: set[int] = set()
         extras: dict = defaultdict(list)
-        for edge in edges:
+        for offer in edges:
+            edge = choices.choice(offer.paths) if random_mode else offer.primary
             if perf_counter() >= stop or len(moves) == k:
                 break
             o = 2 * edge.job
@@ -329,7 +334,7 @@ def _arm(
     audits: list[dict] = []
     certs: list[dict] = []
     seen = {root.genotype}
-    failed_brackets: set[tuple[int, ...]] = set()
+    failed_brackets: set[tuple[tuple[int, int, int], ...]] = set()
     generation_calls = 0
     while len(rows) < 8 and perf_counter() < stop and generation_calls < 16:
         generation_calls += 1
@@ -370,10 +375,11 @@ def _arm(
             if idx is None:
                 idx = RootIndex(problem, root)
             index_seconds = perf_counter() - tick
-            if arm in ("A", "AB"):
-                batch2 = generate(
-                    idx, frame, streams, mode="A" if arm == "A" else "AB", deadline=stop
+            if arm in ("A", "AB", TIGHT_CONTROL):
+                route: Route = (
+                    "A" if arm == "A" else ("AB_tightB" if arm == TIGHT_CONTROL else "AB")
                 )
+                batch2 = generate(idx, frame, streams, mode=route, deadline=stop)
                 chosen = batch2.groups
                 certs.extend(batch2.certificates)
                 for group in batch2.audit:
@@ -393,15 +399,15 @@ def _arm(
         for group, genotype, flow, bill in drafts:
             if perf_counter() >= stop or len(rows) >= 8:
                 break
-            prefix = ()
+            prefix: tuple[tuple[int, int, int], ...] = ()
             if group is not None:
-                prefix = tuple(m.job for m in group.moves[: group.k_star])
+                prefix = _move_key(group.moves[: group.k_star])
                 if group.bracket and prefix not in failed_brackets:
                     continue
                 t = perf_counter()
                 assert idx is not None
                 genotype = materialize(idx, group)
-                if arm in ("A", "AB"):
+                if arm in ("A", "AB", TIGHT_CONTROL):
                     profile[-1]["os"] = profile[-1].get("os", 0.0) + perf_counter() - t
                     profile[-1]["complete_call"] += perf_counter() - t
             assert genotype is not None
@@ -414,6 +420,19 @@ def _arm(
             within = t < wall
             actual_bill = e.bill - root.evaluation.bill
             cap_hit = e.feasible and (frame.cap is None or e.flow <= frame.cap)
+            recovery = (
+                group is not None
+                and group.track == "recovery"
+                and within
+                and e.feasible
+                and not cap_hit
+                and less(e.flow, root.evaluation.flow, TOL.time)
+            )
+            static_growth = (
+                group.delta.peaks[group.moves[0].target] - idx.peaks[group.moves[0].target]
+                if group is not None and group.mode == "B" and idx is not None and group.delta.peaks
+                else None
+            )
             if (
                 group is not None
                 and group.k_star
@@ -438,6 +457,10 @@ def _arm(
                     logical=len(rows) + 1,
                     feasible=e.feasible,
                     cap_hit=cap_hit,
+                    proposal_track=group.track if group is not None else "direct",
+                    recovery=recovery,
+                    tight_b=bool(group is not None and group.tight_b),
+                    static_target_peak_delta=static_growth,
                     pred_flow=flow,
                     pred_bill=bill,
                     delta_flow=e.flow - root.evaluation.flow if e.feasible else None,
@@ -508,7 +531,8 @@ def _unit(
             context["plan_count"] = len(plan)
             context["common_plan_seconds"] = perf_counter() - plan_started
             arm_lists = {}
-            for arm in ARMS:
+            arms = (*ARMS, TIGHT_CONTROL) if role == "tight" else ARMS
+            for arm in arms:
                 profile: list[dict] = []
                 events, prune, cert = _arm(problem, root, frame, arm, seed + i, wall, plan, profile)
                 arm_lists[arm] = events
@@ -516,7 +540,13 @@ def _unit(
                 timings.extend(dict(context, **t) for t in profile)
                 audits.extend(dict(context, arm=arm, **a) for a in prune)
                 certificates.extend(dict(context, arm=arm, **c) for c in cert)
-            work = min(sum(r["within"] for r in v) for v in arm_lists.values())
+            # Keep the five registered arms' matched-work denominator fixed.
+            work = min(sum(r["within"] for r in arm_lists[arm]) for arm in ARMS)
+            control_work = (
+                min(work, sum(r["within"] for r in arm_lists[TIGHT_CONTROL]))
+                if TIGHT_CONTROL in arm_lists
+                else None
+            )
             for arm, events in arm_lists.items():
                 valid = [r for r in events if r["within"] and r["cap_hit"]]
                 base = (
@@ -525,7 +555,10 @@ def _unit(
                     else None
                 )
                 best = min(valid, key=lambda r: r["bill"], default=None)
-                eligible = [r for r in valid if r["logical"] <= work]
+                recovery = [r for r in events if r["recovery"]]
+                local_work = control_work if arm == TIGHT_CONTROL else work
+                assert local_work is not None
+                eligible = [r for r in valid if r["logical"] <= local_work]
                 bills = ([base] if base is not None else []) + [r["bill"] for r in valid]
                 work_bills = ([base] if base is not None else []) + [r["bill"] for r in eligible]
                 paired.append(
@@ -534,7 +567,15 @@ def _unit(
                         arm=arm,
                         exact=len(events),
                         in_time=sum(r["within"] for r in events),
-                        joint_work=work,
+                        joint_work=local_work,
+                        tight_control_work=control_work,
+                        recovery_exact=sum(
+                            r["within"] and r["proposal_track"] == "recovery" for r in events
+                        ),
+                        recovery_hits=len(recovery),
+                        best_recovery_flow=min((r["flow"] for r in recovery), default=None),
+                        tight_b_exact=sum(r["within"] and r["tight_b"] for r in events),
+                        tight_b_cap_hits=sum(r["tight_b"] for r in valid),
                         reachable=bool(bills),
                         best_bill=min(bills, default=None),
                         matched_bill=min(work_bills, default=None),
@@ -576,7 +617,7 @@ def _quantile(values: list[float], fraction: float) -> float | None:
 
 
 def _mechanism(rows: list[dict], full: bool) -> dict:
-    main = [r for r in rows if r["seed"] == 29101 and r["budget_s"] == 0.5]
+    main = [r for r in rows if r["seed"] == 29101 and r["budget_s"] == 0.5 and r["arm"] in ARMS]
     by = {(r["case"], r["root"], r["role"], r["arm"]): r for r in main}
     trips = sorted({k[:3] for k in by})
     family_results: dict[str, list[dict]] = defaultdict(list)

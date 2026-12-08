@@ -6,7 +6,7 @@ structural gateway. Reference evaluation owns feasibility and acceptance.
 
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, field
 from math import ceil, exp, fsum, inf
@@ -20,6 +20,8 @@ from geo_llm_scheduler.utils.rng import RNGManager
 WINDOW = 900
 BILL_MARGIN = 1e-6
 Mode = Literal["A", "B"]
+Route = Literal["A", "AB", "AB_tightB"]
+Track = Literal["direct", "recovery"]
 Span = tuple[int, float, float]  # operation, start, end
 
 
@@ -82,6 +84,8 @@ class Group:
     score: float
     bracket: int = 0
     k_star: int = 0
+    track: Track = "direct"
+    tight_b: bool = False
 
 
 @dataclass(slots=True)
@@ -122,6 +126,23 @@ def assignment_bound(problem: ProblemInstance, ms: tuple[int, ...]) -> Bound:
     return Bound(fsum(chains), bill)
 
 
+@dataclass(frozen=True, slots=True)
+class _MachineDelta:
+    tou: float
+    windows: dict[int, float]
+
+
+@dataclass(frozen=True, slots=True)
+class _PrefixTrial:
+    move: Move
+    delta: Delta
+    machines: dict[int, _MachineDelta]
+    adds: dict[int, list[Span]]
+    window_patch: dict[int, dict[int, float]]
+    machine_tou: float
+    newest_end: float
+
+
 class RootIndex:
     """Immutable base spans and compact difference indexes for one exact raw root."""
 
@@ -136,7 +157,10 @@ class RootIndex:
         self.compute = tuple(problem.profile(o).compute for o in range(len(self.ms)))
         self.vram = tuple(problem.profile(o).vram for o in range(len(self.ms)))
         self.ends = tuple(s + d for s, d in zip(self.starts, self.duration))
-        self.horizon = max(self.ends[1::2], default=0.0)
+        self.decode_order = tuple(
+            sorted(range(1, len(self.ms), 2), key=self.ends.__getitem__, reverse=True)
+        )
+        self.horizon = self.ends[self.decode_order[0]] if self.decode_order else 0.0
         self.limit = min(r.tariffs[-1].end for r in problem.regions)
         self.region = tuple(m.region for m in problem.instances)
         self.floor = tuple(problem.floor_kw(m) for m in range(len(self.region)))
@@ -156,6 +180,14 @@ class RootIndex:
         for o, m in enumerate(self.ms):
             rows[m].append((o, self.starts[o], self.ends[o]))
         self.rows = tuple(tuple(sorted(row, key=lambda x: (x[1], x[0]))) for row in rows)
+        self.events = tuple(
+            tuple(sorted((t, sign, o) for o, a, b in row for t, sign in ((a, 1), (b, -1))))
+            for row in self.rows
+        )
+        self.machine_ids = tuple(
+            tuple(m for m, r in enumerate(self.region) if r == region)
+            for region in range(len(problem.regions))
+        )
         self.windows = root.evaluation.windows
         self.peak_order = tuple(
             tuple(sorted(range(len(values)), key=lambda b: (-values[b], b)))
@@ -171,12 +203,29 @@ class RootIndex:
                 prefix.append(prefix[-1] + (tariff.end - tariff.start) * tariff.price)
             prefixes.append(tuple(prefix))
         self.tariff_prefix = tuple(prefixes)
+        self.old_cost = tuple(
+            (self._load(m, o) + self.floor[m])
+            * self.integral(self.region[m], self.starts[o], self.ends[o])
+            / 3600
+            for o, m in enumerate(self.ms)
+        )
+        self.old_job_cost = tuple(
+            self.old_cost[o] + self.old_cost[o + 1] for o in range(0, len(self.ms), 2)
+        )
+        self.tariff_floor = tuple(min(values) for values in self.tariff_price)
+        self.cheapest_start = tuple(
+            starts[prices.index(low)]
+            for starts, prices, low in zip(self.tariff_starts, self.tariff_price, self.tariff_floor)
+        )
+        self.baseline_idle_tou = sum(
+            idle * self.integral(r, 0.0, self.horizon) / 3600 for r, idle in enumerate(self.idle)
+        )
 
     def _load(self, machine: int, op: int) -> float:
         return self.load_scale[machine][op % 2] * self.compute[op]
 
     def integral(self, region: int, a: float, b: float) -> float:
-        """Return the integral of the defined tariff in CNY·seconds/kWh."""
+        """Return the integral of the defined tariff in CNY路seconds/kWh."""
         if a >= b:
             return 0.0
         starts = self.tariff_starts[region]
@@ -186,92 +235,217 @@ class RootIndex:
         j = bisect_right(starts, b) - 1
         return base[j] + (b - starts[j]) * prices[j] - base[i] - (a - starts[i]) * prices[i]
 
-    def delta(self, moves: tuple[Move, ...]) -> Delta:
-        """Check joint dual-resource spans and calculate the signed full bill delta."""
-        changed: dict[int, list[Span]] = defaultdict(list)
-        removed: set[int] = set()
-        decode_ends: dict[int, float] = {}
-        touched: set[int] = set()
-        flow = 0.0
-        for move in moves:
-            o = 2 * move.job
-            if o in removed or not _legal(self, move):
-                return Delta(False)
-            removed.update((o, o + 1))
-            touched.update((self.ms[o], self.ms[o + 1], move.p, move.d))
-            changed[move.p].append((o, move.sp, move.sp + self.duration[o]))
-            end = move.sd + self.duration[o + 1]
-            changed[move.d].append((o + 1, move.sd, end))
-            decode_ends[o + 1] = end
-            flow += end - self.ends[o + 1]
-        horizon = max(
-            (decode_ends.get(o, self.ends[o]) for o in range(1, len(self.ms), 2)), default=0.0
+    def _horizon(self, jobs: set[int], newest: float, pending: int = -1) -> float:
+        unchanged = next(
+            (self.ends[o] for o in self.decode_order if o // 2 != pending and o // 2 not in jobs),
+            0.0,
         )
-        if horizon > self.limit:
-            return Delta(False)
-        window_delta: dict[int, dict[int, float]] = defaultdict(dict)
-        tou = 0.0
+        return max(unchanged, newest)
 
-        def add(region: int, a: float, b: float, kw: float) -> float:
-            if not kw or b <= a:
-                return 0.0
-            edits = window_delta[region]
-            for i in range(int(a // WINDOW), ceil(b / WINDOW)):
-                width = min(b, (i + 1) * WINDOW) - max(a, i * WINDOW)
-                if width > 0:
-                    edits[i] = edits.get(i, 0.0) + kw * width / WINDOW
-            return kw * self.integral(region, a, b) / 3600
+    def _add_window(self, windows: dict[int, float], a: float, b: float, kw: float) -> None:
+        if kw == 0.0 or b <= a:
+            return
+        first = int(a // WINDOW)
+        stop = ceil(b / WINDOW)
+        if stop == first + 1:
+            windows[first] = windows.get(first, 0.0) + kw * (b - a) / WINDOW
+            return
+        for i in range(first, stop):
+            width = min(b, (i + 1) * WINDOW) - max(a, i * WINDOW)
+            if width > 0:
+                windows[i] = windows.get(i, 0.0) + kw * width / WINDOW
 
-        for m in touched:
-            # Event state for just the edited machine, with separate old/new
-            # counts so the nonadditive busy floor is charged once per interval.
-            events = []
-            for o, a, b in self.rows[m]:
-                events.append((a, 1, o, 1, int(o not in removed)))
-                events.append((b, -1, o, 1, int(o not in removed)))
-            for o, a, b in changed.get(m, ()):
-                events.append((a, 1, o, 0, 1))
-                events.append((b, -1, o, 0, 1))
-            events.sort()
-            old = new = 0
-            compute = vram = load_delta = 0.0
-            last = events[0][0]
-            for at, sign, o, was, now in events:
-                if at > last:
-                    if less(1.0, compute, TOL.compute) or less(
-                        self.problem.instances[m].vram, vram, TOL.vram
-                    ):
-                        return Delta(False)
-                    kw = self.floor[m] * ((new > 0) - (old > 0)) + load_delta
-                    tou += add(self.region[m], last, at, kw)
-                    last = at
-                old += sign * was
-                new += sign * now
-                compute += sign * now * self.compute[o]
-                vram += sign * now * self.vram[o]
+    def _machine_delta(
+        self,
+        m: int,
+        jobs: set[int],
+        adds: list[Span],
+        pending: int = -1,
+    ) -> _MachineDelta | None:
+        # Unchanged machines never enter this method in the prefix path.
+        # The root's original events are presorted and tie-break as before.
+        events = [
+            (t, sign, o, 1, int(o // 2 != pending and o // 2 not in jobs))
+            for t, sign, o in self.events[m]
+        ]
+        for o, a, b in adds:
+            events.append((a, 1, o, 0, 1))
+            events.append((b, -1, o, 0, 1))
+        events.sort()
+        if not events:
+            return _MachineDelta(0.0, {})
+        windows: dict[int, float] = {}
+        region = self.region[m]
+        floor = self.floor[m]
+        memory = self.problem.instances[m].vram
+        old = new = 0
+        compute = vram = load_delta = tou = 0.0
+        last = events[0][0]
+        for at, sign, o, was, now in events:
+            if at > last:
+                if less(1.0, compute, TOL.compute) or less(memory, vram, TOL.vram):
+                    return None
+                kw = floor * ((new > 0) - (old > 0)) + load_delta
+                if kw:
+                    self._add_window(windows, last, at, kw)
+                    tou += kw * self.integral(region, last, at) / 3600
+                last = at
+            old += sign * was
+            new += sign * now
+            if now:
+                compute += sign * self.compute[o]
+                vram += sign * self.vram[o]
+            if now != was:
                 load_delta += sign * (now - was) * self._load(m, o)
-                if new == old == 0:
-                    load_delta = compute = vram = 0.0
-        if horizon != self.horizon:
-            short, long = sorted((horizon, self.horizon))
-            direction = 1 if horizon > self.horizon else -1
-            for region, idle in enumerate(self.idle):
-                tou += add(region, short, long, direction * idle)
+            if new == old == 0:
+                load_delta = compute = vram = 0.0
+        return _MachineDelta(tou, windows)
 
+    def _summarize(
+        self,
+        flow: float,
+        horizon: float,
+        tou: float,
+        windows: dict[int, dict[int, float]],
+        patch: dict[int, dict[int, float]],
+    ) -> Delta:
+        short, long = sorted((horizon, self.horizon))
+        direction = 1 if horizon > self.horizon else -1
         peaks = []
         for r, values in enumerate(self.windows):
-            edits = window_delta.get(r, {})
-            unaffected = next((values[b] for b in self.peak_order[r] if b not in edits), 0.0)
-            updated = max(
-                ((values[b] if b < len(values) else 0.0) + d for b, d in edits.items()),
-                default=0.0,
+            changes = patch.get(r, {})
+            if horizon != self.horizon:
+                changes = changes.copy()
+                idle = direction * self.idle[r]
+                self._add_window(changes, short, long, idle)
+                tou += idle * self.integral(r, short, long) / 3600
+            base = windows.get(r, {})
+            if not base and not changes:
+                peaks.append(self.peaks[r])
+                continue
+            unaffected = next(
+                (values[b] for b in self.peak_order[r] if b not in base and b not in changes), 0.0
             )
-            peaks.append(max(0.0, unaffected, updated))
+            peak = unaffected
+            for b, d in base.items():
+                peak = max(peak, (values[b] if b < len(values) else 0.0) + d + changes.get(b, 0.0))
+            for b, d in changes.items():
+                if b not in base:
+                    peak = max(peak, (values[b] if b < len(values) else 0.0) + d)
+            peaks.append(peak)
         demand = sum(
-            region.demand_rate * (new - old)
-            for region, new, old in zip(self.problem.regions, peaks, self.peaks)
+            r.demand_rate * (after - before)
+            for r, after, before in zip(self.problem.regions, peaks, self.peaks)
         )
         return Delta(True, flow, tou, demand, tuple(peaks))
+
+    def delta(self, moves: tuple[Move, ...]) -> Delta:
+        """Recompute the static difference from a complete group without a prefix cache."""
+        jobs: set[int] = set()
+        adds: dict[int, list[Span]] = defaultdict(list)
+        touched: set[int] = set()
+        newest = flow = 0.0
+        for move in moves:
+            if move.job in jobs or not _legal(self, move):
+                return Delta(False)
+            jobs.add(move.job)
+            op = 2 * move.job
+            end = move.sd + self.duration[op + 1]
+            adds[move.p].append((op, move.sp, move.sp + self.duration[op]))
+            adds[move.d].append((op + 1, move.sd, end))
+            touched.update((self.ms[op], self.ms[op + 1], move.p, move.d))
+            newest = max(newest, end)
+            flow += end - self.ends[op + 1]
+        horizon = self._horizon(jobs, newest)
+        if horizon > self.limit:
+            return Delta(False)
+        tou = 0.0
+        windows: dict[int, dict[int, float]] = defaultdict(dict)
+        for m in sorted(touched):
+            result = self._machine_delta(m, jobs, adds.get(m, []))
+            if result is None:
+                return Delta(False)
+            tou += result.tou
+            _accumulate(windows[self.region[m]], result.windows, 1)
+        return self._summarize(flow, horizon, tou, windows, {})
+
+
+def _accumulate(target: dict[int, float], source: dict[int, float], sign: int) -> None:
+    for b, value in source.items():
+        target[b] = target.get(b, 0.0) + sign * value
+
+
+class _Prefix:
+    """Transactional accumulator for an append-only open coalition."""
+
+    def __init__(self, root: RootIndex) -> None:
+        self.root = root
+        self.moves: list[Move] = []
+        self.jobs: set[int] = set()
+        self.removed: set[int] = set()
+        self.adds: dict[int, list[Span]] = defaultdict(list)
+        self.machines: dict[int, _MachineDelta] = {}
+        self.windows: dict[int, dict[int, float]] = defaultdict(dict)
+        self.machine_tou = self.newest_end = self.flow = 0.0
+
+    def trial(
+        self,
+        move: Move,
+        memo: dict[tuple[int, tuple[Span, ...]], _MachineDelta | None] | None = None,
+    ) -> _PrefixTrial | None:
+        index = self.root
+        if move.job in self.jobs or not _legal(index, move):
+            return None
+        o = 2 * move.job
+        end = move.sd + index.duration[o + 1]
+        adds: dict[int, list[Span]] = defaultdict(list)
+        adds[move.p].append((o, move.sp, move.sp + index.duration[o]))
+        adds[move.d].append((o + 1, move.sd, end))
+        machines = {}
+        patch: dict[int, dict[int, float]] = defaultdict(dict)
+        tou = self.machine_tou
+        for m in sorted({index.ms[o], index.ms[o + 1], move.p, move.d}):
+            new_spans = adds.get(m, [])
+            key = (m, tuple(new_spans))
+            if memo is not None and key in memo:
+                fresh = memo[key]
+            else:
+                fresh = index._machine_delta(
+                    m, self.jobs, self.adds.get(m, []) + new_spans, move.job
+                )
+                if memo is not None:
+                    memo[key] = fresh
+            if fresh is None:
+                return None
+            changes = patch[index.region[m]]
+            if m in self.machines:
+                previous = self.machines[m]
+                tou -= previous.tou
+                _accumulate(changes, previous.windows, -1)
+            tou += fresh.tou
+            _accumulate(changes, fresh.windows, 1)
+            machines[m] = fresh
+        newest = max(end, self.newest_end)
+        horizon = index._horizon(self.jobs, newest, move.job)
+        if horizon > index.limit:
+            return None
+        flow = self.flow + end - index.ends[o + 1]
+        delta = index._summarize(flow, horizon, tou, self.windows, patch)
+        return _PrefixTrial(move, delta, machines, dict(adds), dict(patch), tou, newest)
+
+    def commit(self, trial: _PrefixTrial) -> None:
+        move = trial.move
+        self.moves.append(move)
+        self.jobs.add(move.job)
+        self.removed.update((2 * move.job, 2 * move.job + 1))
+        for m, spans in trial.adds.items():
+            self.adds[m].extend(spans)
+        for r, edits in trial.window_patch.items():
+            _accumulate(self.windows[r], edits, 1)
+        self.machines.update(trial.machines)
+        self.machine_tou = trial.machine_tou
+        self.newest_end = trial.newest_end
+        self.flow = trial.delta.flow
 
 
 def _legal(index: RootIndex, move: Move) -> bool:
@@ -367,149 +541,228 @@ def _place(
     return Move(job, p, d, start, sd, target)
 
 
+@dataclass(frozen=True, slots=True)
+class _Offer:
+    job: int
+    paths: tuple[Move, ...]
+
+    @property
+    def primary(self) -> Move:
+        return self.paths[0]
+
+
 @dataclass(slots=True)
 class _Graph:
     arcs: dict[int, list[Move]]
-    sinks: dict[int, list[Move]]
+    sinks: dict[int, list[_Offer]]
     templates: int
 
 
 def _hint(idx: RootIndex, move: Move) -> float:
-    # Additive load signal plus common idle-floor estimate. Group scoring
-    # replaces this ranking hint with exact busy-union and window integrals.
-    total = 0.0
-    for o, m, s in ((2 * move.job, move.p, move.sp), (2 * move.job + 1, move.d, move.sd)):
-        old = idx.ms[o]
-        total += (
-            (idx._load(old, o) + idx.floor[old])
-            * idx.integral(idx.region[old], idx.starts[o], idx.ends[o])
-            / 3600
+    o = 2 * move.job
+    return idx.old_job_cost[move.job] - sum(
+        (idx._load(m, phase) + idx.floor[m])
+        * idx.integral(idx.region[m], start, start + idx.duration[phase])
+        / 3600
+        for phase, m, start in ((o, move.p, move.sp), (o + 1, move.d, move.sd))
+    )
+
+
+def _peak_slot_score(idx: RootIndex, m: int, start: float, end: float) -> float:
+    region = idx.region[m]
+    values = idx.windows[region]
+    order = idx.peak_order[region]
+    return sum(
+        max(0.0, min(end, (b + 1) * WINDOW) - max(start, b * WINDOW)) / WINDOW
+        for b in order[:3]
+        if not less(values[b], idx.peaks[region], TOL.power)
+    )
+
+
+def _eligible_pairs(
+    idx: RootIndex,
+    job: int,
+    region: int,
+    machines: tuple[int, ...],
+) -> tuple[tuple[int, int], ...]:
+    op = 2 * job
+    problem = idx.problem
+    ps = [
+        m
+        for m in machines
+        if 0 in problem.instances[m].phases and idx.vram[op] <= problem.instances[m].vram
+    ][:3]
+    ds = [
+        m
+        for m in machines
+        if 1 in problem.instances[m].phases and idx.vram[op + 1] <= problem.instances[m].vram
+    ][:3]
+    if not ps or not ds:
+        return ()
+    old = idx.ms[op], idx.ms[op + 1]
+    # Prefer one route on the lightest machine and alternatives which actually
+    # expose different capacity. The packer charges their real KV and floor.
+    head = (ps[0], ds[0])
+    aligned = [(m, m) for m in ps if m in ds]
+    fan = [(m, ds[0]) for m in ps[1:]] + [(ps[0], m) for m in ds[1:]]
+    choices = [head, *aligned, *fan]
+    return tuple(pair for pair in dict.fromkeys(choices) if pair != old)[:3]
+
+
+def _physical_neighbors(
+    idx: RootIndex,
+    j: int,
+    by_phase: tuple[list[tuple[float, int]], list[tuple[float, int]]],
+    by_machine: tuple[list[tuple[float, int]], ...],
+    selected: set[int],
+    peak_support: tuple[float, ...],
+) -> list[int]:
+    o = 2 * j
+    found: dict[int, float] = {}
+    for phase in (0, 1):
+        op = o + phase
+        stage = idx.starts[op]
+        own = idx.ms[op]
+        t = bisect_left(by_phase[phase], (stage, -1))
+        nearby = by_phase[phase][max(0, t - 3) : t + 4]
+        resident = by_machine[own]
+        ready = (
+            idx.problem.jobs[j].release
+            if phase == 0
+            else idx.ends[o] + idx.problem.jobs[j].kv_delay * (idx.ms[o] != own)
         )
-        total -= (
-            (idx._load(m, o) + idx.floor[m])
-            * idx.integral(idx.region[m], s, s + idx.duration[o])
-            / 3600
-        )
-    return total
+        around = bisect_left(resident, (ready, -1))
+        # The own-machine entries cover release/KV blockers. Nearby
+        # alternate-machine entries cover overlap/packing opportunities.
+        for begin, other_op in nearby + resident[max(0, around - 2) : around + 3]:
+            other = other_op // 2
+            if (
+                other == j
+                or other not in selected
+                or idx.ms[2 * other : 2 * other + 2] == idx.ms[o : o + 2]
+            ):
+                continue
+            overlap = max(0.0, min(idx.ends[op], idx.ends[other_op]) - max(stage, begin))
+            machine = idx.ms[other_op]
+            c = idx.compute[op] + idx.compute[other_op]
+            v = (idx.vram[op] + idx.vram[other_op]) / idx.problem.instances[machine].vram
+            complement = min(c, v) if c <= 1.0 and v <= 1.0 else 0.0
+            block = idx.ms[other_op] == own and begin < stage and idx.ends[other_op] > ready
+            peak = peak_support[other_op]
+            if not (block or (overlap > 0.0 and complement > 0.0) or peak > 0.0):
+                continue
+            closeness = 1 / (1 + abs(stage - begin) / WINDOW)
+            value = (
+                2 * block
+                + overlap / max(1.0, idx.duration[op]) * (1.0 + complement)
+                + 0.25 * peak
+                + 0.2 * closeness
+            )
+            found[other] = max(found.get(other, 0.0), value)
+    return sorted(found, key=lambda other: (-found[other], other))[:4]
 
 
 def _build(
-    idx: RootIndex, streams: RNGManager, deadline: float, clock: Callable[[], float]
+    idx: RootIndex,
+    streams: RNGManager,
+    deadline: float,
+    clock: Callable[[], float],
+    *,
+    build_b: bool = True,
 ) -> _Graph:
-    p = idx.problem
-    n = len(p.jobs)
+    problem = idx.problem
+    n = len(problem.jobs)
     size = 32 if n <= 50 else 48 if n <= 100 else 64
     rng = streams.stream("I05:seed")
     jobs = list(range(n))
     rng.shuffle(jobs)
-    cost = [
-        sum(
-            (idx._load(idx.ms[o], o) + idx.floor[idx.ms[o]])
-            * idx.integral(idx.region[idx.ms[o]], idx.starts[o], idx.ends[o])
-            for o in (2 * j, 2 * j + 1)
-        )
-        for j in range(n)
-    ]
-    wait_order = sorted(jobs, key=lambda j: -(idx.ends[2 * j + 1] - p.jobs[j].release))
-    bill_order = sorted(jobs, key=lambda j: -cost[j])
+    wait_order = sorted(jobs, key=lambda j: -(idx.ends[2 * j + 1] - problem.jobs[j].release))
+    bill_order = sorted(jobs, key=lambda j: -idx.old_job_cost[j])
     selected = list(
-        dict.fromkeys(job for triple in zip(wait_order, bill_order, jobs) for job in triple)
+        dict.fromkeys(j for triple in zip(wait_order, bill_order, jobs) for j in triple)
     )[:size]
+    sample = set(selected)
     arcs: dict[int, list[Move]] = defaultdict(list)
-    sinks: dict[int, list[Move]] = defaultdict(list)
+    sinks: dict[int, list[_Offer]] = defaultdict(list)
     templates = 0
-    # Rank regions from the real tariff curves. Keep the best eligible pairs
-    # instead of materializing a machine-pair Cartesian product in the loop.
     regions = sorted(
-        range(len(p.regions)), key=lambda r: (min(idx.tariff_price[r]), p.regions[r].demand_rate, r)
-    )[:4]
+        range(len(problem.regions)),
+        key=lambda r: (idx.tariff_floor[r], problem.regions[r].demand_rate, r),
+    )
     machine_order = [
-        sorted(
-            (m for m in range(len(idx.region)) if idx.region[m] == r),
-            key=lambda m: (idx._load(m, 0) + idx.floor[m], len(idx.rows[m]), m),
-        )
-        for r in range(len(p.regions))
+        tuple(sorted(machines, key=lambda m: (len(idx.rows[m]), idx.floor[m], m)))
+        for machines in idx.machine_ids
     ]
-    for position, j in enumerate(selected):
+    by_phase = (
+        sorted((idx.starts[2 * j], 2 * j) for j in selected),
+        sorted((idx.starts[2 * j + 1], 2 * j + 1) for j in selected),
+    )
+    by_machine = tuple([(a, o) for o, a, _ in row] for row in idx.rows)
+    peak_support = tuple(
+        _peak_slot_score(idx, m, idx.starts[o], idx.ends[o]) for o, m in enumerate(idx.ms)
+    )
+    for j in selected:
         if clock() >= deadline:
             break
         o = 2 * j
-        old = (idx.ms[o], idx.ms[o + 1])
-        # Borrow from adjacent priorities and a few scarce alternate paths.
-        offsets = (1, -1, 2, -2)
-        for offset in offsets:
-            i = selected[(position + offset) % len(selected)]
-            ip, id_ = idx.ms[2 * i : 2 * i + 2]
-            if (
-                i == j
-                or (ip, id_) == old
-                or (
-                    0 not in p.instances[ip].phases
-                    or 1 not in p.instances[id_].phases
-                    or idx.vram[o] > p.instances[ip].vram
-                    or idx.vram[o + 1] > p.instances[id_].vram
-                )
-            ):
-                continue
+        release = problem.jobs[j].release
+        neighbors = _physical_neighbors(idx, j, by_phase, by_machine, sample, peak_support)
+        for i in neighbors[:2] if build_b else neighbors[:3]:
+            pm, dm = idx.ms[2 * i : 2 * i + 2]
+            sp = max(idx.starts[2 * i], release)
+            sd = max(
+                idx.starts[2 * i + 1], sp + idx.duration[o] + problem.jobs[j].kv_delay * (pm != dm)
+            )
+            move = Move(j, pm, dm, sp, sd, i)
             templates += 1
-            # Borrow the target's two-phase slot. A local static check is
-            # deferred to closure, so entire chains may discharge a conflict.
-            sp = max(idx.starts[2 * i], p.jobs[j].release)
-            sd = max(idx.starts[2 * i + 1], sp + idx.duration[o] + p.jobs[j].kv_delay * (ip != id_))
-            move = Move(j, ip, id_, sp, sd, i)
             if _legal(idx, move):
-                arcs[j].append(Move(j, ip, id_, sp, sd, i, _hint(idx, move)))
-        for r in regions:
-            machines = machine_order[r]
-            pm = next(
-                (
-                    m
-                    for m in machines
-                    if 0 in p.instances[m].phases and idx.vram[o] <= p.instances[m].vram
-                ),
-                None,
+                arcs[j].append(Move(j, pm, dm, sp, sd, i, _hint(idx, move)))
+        if not build_b:
+            continue
+        # Leave at most six B templates per Job after two A attempts. The
+        # home region and the two best eligible foreign regions keep two
+        # paths each. With fewer sinks the same budget allows three paths.
+        own = idx.region[idx.ms[o]]
+        sinks_for_job: list[tuple[int, tuple[tuple[int, int], ...]]] = []
+        for r in (own, *(r for r in regions if r != own)):
+            if len(sinks_for_job) == 3:
+                break
+            pairs = _eligible_pairs(idx, j, r, machine_order[r])
+            if pairs:
+                sinks_for_job.append((r, pairs))
+        width = 2 if len(sinks_for_job) == 3 else 3
+        for r, pairs in sinks_for_job:
+            paths = []
+            prices: dict[tuple[float, float], tuple[float, float]] = {}
+            starts = tuple(
+                dict.fromkeys((release, max(release, idx.cheapest_start[r]), idx.starts[o]))
             )
-            dm = next(
-                (
-                    m
-                    for m in machines
-                    if 1 in p.instances[m].phases and idx.vram[o + 1] <= p.instances[m].vram
-                ),
-                None,
-            )
-            if pm is None or dm is None:
-                continue
-            if (pm, dm) == old:
-                dm = next(
-                    (
-                        m
-                        for m in machines
-                        if m != dm
-                        and 1 in p.instances[m].phases
-                        and idx.vram[o + 1] <= p.instances[m].vram
-                    ),
-                    None,
-                )
-                if dm is None:
-                    continue
-            templates += 1
-            earliest = p.jobs[j].release
-            best = min(p.regions[r].tariffs, key=lambda t: (t.price, t.start))
-            # Build cheap initial slots. Only finalists/coalition prefixes
-            # consult occupancy and pay for full union/maximum integration.
-            starts = (earliest, max(earliest, best.start), max(earliest, idx.starts[o]))
-            alternatives = []
-            for sp in starts:
-                sd = sp + idx.duration[o] + p.jobs[j].kv_delay * (pm != dm)
-                if sd + idx.duration[o + 1] <= idx.limit:
-                    m = Move(j, pm, dm, sp, sd, r)
-                    alternatives.append(Move(j, pm, dm, sp, sd, r, _hint(idx, m)))
-            if alternatives:
-                sinks[r].append(max(alternatives, key=lambda m: (m.hint, -m.sp)))
-        # Retain at most six across the two forms per job.
-        if len(arcs[j]) > 2:
-            arcs[j] = sorted(arcs[j], key=lambda m: (-m.hint, m.target))[:2]
-    return _Graph(dict(arcs), dict(sinks), templates)
+            for pm, dm in pairs[:width]:
+                templates += 1
+                kv = problem.jobs[j].kv_delay * (pm != dm)
+                best: Move | None = None
+                p_kw = idx._load(pm, o) + idx.floor[pm]
+                d_kw = idx._load(dm, o + 1) + idx.floor[dm]
+                for sp in starts:
+                    sd = sp + idx.duration[o] + kv
+                    ed = sd + idx.duration[o + 1]
+                    if ed > idx.limit:
+                        continue
+                    slot = (sp, sd)
+                    if slot not in prices:
+                        prices[slot] = (
+                            idx.integral(r, sp, sp + idx.duration[o]),
+                            idx.integral(r, sd, ed),
+                        )
+                    p_price, d_price = prices[slot]
+                    hint = idx.old_job_cost[j] - (p_kw * p_price + d_kw * d_price) / 3600
+                    if best is None or (hint, -sp) > (best.hint, -best.sp):
+                        best = Move(j, pm, dm, sp, sd, r, hint)
+                if best is not None:
+                    paths.append(best)
+            if paths:
+                sinks[r].append(_Offer(j, tuple(sorted(paths, key=lambda m: (-m.hint, m.sd)))))
+    return _Graph({j: a for j, a in arcs.items() if a}, dict(sinks), templates)
 
 
 def _score(idx: RootIndex, delta: Delta, frame: Frame) -> float:
@@ -527,12 +780,24 @@ def _score(idx: RootIndex, delta: Delta, frame: Frame) -> float:
     return result
 
 
-def _qualifies(idx: RootIndex, delta: Delta, frame: Frame, mode: Mode) -> bool:
+def _track(idx: RootIndex, delta: Delta, frame: Frame, mode: Mode) -> Track | None:
     if not delta.feasible:
-        return False
-    if frame.cap is not None and idx.root.evaluation.flow + delta.flow > frame.cap:
-        return False
-    return delta.bill < -BILL_MARGIN or (mode == "A" and delta.flow < -TOL.time)
+        return None
+    original = idx.root.evaluation.flow
+    planned = original + delta.flow
+    if frame.cap is not None and less(frame.cap, planned, TOL.time):
+        if less(frame.cap, original, TOL.time) and less(planned, original, TOL.time):
+            return "recovery"
+        return None
+    if delta.bill < -BILL_MARGIN or (mode == "A" and less(planned, original, TOL.time)):
+        return "direct"
+    if frame.cap is not None and less(frame.cap, original, TOL.time):
+        return "direct"
+    return None
+
+
+def _move_key(moves: tuple[Move, ...]) -> tuple[tuple[int, int, int], ...]:
+    return tuple(sorted((m.job, m.p, m.d) for m in moves))
 
 
 def _closed(
@@ -544,7 +809,7 @@ def _closed(
     clock: Callable[[], float],
 ) -> list[Group]:
     completed: list[Group] = []
-    visited: set[tuple[int, ...]] = set()
+    visited: set[tuple[tuple[int, int, int], ...]] = set()
     frontier: list[tuple[Move, ...]] = [(e,) for j in list(graph.arcs)[:16] for e in graph.arcs[j]]
     n = len(idx.problem.jobs)
     limit = 96 if n <= 50 else 128 if n <= 100 else 176
@@ -563,14 +828,17 @@ def _closed(
                 if len(set(jobs)) < len(jobs):
                     continue
                 if e.target == jobs[0]:
-                    key = tuple(sorted(jobs))
+                    key = _move_key(chain)
                     if key in visited:
                         continue
                     visited.add(key)
                     delta = idx.delta(chain)
                     if delta.feasible:
-                        group = Group("A", chain, delta, _score(idx, delta, frame))
-                        if _qualifies(idx, delta, frame, "A"):
+                        track = _track(idx, delta, frame, "A")
+                        group = Group(
+                            "A", chain, delta, _score(idx, delta, frame), track=track or "direct"
+                        )
+                        if track is not None:
                             completed.append(group)
                         else:
                             batch.audit.append(group)
@@ -584,26 +852,133 @@ def _closed(
     return completed[:4]
 
 
-def _opening_bound(idx: RootIndex, ordered: list[Move], remaining: int) -> float:
-    # Deliberately generous: remove the load and a whole busy floor for each
-    # reachable source op, the entire base idle bill, and all demand charges.
-    # This covers overlap interactions and shorter output horizons on the
-    # static template domain. Only a generous upper bound may certify rejection.
-    savings = [
-        sum(
-            (idx._load(idx.ms[o], o) + idx.floor[idx.ms[o]])
-            * idx.integral(idx.region[idx.ms[o]], idx.starts[o], idx.ends[o])
-            / 3600
-            for o in (2 * e.job, 2 * e.job + 1)
-        )
-        for e in ordered
-    ]
-    baseline = sum(
-        idle * idx.integral(r, 0.0, idx.horizon) / 3600 for r, idle in enumerate(idx.idle)
-    )
+def _opening_bound(idx: RootIndex, ordered: list[_Offer], remaining: int) -> float:
+    # Favorable removal of all source loads and floor, all base idle and all
+    # demand covers every group in the static bill-only template domain.
+    savings = sorted((idx.old_job_cost[offer.job] for offer in ordered), reverse=True)
+    return fsum(savings[:remaining]) + idx.baseline_idle_tou + sum(idx.root.evaluation.demand)
+
+
+def _placement_key(idx: RootIndex, frame: Frame, trial: _PrefixTrial) -> tuple:
+    fscale = max(1.0, frame.top[0] - frame.ideal[0])
+    bscale = max(0.01, frame.top[1] - frame.ideal[1])
+    wf, wb = frame.weight
+    delta = trial.delta
     return (
-        fsum(sorted(savings, reverse=True)[:remaining]) + baseline + sum(idx.root.evaluation.demand)
+        wf * delta.flow / fscale + wb * delta.bill / bscale,
+        delta.bill,
+        delta.flow,
+        trial.move.sd,
+        trial.move.p,
+        trial.move.d,
     )
+
+
+def _pack_offer(
+    idx: RootIndex,
+    prefix: _Prefix,
+    offer: _Offer,
+    region: int,
+    frame: Frame,
+    ceiling: float,
+    deadline: float,
+    clock: Callable[[], float],
+    *,
+    tight: bool = False,
+    promote: bool = False,
+) -> tuple[_PrefixTrial | None, bool]:
+    """Try distinct placements against the same immutable prefix snapshot."""
+    job = offer.job
+    o = 2 * job
+    removed = prefix.removed | {o, o + 1}
+    best = promoted = None
+    memo: dict[tuple[int, tuple[Span, ...]], _MachineDelta | None] = {}
+    excluded_by_peak = False
+    for edge in offer.paths:
+        if clock() >= deadline:
+            break
+        move = _place(
+            idx, job, edge.p, edge.d, region, edge.sp, edge.sd, removed, prefix.adds, idx.limit
+        )
+        if move is None or move.sd > edge.sd + WINDOW:
+            alternate = _place(
+                idx,
+                job,
+                edge.p,
+                edge.d,
+                region,
+                idx.problem.jobs[job].release,
+                0.0,
+                removed,
+                prefix.adds,
+                idx.limit,
+            )
+            if alternate is not None and (move is None or alternate.sd < move.sd):
+                move = alternate
+        if move is None:
+            continue
+        trial = prefix.trial(move, memo)
+        if trial is None:
+            continue
+        excess = trial.delta.peaks[region] - idx.peaks[region]
+        if excess > ceiling + TOL.power:
+            excluded_by_peak = True
+            if promote and (
+                promoted is None
+                or _placement_key(idx, frame, trial) < _placement_key(idx, frame, promoted)
+            ):
+                promoted = trial
+            # One subsequent billed-window boundary gives a shared regional
+            # capacity alternative without making placement enumeration dense.
+            boundary = (int(move.sp // WINDOW) + 1) * WINDOW
+            if boundary < idx.horizon and clock() < deadline:
+                shift = _place(
+                    idx,
+                    job,
+                    edge.p,
+                    edge.d,
+                    region,
+                    boundary,
+                    0.0,
+                    removed,
+                    prefix.adds,
+                    min(idx.limit, idx.horizon),
+                )
+                alternate_trial = prefix.trial(shift, memo) if shift is not None else None
+                if (
+                    alternate_trial is not None
+                    and alternate_trial.delta.peaks[region] - idx.peaks[region]
+                    <= ceiling + TOL.power
+                ):
+                    trial = alternate_trial
+                else:
+                    continue
+            else:
+                continue
+        if (
+            tight
+            and frame.cap is not None
+            and (less(frame.cap, idx.root.evaluation.flow + trial.delta.flow, TOL.time))
+        ):
+            continue
+        if best is None or _placement_key(idx, frame, trial) < _placement_key(idx, frame, best):
+            best = trial
+    return best if best is not None else promoted, excluded_by_peak
+
+
+def _peak_tiers(idx: RootIndex, region: int, initial: list[_Offer]) -> list[float]:
+    primaries = [offer.primary for offer in initial[:4]]
+    samples = [idx.delta((m,)) for m in primaries]
+    if len(primaries) > 1:
+        samples.append(idx.delta(tuple(primaries[:2])))
+    values = sorted(
+        d.peaks[region] - idx.peaks[region]
+        for d in samples
+        if d.feasible and d.peaks[region] > idx.peaks[region] + TOL.power
+    )
+    if not values:
+        return [0.0]
+    return sorted({0.0, values[(len(values) - 1) // 2], values[-1]})
 
 
 def _open(
@@ -613,19 +988,26 @@ def _open(
     batch: Batch,
     deadline: float,
     clock: Callable[[], float],
+    *,
+    tight: bool = False,
 ) -> list[Group]:
-    p = idx.problem
+    n = len(idx.problem.jobs)
     wf, wb = frame.weight
     u = wf / (wf + wb) if wf + wb else 0.5
-    maximum = min(16, len(p.jobs), 2 + int(14 * (1 - u) ** 2 + 0.5))
-    limit = 48 if len(p.jobs) <= 50 else 64 if len(p.jobs) <= 100 else 96
+    maximum = min(n, 4 if tight else min(16, 2 + int(14 * (1 - u) ** 2 + 0.5)))
+    limit = 48 if n <= 50 else 64 if n <= 100 else 96
     best: list[Group] = []
-    tried = 0
-    targets = sorted(graph.sinks, key=lambda r: (-max(e.hint for e in graph.sinks[r]), r))
+    tried = promotions = 0
+    targets = sorted(
+        graph.sinks, key=lambda r: (-max(offer.primary.hint for offer in graph.sinks[r]), r)
+    )
     for region in targets:
+        if clock() >= deadline or tried >= limit:
+            break
         edges = graph.sinks[region]
         upper = _opening_bound(idx, edges, maximum)
-        if upper < BILL_MARGIN - TOL.cost:
+        root_in_cap = frame.cap is None or not less(frame.cap, idx.root.evaluation.flow, TOL.time)
+        if upper < BILL_MARGIN - TOL.cost and (tight or root_in_cap):
             batch.certificates.append(
                 dict(
                     domain="static-sink:bill-only",
@@ -637,125 +1019,123 @@ def _open(
                 )
             )
             continue
-        initial = sorted(edges, key=lambda e: (-e.hint, e.sp, e.job))
+        initial = sorted(edges, key=lambda x: (-x.primary.hint, x.primary.sp, x.job))
         priorities = (
             initial,
             sorted(
-                edges, key=lambda e: (-e.hint / (1 + e.sd - idx.problem.jobs[e.job].release), e.job)
+                edges,
+                key=lambda x: (
+                    -x.primary.hint / (1 + x.primary.sd - idx.problem.jobs[x.job].release),
+                    x.job,
+                ),
             ),
         )
-        # Tier caps are search envelopes, not asserted fixed charges.
-        rated = [idx.delta((e,)) for e in initial[: min(4, len(initial))]]
-        increments = sorted(
-            x.peaks[region] - idx.peaks[region]
-            for x in rated
-            if x.feasible and x.peaks[region] > idx.peaks[region] + TOL.power
-        )
-        pair = idx.delta(tuple(initial[:2])) if len(initial) > 1 else Delta(False)
-        tier_values = {0.0, *increments[1 :: max(1, len(increments) - 1)]}
-        if increments:
-            tier_values.add(increments[-1])
-        if pair.feasible:
-            tier_values.add(max(0.0, pair.peaks[region] - idx.peaks[region]))
-        tiers = sorted(tier_values)[:4]
-        # Highest finite envelope follows the actual prefix peak. It allows
-        # a second higher physical tier to emerge instead of losing a branch
-        # solely because initial singleton slots were busy.
+        tiers = [0.0] if tight else _peak_tiers(idx, region, initial)
+        batch.counts["tiers"] = batch.counts.get("tiers", 0) + len(tiers)
+        # The low-tier branch has a fixed sampled ceiling. A separate
+        # promotion branch may pay a bounded number of observed new peaks.
         for rank, ordered in enumerate(priorities):
-            if clock() >= deadline or tried >= limit:
-                break
-            group: list[Move] = []
-            excluded: set[int] = set()
-            extras: dict[int, list[Span]] = defaultdict(list)
+            prefix = _Prefix(idx)
+            ceiling = tiers[-1]
+            promotions_left = 0 if tight or rank == 0 else 4
             first = 0
-            running_tier = 0.0
-            tier_limit = tiers[min(rank, len(tiers) - 1)]
-            best_so_far = None
-            for e in ordered:
-                if clock() >= deadline or tried >= limit or len(group) >= maximum:
+            first_track: Track = "direct"
+            fallback: Group | None = None
+            # Give the alternate ordering a share of the bounded work, even on a root
+            # where the low-tier ordering rejects every proposed prefix.
+            branch_end = min(limit, tried + limit // 2)
+            for offer in ordered:
+                if clock() >= deadline or tried >= branch_end or len(prefix.moves) >= maximum:
                     break
                 tried += 1
-                if (
-                    idx.region[idx.ms[2 * e.job]] == region
-                    and first == 0
-                    and len(group) == 0
-                    and region not in targets[:2]
-                ):
-                    continue
-                o = 2 * e.job
-                new_excluded = excluded | {o, o + 1}
-                move = _place(
-                    idx, e.job, e.p, e.d, region, e.sp, e.sd, new_excluded, extras, idx.limit
+                trial, blocked = _pack_offer(
+                    idx,
+                    prefix,
+                    offer,
+                    region,
+                    frame,
+                    ceiling,
+                    deadline,
+                    clock,
+                    tight=tight,
+                    promote=promotions_left > 0,
                 )
-                if move is None or move.sd > e.sd + WINDOW:
-                    alternative = _place(
-                        idx,
-                        e.job,
-                        e.p,
-                        e.d,
-                        region,
-                        p.jobs[e.job].release,
-                        0.0,
-                        new_excluded,
-                        extras,
-                        idx.limit,
-                    )
-                    if alternative is not None and (move is None or alternative.sd < move.sd):
-                        move = alternative
-                if move is None:
-                    continue
-                cohort = (*group, move)
-                delta = idx.delta(cohort)
-                if not delta.feasible:
-                    continue
-                excess = max(0.0, delta.peaks[region] - idx.peaks[region])
-                # Reserve the lower tier on the first branch as long as
-                # alternative jobs can still fit. The second branch can
-                # acquire successive observed tiers, but only pays the
-                # joint maximum realized by the prefix.
-                if rank == 0 and tiers[-1] > 0.0 and excess > tier_limit + TOL.power:
-                    higher = next((tier for tier in tiers if tier + TOL.power >= excess), None)
-                    if higher is None:
+                if (
+                    trial is not None
+                    and trial.delta.peaks[region] - idx.peaks[region] > ceiling + TOL.power
+                ):
+                    ceiling = trial.delta.peaks[region] - idx.peaks[region]
+                    promotions_left -= 1
+                    promotions += 1
+                if trial is None:
+                    if blocked:
                         batch.counts["tier_rejections"] = batch.counts.get("tier_rejections", 0) + 1
-                        continue
-                    tier_limit = higher
-                running_tier = max(excess, 0.0)
-
-                group.append(move)
-                excluded = new_excluded
-                extras[move.p].append((o, move.sp, move.sp + idx.duration[o]))
-                extras[move.d].append((o + 1, move.sd, move.sd + idx.duration[o + 1]))
-                k = len(group)
-                proposal = Group("B", cohort, delta, _score(idx, delta, frame), 0, first)
+                    continue
+                prefix.commit(trial)
+                k = len(prefix.moves)
+                delta = trial.delta
+                track = _track(idx, delta, frame, "B")
+                if tight and track != "direct":
+                    track = None
+                group = Group(
+                    "B",
+                    tuple(prefix.moves),
+                    delta,
+                    _score(idx, delta, frame),
+                    0,
+                    first,
+                    track or "direct",
+                    tight,
+                )
                 if first and k == min(first + 2, maximum):
-                    best.append(Group("B", cohort, delta, proposal.score, 1, first))
+                    if not tight or track == "direct":
+                        best.append(
+                            Group(
+                                "B",
+                                group.moves,
+                                delta,
+                                group.score,
+                                1,
+                                first,
+                                track or first_track,
+                                tight,
+                            )
+                        )
                     break
                 if (
                     not first
-                    and _qualifies(idx, delta, frame, "B")
-                    and (k >= 2 or running_tier <= TOL.power)
+                    and track is not None
+                    and (k >= 2 or delta.peaks[region] <= idx.peaks[region] + TOL.power)
                 ):
                     first = k
-                    best.append(Group("B", cohort, delta, proposal.score, 0, first))
-                    if k == maximum:
-                        break
-                if (
-                    not first
-                    and k >= 2
-                    and (best_so_far is None or proposal.delta.bill < best_so_far.delta.bill)
+                    first_track = track
+                    best.append(Group("B", group.moves, delta, group.score, 0, first, track, tight))
+                elif (
+                    not first and k >= 2 and (fallback is None or delta.bill < fallback.delta.bill)
                 ):
-                    best_so_far = proposal
-            if best_so_far is not None:
-                batch.audit.append(best_so_far)
-            if len(group) >= maximum:
+                    fallback = group
+            if fallback is not None:
+                batch.audit.append(fallback)
+            if len(prefix.moves) >= maximum:
                 batch.counts["capacity_exhausted"] = batch.counts.get("capacity_exhausted", 0) + 1
-            if first == 0 and group:
+            if not first and prefix.moves:
                 batch.counts["proxy_no_crossing"] = batch.counts.get("proxy_no_crossing", 0) + 1
-            if rank == 0 and len(best) >= 8:
-                break
-        batch.counts["tiers"] = batch.counts.get("tiers", 0) + len(tiers)
     batch.counts["open_states"] = tried
+    batch.counts["peak_promotions"] = promotions
     return best
+
+
+def _flow_cutoff(idx: RootIndex, frame: Frame, track: Track) -> float | None:
+    return idx.root.evaluation.flow if track == "recovery" else frame.cap
+
+
+def _flow_pruned(idx: RootIndex, frame: Frame, track: Track, bound: float) -> bool:
+    threshold = _flow_cutoff(idx, frame, track)
+    if threshold is None:
+        return False
+    if track == "recovery":
+        return not less(bound, threshold, TOL.time)
+    return less(threshold, bound, TOL.time)
 
 
 def generate(
@@ -763,41 +1143,47 @@ def generate(
     frame: Frame,
     streams: RNGManager,
     *,
-    mode: Literal["A", "AB"] = "AB",
+    mode: Route = "AB",
     deadline: float = inf,
     clock: Callable[[], float] = perf_counter,
 ) -> Batch:
     """Generate bounded, unique static groups and separate proxy-audit candidates."""
     batch = Batch()
     start = clock()
-    graph = _build(index, streams, deadline, clock)
+    wf, wb = frame.weight
+    u = wf / (wf + wb) if wf + wb else 0.5
+    tight_b = mode == "AB_tightB" and frame.tight and frame.cap is not None
+    bill_route = (mode in ("AB", "AB_tightB") and not frame.tight and u < 0.8) or tight_b
+    graph = _build(index, streams, deadline, clock, build_b=bill_route)
     batch.times["build"] = clock() - start
     batch.counts["templates"] = graph.templates
     batch.counts["edges"] = sum(map(len, graph.arcs.values())) + sum(map(len, graph.sinks.values()))
-    start = clock()
-    wf, wb = frame.weight
-    u = wf / (wf + wb) if wf + wb else 0.5
-    bill_route = mode == "AB" and not frame.tight and u < 0.8
     a_hint = max((e.hint for row in graph.arcs.values() for e in row), default=0.0)
-    b_hint = max((e.hint for row in graph.sinks.values() for e in row), default=0.0)
+    b_hint = max((e.primary.hint for row in graph.sinks.values() for e in row), default=0.0)
     signal = max(-12.0, min(12.0, 4 * (0.5 - u) + (b_hint - a_hint) / 0.02))
     probability = 1.0 if not graph.arcs else max(0.1, min(0.9, 1 / (1 + exp(-signal))))
     order = (
         ("B", "A")
-        if bill_route and streams.stream("I05:route").random() < probability
+        if bill_route and not tight_b and streams.stream("I05:route").random() < probability
         else ("A", "B")
     )
     for shape in order:
         if shape == "B" and not bill_route:
             continue
         started = clock()
-        groups = (_closed if shape == "A" else _open)(index, graph, frame, batch, deadline, clock)
+        groups = (
+            _closed(index, graph, frame, batch, deadline, clock)
+            if shape == "A"
+            else _open(index, graph, frame, batch, deadline, clock, tight=tight_b)
+        )
         batch.times["closed" if shape == "A" else "open"] = clock() - started
         batch.groups.extend(groups)
     seen = set()
     unique = []
-    for g in sorted(batch.groups, key=lambda g: (g.bracket, g.score, len(g.moves))):
-        key = tuple(sorted((e.job, e.p, e.d) for e in g.moves))
+    for g in sorted(
+        batch.groups, key=lambda g: (g.bracket, g.track == "recovery", g.score, len(g.moves))
+    ):
+        key = _move_key(g.moves)
         if key in seen:
             continue
         seen.add(key)
@@ -805,13 +1191,15 @@ def generate(
         # the eventual fixed assignment, not the proxy schedule alone.
         if frame.cap is not None:
             bound = assignment_bound(index.problem, _assignment(index, g.moves))
-            if less(frame.cap, bound.flow, TOL.time):
+            threshold = _flow_cutoff(index, frame, g.track)
+            assert threshold is not None
+            if _flow_pruned(index, frame, g.track, bound.flow):
                 batch.certificates.append(
                     dict(
-                        domain="fixed-ms:any-timing:cap",
+                        domain=f"fixed-ms:any-timing:{g.track}",
                         lower=bound.flow,
-                        threshold=frame.cap,
-                        margin=bound.flow - frame.cap,
+                        threshold=threshold,
+                        margin=bound.flow - threshold,
                         ms=_assignment(index, g.moves),
                     )
                 )
@@ -820,9 +1208,7 @@ def generate(
     batch.groups = unique[:16]
     audit_rng = streams.stream("I05:audit")
     batch.audit = [g for g in batch.audit if audit_rng.random() < 0.1]
-    batch.times["score_and_filter"] = max(
-        0.0, clock() - start - sum(value for key, value in batch.times.items() if key != "build")
-    )
+    batch.times["score_and_filter"] = max(0.0, clock() - start - sum(batch.times.values()))
     batch.times["generation"] = sum(batch.times.values())
     return batch
 
