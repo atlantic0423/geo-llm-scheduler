@@ -2,18 +2,18 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
+import platform
+import sys
 from bisect import bisect_right
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import replace
 from functools import partial
 from hashlib import file_digest, sha256
 from itertools import product
-import json
-import os
 from pathlib import Path
-import platform
 from time import perf_counter
-import sys
 from typing import Any
 
 THREADS = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS",
@@ -35,13 +35,22 @@ from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import PowerModel
 from geo_llm_scheduler.io.loaders import load_instance
 from geo_llm_scheduler.neural_timing.curve_union import local_front
+from geo_llm_scheduler.neural_timing.data import derive
 from geo_llm_scheduler.neural_timing.model import TimingPolicy
 from geo_llm_scheduler.neural_timing.run2 import infer
 from geo_llm_scheduler.neural_timing.space_policy import StateTrigger
-from geo_llm_scheduler.neural_timing.data import derive
 from research.pdcs.oneb import cap_anchor, cert, independent, oneb, row
-from research.pdcs.v2py.pulse import ARMS, DualPulse, LONG_OPPORTUNITIES
-from research.pdcs.protocol import CAMPAIGN_VERSION, canonical, checked_plan, hv, lane_for, physical_id, run_key, shard_plan
+from research.pdcs.protocol import (
+    CAMPAIGN_VERSION,
+    canonical,
+    checked_plan,
+    hv,
+    lane_for,
+    physical_id,
+    run_key,
+    shard_plan,
+)
+from research.pdcs.v2py.pulse import ARMS, LONG_OPPORTUNITIES, DualPulse
 from research.pdcs.v2py.shadow_pulse import ShadowPulse, witness_id
 from research.pdcs.v2py.spatial_search_iso import search_spatial
 from research.pdcs.v2py.tail import neural_terminal, stage_deadlines
@@ -133,8 +142,17 @@ def warm_kernel() -> None:
     if _WARMED:
         return
     import warnings
+
     from scipy.optimize import OptimizeWarning, linprog
-    from geo_llm_scheduler.domain.models import Job, Profile, ProblemInstance, Region, ServingInstance, Tariff
+
+    from geo_llm_scheduler.domain.models import (
+        Job,
+        ProblemInstance,
+        Profile,
+        Region,
+        ServingInstance,
+        Tariff,
+    )
     from research.pdcs.v2py.engine import PythonBatchEngine
     toy = ProblemInstance((Job("toy", 0., Profile(10., .2, 1.), Profile(20., .2, 1.)),),
                            (Region("toy", (Tariff(0., 3600., 1.),), 1.),),
@@ -554,10 +572,10 @@ def available_cpus() -> int:
 
 def highs_version() -> str:
     """Read SciPy's linked HiGHS version from an actual LP invocation."""
-    from scipy.optimize import linprog
     import tempfile
     import warnings
-    from scipy.optimize import OptimizeWarning
+
+    from scipy.optimize import OptimizeWarning, linprog
     with tempfile.TemporaryDirectory(prefix="pdcs-highs-") as tmp:
         path = Path(tmp) / "build.log"
         with warnings.catch_warnings():

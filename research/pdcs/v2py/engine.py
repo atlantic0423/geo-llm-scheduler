@@ -10,14 +10,23 @@ from typing import Any, Mapping
 import numpy as np
 from numpy.typing import ArrayLike
 
-from geo_llm_scheduler.domain.models import Candidate, EvaluationResult, Genotype, ProblemInstance, Schedule
+from geo_llm_scheduler.domain.models import (
+    Candidate,
+    EvaluationResult,
+    Genotype,
+    ProblemInstance,
+    Schedule,
+)
 from geo_llm_scheduler.evaluation.exact import evaluate, tied_peaks
 from geo_llm_scheduler.neural_timing.batch import _compare
 from geo_llm_scheduler.neural_timing.decoder import reserve
 from geo_llm_scheduler.scheduling.resources import union_length
 from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL
-from .prefix import CachedWitness as PrefixWitness, Mode, PythonBatchEngine as PrefixEngine
+
+from .prefix import CachedWitness as PrefixWitness
+from .prefix import Mode
+from .prefix import PythonBatchEngine as PrefixEngine
 
 
 class ExpansionDeadline(Exception):

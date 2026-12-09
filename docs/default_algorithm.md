@@ -1,35 +1,36 @@
 # 当前默认算法
 
-2026-11-16，按用户决定将已有工作版 B2 + P1 + N7 + GS4 设为后续默认算法。内部实现标识为 `GS4_GUIDED_RAND_SWITCH_D4`。这是采用决定，不增加独立确认实验的证据，也不宣称已验证全局最优。
+2026-12-09，按用户决定将 **完整前默认 `B2 + P1 + N7 + GS4` + `I05`（含 `gshare` 护栏）+ 完整双段影子 `1B LP`（`early_lp_only`）** 设为后续正式默认算法。内部实现标识为 `GS4_I05_shadow_lp`，配置 profile 为 `working-default/v2`。原默认 `B2 + P1 + N7 + GS4`（`GS4_GUIDED_RAND_SWITCH_D4` / `working-default/v1`）完整保存在归档分支 `legacy/default-gs4-20261116`（基线提交 `514c543`），并在 `trans_runner` 与 `run_default_config` 中继续保留可复现入口。
 
 ## 默认行为
 
-沿用现有 BILL4 初始化、MOEA/D、MS/OS 编码、事件驱动 SSGS、exact evaluator 和 Pareto Archive。三个改进共同启用：
+沿用现有 `BILL_PERMUTED` 初始化、MOEA/D、MS/OS 编码、事件驱动 SSGS、exact evaluator 和 Pareto Archive，总预算统一划分为 **95% 结构搜索主段 + 5% 尾窗（P1 右移协同精修 + 8 档 `1B LP` 末段求精）**：
 
-1. **收益反馈引导重建**：普通变异和引导重建之间，按近期档案 HV 增量/耗时调整路径概率。每次最多重建四个 Job；采用已有中性重建版本，不按子问题方向改变重建规则。基准概率 0.2，探测概率 0.02，衰减时间 300 秒，指数 2，预热 5 秒。
-2. **收益驱动局部搜索时间分配**：沿用 N7 的积分额度、5%–50% 份额范围、0.2 基准、120 秒衰减和 5 秒预热。搜索期维持 Q1/NET/G9/B3L3，Q 表每次独立运行从零学习。
-3. **末段档案协同精修**：最后 5% 总预算统一右移，再调用 A7/A8；结果只进入档案。搜索期不把时序精修放回种群，A7/A8 不参与搜索期 Q 动作选择。
-
-未晋级的精修门控、区域块混合、间隙分配、分段/交错岛均未启用。默认变更复用现有实现，不另写一套算法。
+1. **前默认主骨架（`B2 + P1 + N7 + GS4`）**：
+   - `N7` 按单位时间收益自适应分配 Q-learning 局部搜索时间额度（5%–50%，基准 0.2，衰减 120 秒，预热 5 秒），搜索期维持 Q1/NET/G9/B3L3，P1 仅在末段激活不进入种群；
+   - `GS4` 在普通交叉变异与引导槽位之间按单位时间 HV 增量动态路由（固定每次最多重建 4 个 Job，中性权重，基准 0.2，探测 0.02，衰减 300 秒，指数 2，预热 5 秒）。
+2. **`I05` 残量电路与 `gshare` 防锁死共存机制**：
+   - 当槽位走入引导分支时，与原破坏重构 `TDR` 共存并用自适应分流比例 `gshare` 在两者间分配：`I05` 采用物理 `RootIndex` 缓存、固定 `AB_tightB` 双路径路由与先头再二档括号配对，失败时平滑回退至 `TDR`；
+   - 最新 `gshare` 护栏（对应研究分支提交 `a4249cc`）：`group_min_share = 0.20`、`group_max_share = 0.65`（从 `0.85` 收紧，确保 `TDR` 始终保底 35% 探索份额）；采用参考速率 `max(rho_o, 0.5 * rho_ord)` 与连续平滑比值 `rho_g / (rho_g + rho_ref)` 消除空窗锁死；当 `I05` 累计提案耗时占 `raw` 预算超过 `0.08` 软上限时线性回撤上界至 `0.14` 硬上限处收敛到 `0.20`。
+3. **双段影子 `1B LP`（`ShadowPulse("early_lp_only")` + 末段 8 档 LP）**：
+   - 早段影子脉冲（总预算 `600/1200/2400 s` 时在 95% raw 窗内均匀触发 `8/12/16` 次，短时间测验在 `0.35 / 0.70` 触发）在独立影子档案馆中求解 1B 零间隙固定次序 LP，**刻意不开启**对偶诱导 `CoalitionSearch` 跨机搬块；脉冲期间结构搜索采用 `ActiveClock` 暂停计时但不放宽实际墙钟截止；
+   - 95% raw 截止后先执行 `P1` 档案协同精修，再在尾窗保留时间内执行 8 档末段 `1B LP`（`CAPS = (1.0, 1.02, 1.05, 1.10, 1.25, 1.50, 2.0) * lo` 与 `hi`），最后与 `raw / P1 / lp_archive` 合并去重形成最终前沿。
 
 ## 运行入口
 
-`python -m geo_llm_scheduler.cli.run` 不指定 `--config` 时选择当前默认。也可显式使用 `--config configs/default.yaml`。
+`python -m geo_llm_scheduler.cli.run` 不指定 `--config` 时选择当前默认 `working-default/v2`（`GS4_I05_shadow_lp`）。也可显式使用 `--config configs/default.yaml`。
 
 ```powershell
 python -m geo_llm_scheduler.cli.run --instance path/to/instance.json --calibration path/to/frozen_calibration.json --output outputs/new_run --seed 1
 ```
 
-校准文件若是按 fold 索引的字典，需要增加 `--calibration-key n100_f0`（使用对应实例实际所属 fold）。不自动估计、猜测或重新拟合校准值。输入功率模型由实例文件确定，不在默认切换时改写。
+校准文件若是按 fold 索引的字典，需要增加 `--calibration-key n100_f0`（使用对应实例实际所属 fold）。默认总墙钟包含初始化：50/100/200 任务分别 600/1200/2400 秒；其他规模必须显式提供 `--seconds`。
 
-默认总墙钟包含初始化：50/100/200 任务分别 600/1200/2400 秒；其他规模必须显式提供 `--seconds`。短时间运行只用于工程检查。批量实验继续使用冻结的 120 实例 manifest 和配对种子；本次切换不启动实验。
-
-输出沿用现有实验 runner，包括完整配置、输入和源码哈希、搜索记录、档案、独立 exact 复核和结果 manifest；输出目录已经存在时拒绝覆盖。
-
-Python 调用可用 `geo_llm_scheduler.default_algorithm.run_default`，或通过 `experiments.runner.run_config` 读取默认 profile。低层 `Config()` 和 `engine.run()` 是历史核心引擎接口，不能单独代表当前完整默认算法。
+输出通过 `experiments/trans_runner.py` 写出完整配置、`algorithm_config.json`、`shadow_lp.json`（含 `ledger` 与 `raw/p1/lp/tail` 四桶 witnesses）、`local_search.json`、`archive.json`、独立 exact 复核状态与 `manifest.json`（SHA256）；输出目录已经存在时拒绝覆盖。
 
 ## 历史复现
 
-原 `configs/default.yaml` 原样保存为 `configs/legacy_core.yaml`，旧 campaign 的默认配置路径同步改为该历史文件。显式旧实验 YAML、冻结研究臂及其算法行为保留。README 中旧 `full_method.yaml`、42×8 Q 表和十类初始化描述只对应历史核心框架。
+- 旧默认 `B2 + P1 + N7 + GS4` 保存在 Git 分支 `legacy/default-gs4-20261116`（提交 `514c543`）；当前代码仍可通过 `trans_runner.run_case("GS4_GUIDED_RAND_SWITCH_D4", ...)` 或传 `profile: working-default/v1` 直接复现。
+- 原核心默认保存为 `configs/legacy_core.yaml`。
 
-规格依据：[当前完整算法框架](https://app.notion.com/p/3e08878b80198191b9e8cb69c1b4ea91)。实现映射：`default_algorithm.py` → `experiments/trans_runner.py` → `experiments/s4_moead.py` 中的 GS4 冻结臂。
+规格依据：[当前完整算法框架](https://app.notion.com/p/3e08878b80198191b9e8cb69c1b4ea91)。实现映射：`default_algorithm.py` → `experiments/trans_runner.py` → `experiments/gs4_i05_shadow_lp.py` → `lsv2/guided_variation.py` + `lsv2/residual_circuit.py` + `lsv2/shadow_lp/`。

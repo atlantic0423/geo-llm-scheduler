@@ -1,6 +1,7 @@
 """Machine-label quotient for exact, within-region physical equivalence."""
 from collections.abc import Sequence
 from typing import TypeAlias
+
 from geo_llm_scheduler.domain.models import ProblemInstance
 
 Groups: TypeAlias = tuple[tuple[int, ...], ...]

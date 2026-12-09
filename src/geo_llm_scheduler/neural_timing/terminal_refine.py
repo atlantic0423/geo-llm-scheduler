@@ -277,8 +277,9 @@ def refine_archive(
                     limit, phase = yield "deadline"
                     call_start = elapsed()
                 if dispatch_floor_s is not None:
-                    expected = max(dispatch_floor_s.get(name, 0.),
-                                   1.35*operator_seconds.get(name, 0.))
+                    expected = max(
+                        dispatch_floor_s.get(name, 0.0), 1.35 * operator_seconds.get(name, 0.0)
+                    )
                     if call_start + expected >= limit:
                         limit, phase = yield "dispatch_guard"
                         call_start = elapsed()
@@ -293,7 +294,9 @@ def refine_archive(
                 batch = propose(problem, incumbent, _CANDIDATES_PER_CALL, _CONFIG, rng)
                 proposed = elapsed()
                 if dispatch_floor_s is not None:
-                    operator_seconds[name] = max(operator_seconds.get(name, 0.), proposed-call_start)
+                    operator_seconds[name] = max(
+                        operator_seconds.get(name, 0.0), proposed - call_start
+                    )
                 if dedup_terminal_sources:
                     late_proposal = max(late_proposal, proposed - call_start)
                 call: dict[str, Any] = {

@@ -1,7 +1,8 @@
-# Adopted working algorithm: B2 + P1 + N7 + GS4 (2026-11-16).
+# Adopted working algorithm: B2 + P1 + N7 + GS4 + I05(gshare guarded) + ShadowPulse/1B-LP (2026-12-09).
+# Historical working-default/v1 (B2 + P1 + N7 + GS4) is preserved on branch legacy/default-gs4-20261116.
 # Supply frozen instance/calibration paths here or through CLI overrides.
 # Relative paths are resolved from the working directory.
-profile: working-default/v1
+profile: working-default/v2
 instance: null
 calibration: null
 calibration_key: null
