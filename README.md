@@ -1,5 +1,19 @@
 # Geo-distributed LLM Prefill–Decode Scheduling
 
+## 当前默认算法（2026-12-09）
+
+当前默认采用 **完整前默认（B2 + P1 + N7 + GS4）+ I05 残量电路（含 `gshare` 防锁死护栏）+ 双段影子 `1B LP`（`early_lp_only` + 8 档末段 LP）**，内部标识 `GS4_I05_shadow_lp`（profile `working-default/v2`）；上一版默认 `B2 + P1 + N7 + GS4`（`GS4_GUIDED_RAND_SWITCH_D4`）已完整保存在 `legacy/default-gs4-20261116` 分支并保留历史调用入口。不指定 `--config` 的主 CLI 直接运行该版本；`configs/default.yaml` 指向同一配置。完整行为、校准要求、默认时间预算和历史复现方式见 [默认算法规格](docs/default_algorithm.md)。
+
+```powershell
+python -m geo_llm_scheduler.cli.run --instance path/to/instance.json --calibration path/to/frozen_calibration.json --output outputs/new_run --seed 1
+```
+
+输入与校准必须显式指定；默认 50/100/200 任务分别使用含初始化的 600/1200/2400 秒。输出目录不得已存在。采用默认不等于新增独立确认实验；本次没有启动服务器实验。
+
+## 历史核心与实验入口
+
+下列旧 `full_method.yaml`、42×8 Q-table、十类初始化和早期实验说明保留用于复现；不表示当前默认组合。原核心默认 YAML 保存为 `configs/legacy_core.yaml`。
+
 E15 待验证实验的矩阵、预算策略、配对实例和恢复协议见 [E15 实验协议](docs/reports/e15_experimental_protocol.md)。
 
 静态离线、多区域 LLM 两阶段调度研究实现。每个 Job 先 Prefill 后 Decode，同 Region，可跨实例传输 KV；实例允许满足 Compute/VRAM 累计容量的并发。双目标为总 Flow Time 与连续 TOU + 固定 900 秒 Demand 费用。
@@ -77,6 +91,9 @@ GitHub [`atlantic0423/geo-llm-scheduler`](https://github.com/atlantic0423/geo-ll
 每个重要批次依次完成：读取 Notion 当前规格、修改与测试、commit/push、等待 GitHub Actions 通过、将 commit SHA/PR/CI 与规格映射同步到 Notion 09。详细约束见 [AGENTS.md](AGENTS.md)。
 
 ## Testing and CI
+
+S4 的完整法/三项模块消融及四篇近期 Trans 算法的 Python 问题适配入口见
+[实现与来源说明](docs/experiments/trans_python.md)。这些是独立研究候选；完整效果比较尚未完成。
 
 本地统一门禁：
 

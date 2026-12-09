@@ -1,0 +1,22 @@
+{
+  "schema": 1,
+  "hostname": "180c5cjgdordq-0",
+  "gpu_model": "RTX 3090",
+  "physical_cores": 48,
+  "threads": 96,
+  "nodes": 2,
+  "min_mem_available_gib": 180,
+  "emergency_mem_available_gib": 24,
+  "tmp_min_gib": 10,
+  "persistent_min_gib": 5,
+  "lanes": [
+    {"gpu": 0, "node": 0, "cores": 6, "memory_gib": 18, "name": "gpu0_ms_bc", "family": "ms", "arm": "bc", "seed": 31002},
+    {"gpu": 1, "node": 0, "cores": 6, "memory_gib": 18, "name": "gpu1_ms_bc", "family": "ms", "arm": "bc", "seed": 31003},
+    {"gpu": 2, "node": 1, "cores": 6, "memory_gib": 18, "name": "gpu2_ms_cold", "family": "ms", "arm": "cold", "seed": 31002},
+    {"gpu": 3, "node": 1, "cores": 6, "memory_gib": 18, "name": "gpu3_ms_cold", "family": "ms", "arm": "cold", "seed": 31003},
+    {"gpu": 4, "node": 0, "cores": 4, "memory_gib": 10, "name": "gpu4_t1_50_control", "family": "t1", "jobs": 50, "expanded": false},
+    {"gpu": 5, "node": 0, "cores": 4, "memory_gib": 10, "name": "gpu5_t1_50_expanded", "family": "t1", "jobs": 50, "expanded": true},
+    {"gpu": 6, "node": 1, "cores": 4, "memory_gib": 10, "name": "gpu6_t1_100_control", "family": "t1", "jobs": 100, "expanded": false},
+    {"gpu": 7, "node": 1, "cores": 4, "memory_gib": 10, "name": "gpu7_t1_100_expanded", "family": "t1", "jobs": 100, "expanded": true}
+  ]
+}
