@@ -20,6 +20,15 @@ from geo_llm_scheduler.domain.models import ProblemInstance
 from geo_llm_scheduler.lsv2.b_diff_selector import LSContext
 
 MODEL_MODES = ("phys_only", "learned", "shuf_ai")
+CTX_DIM = 10
+MOVE_FEAT_DIM = 16
+SCREEN_PHYS_DIM = 12
+WEIGHT_LOG_BOUND = 1.2
+SCREEN_RESID_BOUND = 0.50
+SCREEN_KIND_BOUND = 0.04
+SCREEN_CHANNEL_BOUNDS: tuple[float, ...] = (SCREEN_RESID_BOUND,) * SCREEN_PHYS_DIM + (
+    SCREEN_KIND_BOUND,
+) * (MOVE_FEAT_DIM - SCREEN_PHYS_DIM)
 
 
 def _sigmoid(x: float) -> float:
@@ -71,6 +80,7 @@ class ProblemCache:
     mach_dyn_d: tuple[float, ...]
     reg_dem_rate: tuple[float, ...]
     reg_dem_norm: tuple[float, ...]
+    reg_idle_kw: tuple[float, ...]
     mean_tariffs: tuple[float, ...]
     tariff_starts: tuple[tuple[float, ...], ...]
     tariff_prices: tuple[tuple[float, ...], ...]
@@ -170,6 +180,10 @@ def get_problem_cache(problem: ProblemInstance) -> ProblemCache:
     reg_dem_rate = tuple(r.demand_rate for r in problem.regions)
     max_dem = max(reg_dem_rate, default=1.0) or 1.0
     reg_dem_norm = tuple(dr / max_dem for dr in reg_dem_rate)
+    reg_idle_acc = [0.0] * n_regions
+    for s in problem.instances:
+        reg_idle_acc[s.region] += s.idle_kw
+    reg_idle_kw = tuple(reg_idle_acc)
 
     mean_tariffs: list[float] = []
     tariff_starts: list[tuple[float, ...]] = []
@@ -209,6 +223,7 @@ def get_problem_cache(problem: ProblemInstance) -> ProblemCache:
         mach_dyn_d=mach_dyn_d,
         reg_dem_rate=reg_dem_rate,
         reg_dem_norm=reg_dem_norm,
+        reg_idle_kw=reg_idle_kw,
         mean_tariffs=tuple(mean_tariffs),
         tariff_starts=tuple(tariff_starts),
         tariff_prices=tuple(tariff_prices),
@@ -240,14 +255,18 @@ class PotentialField:
     weights: PotentialWeights
     alpha_windows: tuple[tuple[float, ...], ...]
     gamma_jobs: tuple[float, ...]
+    screen_weights: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
 class LearnedWeights:
-    """Serializable pure-Python weights for the tiny Traj-BOPO MLP/bilinear head.
+    """Serializable pure-Python weights for the tiny Traj-BOPO residual hypernetwork.
 
-    Dimensions:
-    - Context MLP: ``10 -> h -> 6`` (producing ``PotentialWeights`` via softplus)
+    Parameterized as a bounded residual around the Phase 0 physical baseline so
+    zero weights reproduce ``phys_only`` identically and never diverge on unseen
+    families or OOD topologies:
+    - Context MLP: ``10 -> h -> 6`` (bounded log-multipliers on ``PotentialWeights``)
+    - Context-to-move screening head: ``h -> 16`` (computed once at the trajectory root)
     - Job bilinear head: ``wa (h_j x 8)`` and ``wb (h_j x 10)``
     - Window linear head: ``v_win (4,)`` + ``b_win``
     """
@@ -260,6 +279,26 @@ class LearnedWeights:
     wb: tuple[tuple[float, ...], ...]
     v_win: tuple[float, float, float, float]
     b_win: float
+    w_scr: tuple[tuple[float, ...], ...] = ()
+    b_scr: tuple[float, ...] = ()
+    residual_mode: bool = True
+
+    @classmethod
+    def zeros(cls, hidden: int = 16, job_hidden: int = 4) -> LearnedWeights:
+        """Create zero-initialized residual weights (exact ``phys_only`` equivalence)."""
+        return cls(
+            w1=tuple(tuple(0.0 for _ in range(CTX_DIM)) for _ in range(hidden)),
+            b1=tuple(0.0 for _ in range(hidden)),
+            w2=tuple(tuple(0.0 for _ in range(hidden)) for _ in range(6)),
+            b2=tuple(0.0 for _ in range(6)),
+            wa=tuple(tuple(0.0 for _ in range(8)) for _ in range(job_hidden)),
+            wb=tuple(tuple(0.0 for _ in range(CTX_DIM)) for _ in range(job_hidden)),
+            v_win=(0.0, 0.0, 0.0, 0.0),
+            b_win=0.0,
+            w_scr=tuple(tuple(0.0 for _ in range(hidden)) for _ in range(MOVE_FEAT_DIM)),
+            b_scr=tuple(0.0 for _ in range(MOVE_FEAT_DIM)),
+            residual_mode=True,
+        )
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize weights to JSON-compatible dict."""
@@ -272,6 +311,9 @@ class LearnedWeights:
             "wb": [list(row) for row in self.wb],
             "v_win": list(self.v_win),
             "b_win": float(self.b_win),
+            "w_scr": [list(row) for row in self.w_scr],
+            "b_scr": list(self.b_scr),
+            "residual_mode": bool(self.residual_mode),
         }
 
     @classmethod
@@ -280,6 +322,8 @@ class LearnedWeights:
         v_raw = payload["v_win"]
         if len(v_raw) != 4:
             raise ValueError("v_win must have length 4")
+        w_scr_raw = payload.get("w_scr", [])
+        b_scr_raw = payload.get("b_scr", [])
         return cls(
             w1=tuple(tuple(float(x) for x in row) for row in payload["w1"]),
             b1=tuple(float(x) for x in payload["b1"]),
@@ -289,6 +333,9 @@ class LearnedWeights:
             wb=tuple(tuple(float(x) for x in row) for row in payload["wb"]),
             v_win=(float(v_raw[0]), float(v_raw[1]), float(v_raw[2]), float(v_raw[3])),
             b_win=float(payload["b_win"]),
+            w_scr=tuple(tuple(float(x) for x in row) for row in w_scr_raw),
+            b_scr=tuple(float(x) for x in b_scr_raw),
+            residual_mode=bool(payload.get("residual_mode", True)),
         )
 
 
@@ -455,11 +502,16 @@ class NPGLSModel:
         windows = context.seed_candidate.evaluation.windows
         lam_f, lam_b = context.weight
 
-        if self.mode == "learned" and self.learned is not None:
+        screen_weights: tuple[float, ...] = ()
+        if (self.mode == "learned" or (self.mode == "shuf_ai" and self.learned is not None)) and (
+            self.learned is not None
+        ):
+            phys_w, phys_a, phys_g = self._forward_physical(
+                pc, context, windows, lam_f, lam_b
+            )
             z_ctx = _extract_context_vector(pc, context, progress)
-            job_feats = _extract_job_features(pc, context)
-            weights, alpha_wins, gamma_jobs = self._forward_learned(
-                pc, windows, z_ctx, job_feats, lam_b
+            weights, alpha_wins, gamma_jobs, screen_weights = self._forward_learned(
+                pc, windows, z_ctx, context, lam_b, phys_w, phys_a, phys_g
             )
         else:
             weights, alpha_wins, gamma_jobs = self._forward_physical(
@@ -491,6 +543,7 @@ class NPGLSModel:
             weights=weights,
             alpha_windows=alpha_wins,
             gamma_jobs=gamma_jobs,
+            screen_weights=screen_weights,
         )
 
     def _forward_physical(
@@ -607,9 +660,17 @@ class NPGLSModel:
         pc: ProblemCache,
         windows: tuple[tuple[float, ...], ...],
         z_ctx: tuple[float, ...],
-        job_feats: list[tuple[float, ...]],
+        context: LSContext,
         lam_b: float,
-    ) -> tuple[PotentialWeights, tuple[tuple[float, ...], ...], tuple[float, ...]]:
+        phys_w: PotentialWeights,
+        phys_a: tuple[tuple[float, ...], ...],
+        phys_g: tuple[float, ...],
+    ) -> tuple[
+        PotentialWeights,
+        tuple[tuple[float, ...], ...],
+        tuple[float, ...],
+        tuple[float, ...],
+    ]:
         """Pure-Python inference through serialized Traj-BOPO weights."""
         lw = self.learned
         assert lw is not None
@@ -617,53 +678,131 @@ class NPGLSModel:
             _silu(sum(w * x for w, x in zip(row, z_ctx)) + b)
             for row, b in zip(lw.w1, lw.b1)
         ]
-        outs = [
-            _softplus(sum(w * h for w, h in zip(row, hidden)) + b)
+        raw_w = [
+            sum(w * h for w, h in zip(row, hidden)) + b
             for row, b in zip(lw.w2, lw.b2)
         ]
-        weights = PotentialWeights(
-            w_peak=outs[0],
-            w_tou=outs[1],
-            w_kv=outs[2],
-            w_floor=outs[3],
-            w_donor=outs[4],
-            eta_gls=outs[5],
-        )
 
-        ctx_proj = [sum(w * x for w, x in zip(row, z_ctx)) for row in lw.wb]
-        gammas = tuple(
-            _sigmoid(
-                sum(
-                    (sum(w * f for w, f in zip(row, jf))) * cp
-                    for row, cp in zip(lw.wa, ctx_proj)
-                )
+        if lw.residual_mode:
+            mults = [math.exp(WEIGHT_LOG_BOUND * math.tanh(v)) for v in raw_w]
+            weights = PotentialWeights(
+                w_peak=phys_w.w_peak * mults[0],
+                w_tou=phys_w.w_tou * mults[1],
+                w_kv=phys_w.w_kv * mults[2],
+                w_floor=phys_w.w_floor * mults[3],
+                w_donor=phys_w.w_donor * mults[4],
+                eta_gls=phys_w.eta_gls * mults[5],
             )
-            for jf in job_feats
-        )
+        else:
+            outs = [_softplus(v) for v in raw_w]
+            weights = PotentialWeights(
+                w_peak=outs[0],
+                w_tou=outs[1],
+                w_kv=outs[2],
+                w_floor=outs[3],
+                w_donor=outs[4],
+                eta_gls=outs[5],
+            )
+
+        screen_weights: tuple[float, ...] = ()
+        if lw.w_scr and lw.b_scr:
+            if lw.residual_mode:
+                screen_weights = tuple(
+                    bound * math.tanh(sum(w * h for w, h in zip(row, hidden)) + b)
+                    for row, b, bound in zip(lw.w_scr, lw.b_scr, SCREEN_CHANNEL_BOUNDS)
+                )
+            else:
+                screen_weights = tuple(
+                    sum(w * h for w, h in zip(row, hidden)) + b
+                    for row, b in zip(lw.w_scr, lw.b_scr)
+                )
+
+        # Skip job bilinear forward if wa/wb are all zero in residual mode (0 extra us)
+        ctx_proj = [sum(w * x for w, x in zip(row, z_ctx)) for row in lw.wb]
+        has_job_delta = any(cp != 0.0 for cp in ctx_proj)
+        if lw.residual_mode and not has_job_delta:
+            gammas = phys_g
+        else:
+            job_feats = _extract_job_features(pc, context)
+            if lw.residual_mode:
+                gammas_list: list[float] = []
+                for g_p, jf in zip(phys_g, job_feats):
+                    delta = sum(
+                        (sum(w * f for w, f in zip(row, jf))) * cp
+                        for row, cp in zip(lw.wa, ctx_proj)
+                    )
+                    g_clamped = min(1.0 - 1e-6, max(1e-6, g_p))
+                    logit_p = math.log(g_clamped / (1.0 - g_clamped))
+                    gammas_list.append(_sigmoid(logit_p + delta))
+                gammas = tuple(gammas_list)
+            else:
+                gammas = tuple(
+                    _sigmoid(
+                        sum(
+                            (sum(w * f for w, f in zip(row, jf))) * cp
+                            for row, cp in zip(lw.wa, ctx_proj)
+                        )
+                    )
+                    for jf in job_feats
+                )
 
         v0, v1, v2, v3 = lw.v_win
-        reg_dem_norm = pc.reg_dem_norm
-        mean_tariffs = pc.mean_tariffs
-        alpha_rows: list[tuple[float, ...]] = []
-        for r, avgs in enumerate(windows):
-            peak = max(avgs, default=0.0)
-            base_score = v1 * reg_dem_norm[r] + v2 * mean_tariffs[r] + v3 * lam_b + lw.b_win
-            if peak <= 0.0:
-                val = _softplus(base_score)
-                alpha_rows.append(tuple(val for _ in avgs))
-            else:
-                inv_pk = v0 / peak
-                alpha_rows.append(tuple(_softplus(inv_pk * p + base_score) for p in avgs))
+        has_win_delta = (v0 != 0.0) or (v1 != 0.0) or (v2 != 0.0) or (v3 != 0.0) or (lw.b_win != 0.0)
+        if lw.residual_mode and not has_win_delta:
+            alpha_wins = phys_a
+        else:
+            reg_dem_norm = pc.reg_dem_norm
+            mean_tariffs = pc.mean_tariffs
+            alpha_rows: list[tuple[float, ...]] = []
+            for r, avgs in enumerate(windows):
+                peak = max(avgs, default=0.0)
+                base_score = v1 * reg_dem_norm[r] + v2 * mean_tariffs[r] + v3 * lam_b + lw.b_win
+                if lw.residual_mode:
+                    phys_row = phys_a[r]
+                    if peak <= 0.0:
+                        mult = math.exp(0.8 * math.tanh(base_score))
+                        alpha_rows.append(tuple(a * mult for a in phys_row))
+                    else:
+                        inv_pk = v0 / peak
+                        alpha_rows.append(
+                            tuple(
+                                a * math.exp(0.8 * math.tanh(inv_pk * p + base_score))
+                                for a, p in zip(phys_row, avgs)
+                            )
+                        )
+                else:
+                    if peak <= 0.0:
+                        val = _softplus(base_score)
+                        alpha_rows.append(tuple(val for _ in avgs))
+                    else:
+                        inv_pk = v0 / peak
+                        alpha_rows.append(tuple(_softplus(inv_pk * p + base_score) for p in avgs))
+            alpha_wins = tuple(alpha_rows)
 
-        return weights, tuple(alpha_rows), gammas
+        return weights, alpha_wins, gammas, screen_weights
+
+
+def extract_context_vector(
+    problem: ProblemInstance, context: LSContext, progress: float = 0.5
+) -> tuple[float, ...]:
+    """Public wrapper returning the 10-dim dimensionless root context vector ``z_ctx``."""
+    return _extract_context_vector(get_problem_cache(problem), context, progress)
 
 
 __all__ = [
+    "CTX_DIM",
     "LearnedWeights",
     "MODEL_MODES",
+    "MOVE_FEAT_DIM",
     "NPGLSModel",
     "PotentialField",
     "PotentialWeights",
     "ProblemCache",
+    "SCREEN_CHANNEL_BOUNDS",
+    "SCREEN_KIND_BOUND",
+    "SCREEN_PHYS_DIM",
+    "SCREEN_RESID_BOUND",
+    "WEIGHT_LOG_BOUND",
+    "extract_context_vector",
     "get_problem_cache",
 ]

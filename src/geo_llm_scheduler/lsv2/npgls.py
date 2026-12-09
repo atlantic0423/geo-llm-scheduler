@@ -213,6 +213,9 @@ class _StepSnapshot:
     mach_os_seq: tuple[tuple[tuple[int, int], ...], ...]
     win_peaks: tuple[float, ...]
     base_tch: float
+    cmax: float
+    cmax_op: int
+    cmax_second: float
 
 
 def _build_trajectory_ref(
@@ -537,6 +540,16 @@ def _build_step_snapshot(
     win_peaks = tuple(max(avgs, default=0.0) for avgs in candidate.evaluation.windows)
     ev = candidate.evaluation
     base_tch = _aug_tch(ev.flow, ev.bill, context.weight, ref, config.aug_tch_rho)
+    cmax = 0.0
+    cmax_op = -1
+    cmax_second = 0.0
+    for o_id, e_val in enumerate(ends):
+        if e_val >= cmax:
+            cmax_second = cmax
+            cmax = e_val
+            cmax_op = o_id
+        elif e_val > cmax_second:
+            cmax_second = e_val
     return _StepSnapshot(
         problem=problem,
         pc=pc,
@@ -558,6 +571,9 @@ def _build_step_snapshot(
         mach_os_seq=tuple(tuple(seq) for seq in mach_os_lists),
         win_peaks=win_peaks,
         base_tch=base_tch,
+        cmax=cmax,
+        cmax_op=cmax_op,
+        cmax_second=cmax_second,
     )
 
 
@@ -947,26 +963,83 @@ def generate_atomic_moves(
     return moves
 
 
-def _has_overlap(
+def _uncovered_fraction(
     mach_ops: tuple[tuple[float, float, int], ...],
     prefix_max_end: tuple[float, ...],
     a: float,
     b: float,
     exclude_op: int,
-) -> bool:
-    """O(log |O_m|) check whether any other operation on ``machine`` overlaps ``[a, b]``."""
+    *,
+    pc: ProblemCache | None = None,
+    machine: int = -1,
+    check_op: int = -1,
+) -> float:
+    """Exact fraction of ``[a, b]`` NOT covered by any co-executable op on ``machine``.
+
+    When ``pc`` and ``check_op >= 0`` are supplied (for target-machine placement),
+    resource-conflicting operations are excluded from coverage because SSGS will
+    serialize them rather than co-executing them to share the busy floor.
+    """
+    dur = b - a
+    if dur <= 1e-12:
+        return 0.0
     n = len(mach_ops)
     if n == 0:
-        return False
+        return 1.0
+    check_compat = pc is not None and check_op >= 0 and machine >= 0
+    if check_compat and pc is not None:
+        comp_new = pc.op_comp[check_op]
+        vram_new = pc.op_vram[check_op]
+        vram_cap = pc.mach_vram[machine]
+        op_comp = pc.op_comp
+        op_vram = pc.op_vram
     idx = bisect_right(prefix_max_end, a)
+    covered = 0.0
+    cur_lo = -1.0
+    cur_hi = -1.0
     while idx < n:
         oa, ob, op_id = mach_ops[idx]
         if oa >= b:
-            return False
+            break
         if op_id != exclude_op and ob > a:
-            return True
+            if check_compat and (
+                (op_comp[op_id] + comp_new > 1.0 + 1e-9)
+                or (op_vram[op_id] + vram_new > vram_cap + 1e-9)
+            ):
+                idx += 1
+                continue
+            lo = a if a > oa else oa
+            hi = b if b < ob else ob
+            if hi > lo:
+                if cur_hi < 0.0:
+                    cur_lo, cur_hi = lo, hi
+                elif lo <= cur_hi:
+                    if hi > cur_hi:
+                        cur_hi = hi
+                else:
+                    covered += cur_hi - cur_lo
+                    cur_lo, cur_hi = lo, hi
         idx += 1
-    return False
+    if cur_hi > cur_lo:
+        covered += cur_hi - cur_lo
+    uncov = dur - covered
+    return (uncov / dur) if uncov > 0.0 else 0.0
+
+
+def _cmax_idle_tou_delta(pc: ProblemCache, old_cmax: float, new_cmax: float) -> float:
+    """O(R) idle-power TOU delta across all regions when makespan shifts."""
+    d_cmax = new_cmax - old_cmax
+    if -1e-9 < d_cmax < 1e-9:
+        return 0.0
+    mid_t = 0.5 * (old_cmax + new_cmax)
+    d_h = d_cmax * INV_3600
+    total = 0.0
+    reg_idle = pc.reg_idle_kw
+    for r in range(pc.n_regions):
+        ikw = reg_idle[r]
+        if ikw > 0.0:
+            total += ikw * pc.tariff_at(r, mid_t) * d_h
+    return total
 
 
 def _queue_insert_stats(
@@ -980,20 +1053,21 @@ def _queue_insert_stats(
     machine: int,
     check_op: int,
     waits: tuple[float, ...],
-) -> tuple[bool, float, int]:
-    """O(log |O_m| + local) estimate of overlap, wait from ``est``, and pushed ops."""
+    op_pos: tuple[int, ...],
+) -> tuple[float, int]:
+    """OS-priority-aware O(log |O_m| + local) estimate of wait from ``est`` and pushed ops."""
     n = len(mach_ops)
     if n == 0:
-        return False, 0.0, 0
+        return 0.0, 0
     comp_new = pc.op_comp[check_op]
     vram_new = pc.op_vram[check_op]
     vram_cap = pc.mach_vram[machine]
     op_comp = pc.op_comp
     op_vram = pc.op_vram
+    my_pos = op_pos[check_op]
 
     cur_a = est
     cur_b = est + dur
-    any_overlap = False
     downstream_pushed = 0
     idx = bisect_right(prefix_max_end, est)
     while idx < n:
@@ -1002,21 +1076,22 @@ def _queue_insert_stats(
         if op_id == exclude_op or ob <= cur_a:
             continue
         if oa < cur_b:
-            any_overlap = True
             if (op_comp[op_id] + comp_new > 1.0 + 1e-9) or (
                 op_vram[op_id] + vram_new > vram_cap + 1e-9
             ):
-                if oa <= cur_a:
+                # In SSGS, only operations with higher OS priority (earlier position)
+                # are already scheduled before check_op and can delay check_op.
+                if op_pos[op_id] < my_pos:
                     cur_a = ob
                     cur_b = cur_a + dur
                 else:
                     downstream_pushed += 1
         else:
-            if waits[op_id] > 1e-6 and oa <= cur_b + dur:
+            if op_pos[op_id] > my_pos and waits[op_id] > 1e-6 and oa <= cur_b + dur:
                 downstream_pushed += 1
             elif oa > cur_b + dur:
                 break
-    return any_overlap, cur_a - est, downstream_pushed
+    return cur_a - est, downstream_pushed
 
 
 def _add_window_delta(
@@ -1124,8 +1199,27 @@ def _estimate_win_and_peak_deltas(
     return d_soft_peak, d_demand_cny, d_gls_win
 
 
-def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
-    """Fast O(1) first-order estimate of ``H_theta(move) - H_theta(current)``."""
+def _compute_move_delta_parts(
+    snap: _StepSnapshot, move: AtomicMove
+) -> tuple[
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+    float,
+]:
+    """Compute core first-order physical deltas shared by screening and Traj-BOPO features.
+
+    Returns ``(d_tch, d_flow, d_tou, d_demand, d_soft_peak, d_kv, d_floor_cny,
+    d_donor, d_gls, queue_ext, own_wait_delta, bill_delta)``.
+    """
     pc = snap.pc
     w = snap.field.weights
     ref = snap.ref
@@ -1159,6 +1253,8 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
             op_mult = 1.0 if (op & 1) else 1.5
             tgt_mult = 1.0 if (tgt_op & 1) else 1.5
             d_flow = tgt_mult * push_tgt - op_mult * reclaim
+            own_wait_delta = -reclaim
+            queue_ext = push_tgt
         else:
             est_tgt = a_tgt - snap.waits[tgt_op]
             if conflict and a_tgt >= a_op - 1e-6:
@@ -1174,6 +1270,8 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
                 op_mult = 1.0 if (op & 1) else 1.5
                 tgt_mult = 1.0 if (tgt_op & 1) else 1.5
                 d_flow = op_mult * push_op - tgt_mult * tgt_reclaim
+                own_wait_delta = push_op
+                queue_ext = -tgt_reclaim
             else:
                 bound = b_tgt if conflict else a_tgt
                 new_a_op = a_op if a_op >= bound else bound
@@ -1183,6 +1281,8 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
                 new_a_tgt = a_tgt
                 op_mult = 1.0 if (op & 1) else 1.5
                 d_flow = op_mult * push_op
+                own_wait_delta = push_op
+                queue_ext = 0.0
 
         win_deltas: dict[tuple[int, int], float] = {}
         d_tou = 0.0
@@ -1203,6 +1303,18 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
                 d_tou += op_kw * (new_price - old_price) * (dur * INV_3600)
 
         d_soft_peak, d_demand, d_gls_win = _estimate_win_and_peak_deltas(snap, win_deltas)
+        max_new_b = new_a_op + dur_op
+        cand_b2 = new_a_tgt + dur_tgt
+        if cand_b2 > max_new_b:
+            max_new_b = cand_b2
+        if max_new_b > snap.cmax:
+            new_cmax = max_new_b
+        elif snap.cmax_op in (op, tgt_op):
+            new_cmax = max_new_b if max_new_b > snap.cmax_second else snap.cmax_second
+        else:
+            new_cmax = snap.cmax
+        d_tou += _cmax_idle_tou_delta(pc, snap.cmax, new_cmax)
+
         d_gls_mach = 0.0
         if has_pen and d_flow < 0.0:
             gls_m = pen_vals.get(("mach", m, 0), 0)
@@ -1210,18 +1322,27 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
                 ratio = (-d_flow) / (dur_op if dur_op > 1.0 else 1.0)
                 d_gls_mach = -float(gls_m) * (1.0 if ratio > 1.0 else ratio)
 
+        bill_delta = d_tou + d_demand
         new_tch = _aug_tch(
             ev.flow + d_flow,
-            ev.bill + d_tou + d_demand,
+            ev.bill + bill_delta,
             snap.context.weight,
             ref,
             snap.config.aug_tch_rho,
         )
         return (
-            (new_tch - snap.base_tch)
-            + w.w_peak * d_soft_peak
-            + w.w_tou * (d_tou * ref.inv_bill_scale)
-            + w.eta_gls * (d_gls_win + d_gls_mach)
+            new_tch - snap.base_tch,
+            d_flow,
+            d_tou,
+            d_demand,
+            d_soft_peak,
+            0.0,
+            0.0,
+            0.0,
+            d_gls_win + d_gls_mach,
+            queue_ext,
+            own_wait_delta,
+            bill_delta,
         )
 
     # MS move (M2_INTRA, M3_DONOR, M3_REGION) — zero Genotype copy needed!
@@ -1239,7 +1360,6 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
         elif ch_op == op_d:
             new_d = ch_nm
 
-    # Exact KV delay delta
     d_kv = 0.0
     d_gls_kv = 0.0
     kv = pc.job_kv[u]
@@ -1257,6 +1377,8 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
     d_tou = 0.0
     d_floor_cny = 0.0
     d_gls_mach = 0.0
+    queue_ext_sum = 0.0
+    own_wait_sum = 0.0
     win_deltas = {}
     starts = snap.starts
     ends = snap.ends
@@ -1267,6 +1389,10 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
     mach_floor = pc.mach_floor
     mean_tariffs = pc.mean_tariffs
     downstream = snap.op_downstream_queued
+    op_pos = snap.op_pos_in_os
+    pred_end_p = ends[op_p]
+    max_moved_end = 0.0
+    moved_cmax_op = False
 
     for op, old_m, new_m in move.ms_changes:
         a = starts[op]
@@ -1274,18 +1400,19 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
         dur = b - a
         old_wt = waits[op]
         est_op = a - old_wt
-        if op == op_d and d_kv != 0.0:
-            est_new = est_op + d_kv
-            end_p = ends[op_p]
-            if end_p > est_new:
-                est_new = end_p
+        if op == op_d:
+            # Propagate updated Prefill end + KV transfer delay when both move together
+            kv_new = kv if (new_p != new_d) else 0.0
+            est_from_p = pred_end_p + kv_new
+            est_new = est_from_p if est_from_p > (est_op + d_kv) else (est_op + d_kv)
+            if pred_end_p > est_new:
+                est_new = pred_end_p
         else:
             est_new = est_op
 
         old_reg = mach_region[old_m]
         new_reg = mach_region[new_m]
-        old_overlaps = _has_overlap(mach_ops[old_m], mach_pends[old_m], a, b, op)
-        new_overlaps, est_new_wait, pushed_new = _queue_insert_stats(
+        est_new_wait, pushed_new = _queue_insert_stats(
             mach_ops[new_m],
             mach_pends[new_m],
             est_new,
@@ -1295,16 +1422,42 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
             machine=new_m,
             check_op=op,
             waits=waits,
+            op_pos=op_pos,
         )
         new_a = est_new + est_new_wait
         new_b = new_a + dur
+        if op == op_p:
+            pred_end_p = new_b
+        if new_b > max_moved_end:
+            max_moved_end = new_b
+        if op == snap.cmax_op:
+            moved_cmax_op = True
 
-        wait_delta = est_new_wait - old_wt
-        queue_ext = (pushed_new - downstream[op]) * dur * 0.75
-        d_flow += (1.0 if (op & 1) else 1.5) * wait_delta + queue_ext
+        wait_delta = (new_a - a) if op == op_d else (est_new_wait - old_wt)
+        p_cap = pushed_new if pushed_new < 4 else 4
+        d_cap = downstream[op] if downstream[op] < 4 else 4
+        q_ext = (p_cap - d_cap) * dur * 0.35
+        own_wait_sum += wait_delta
+        queue_ext_sum += q_ext
+        d_flow += (1.0 if (op & 1) else 1.5) * wait_delta + q_ext
 
-        old_floor_m = 0.0 if old_overlaps else mach_floor[old_m]
-        new_floor_m = 0.0 if new_overlaps else mach_floor[new_m]
+        old_uncov = _uncovered_fraction(mach_ops[old_m], mach_pends[old_m], a, b, op)
+        new_uncov = _uncovered_fraction(
+            mach_ops[new_m],
+            mach_pends[new_m],
+            new_a,
+            new_b,
+            op,
+            pc=pc,
+            machine=new_m,
+            check_op=op,
+        )
+        if pushed_new > 0 and mach_pends[new_m]:
+            pushed_tail = mach_pends[new_m][-1] + dur * new_uncov
+            if pushed_tail > max_moved_end:
+                max_moved_end = pushed_tail
+        old_floor_m = mach_floor[old_m] * old_uncov
+        new_floor_m = mach_floor[new_m] * new_uncov
         old_kw = pc.load_kw(op, old_m) + old_floor_m
         new_kw = pc.load_kw(op, new_m) + new_floor_m
 
@@ -1326,9 +1479,16 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
             if gls_om > 0:
                 d_gls_mach -= float(gls_om) * ((old_wt - est_new_wait) / (dur if dur > 1.0 else 1.0))
 
+    if max_moved_end > snap.cmax:
+        new_cmax = max_moved_end
+    elif moved_cmax_op:
+        new_cmax = max_moved_end if max_moved_end > snap.cmax_second else snap.cmax_second
+    else:
+        new_cmax = snap.cmax
+    d_tou += _cmax_idle_tou_delta(pc, snap.cmax, new_cmax)
+
     d_soft_peak, d_demand, d_gls_win = _estimate_win_and_peak_deltas(snap, win_deltas)
 
-    # Exact donor disagreement delta
     d_donor = 0.0
     donor_ms = ref.donor_ms
     if donor_ms is not None and u in ref.donor_diff_set and w.w_donor > 0.0:
@@ -1338,22 +1498,127 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
             gu = snap.field.gamma_jobs[u] if u < len(snap.field.gamma_jobs) else 1.0
             d_donor = (gu * ref.inv_donor_denom) if now_diff else -(gu * ref.inv_donor_denom)
 
+    bill_delta = d_tou + d_demand
     new_tch = _aug_tch(
         ev.flow + d_flow,
-        ev.bill + d_tou + d_demand,
+        ev.bill + bill_delta,
         snap.context.weight,
         ref,
         snap.config.aug_tch_rho,
     )
     return (
-        (new_tch - snap.base_tch)
-        + w.w_peak * d_soft_peak
-        + w.w_tou * (d_tou * ref.inv_bill_scale)
-        + w.w_kv * (d_kv * ref.inv_span_f)
-        + w.w_floor * (d_floor_cny * ref.inv_bill_scale)
-        + w.w_donor * d_donor
-        + w.eta_gls * (d_gls_win + d_gls_mach + d_gls_kv)
+        new_tch - snap.base_tch,
+        d_flow,
+        d_tou,
+        d_demand,
+        d_soft_peak,
+        d_kv,
+        d_floor_cny,
+        d_donor,
+        d_gls_win + d_gls_mach + d_gls_kv,
+        queue_ext_sum,
+        own_wait_sum,
+        bill_delta,
     )
+
+
+def extract_move_delta_features(snap: _StepSnapshot, move: AtomicMove) -> tuple[float, ...]:
+    """Return the 16-dim dimensionless physical delta vector ``phi(x_t, move)``."""
+    (
+        d_tch,
+        d_flow,
+        d_tou,
+        d_demand,
+        d_soft_peak,
+        d_kv,
+        d_floor_cny,
+        d_donor,
+        d_gls,
+        queue_ext,
+        own_wait,
+        bill_delta,
+    ) = _compute_move_delta_parts(snap, move)
+    ref = snap.ref
+    lf, lb = snap.context.weight
+    kind = move.kind
+    return (
+        d_tch,
+        lf * d_flow * ref.inv_span_f,
+        lb * bill_delta * ref.inv_span_b,
+        d_soft_peak,
+        d_tou * ref.inv_bill_scale,
+        d_demand * ref.inv_bill_scale,
+        d_kv * ref.inv_span_f,
+        d_floor_cny * ref.inv_bill_scale,
+        d_donor,
+        d_gls,
+        queue_ext * ref.inv_span_f,
+        own_wait * ref.inv_span_f,
+        1.0 if kind == "M1_OS" else 0.0,
+        1.0 if kind == "M2_INTRA" else 0.0,
+        1.0 if kind == "M3_DONOR" else 0.0,
+        1.0 if kind == "M3_REGION" else 0.0,
+    )
+
+
+def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
+    """Fast O(1) first-order estimate of ``H_theta(move) - H_theta(current)``."""
+    (
+        d_tch,
+        d_flow,
+        d_tou,
+        d_demand,
+        d_soft_peak,
+        d_kv,
+        d_floor_cny,
+        d_donor,
+        d_gls,
+        queue_ext,
+        own_wait,
+        bill_delta,
+    ) = _compute_move_delta_parts(snap, move)
+    w = snap.field.weights
+    ref = snap.ref
+    d_tou_n = d_tou * ref.inv_bill_scale
+    d_kv_n = d_kv * ref.inv_span_f
+    d_fl_n = d_floor_cny * ref.inv_bill_scale
+    base = (
+        d_tch
+        + w.w_peak * d_soft_peak
+        + w.w_tou * d_tou_n
+        + w.w_kv * d_kv_n
+        + w.w_floor * d_fl_n
+        + w.w_donor * d_donor
+        + w.eta_gls * d_gls
+    )
+    sw = snap.field.screen_weights
+    if not sw:
+        return base
+    lf, lb = snap.context.weight
+    kind = move.kind
+    feats = (
+        d_tch,
+        lf * d_flow * ref.inv_span_f,
+        lb * bill_delta * ref.inv_span_b,
+        d_soft_peak,
+        d_tou_n,
+        d_demand * ref.inv_bill_scale,
+        d_kv_n,
+        d_fl_n,
+        d_donor,
+        d_gls,
+        queue_ext * ref.inv_span_f,
+        own_wait * ref.inv_span_f,
+        1.0 if kind == "M1_OS" else 0.0,
+        1.0 if kind == "M2_INTRA" else 0.0,
+        1.0 if kind == "M3_DONOR" else 0.0,
+        1.0 if kind == "M3_REGION" else 0.0,
+    )
+    resid = 0.0
+    for u_k, f_k in zip(sw, feats):
+        if f_k != 0.0 and u_k != 0.0:
+            resid += u_k * (f_k / (1.0 + (f_k if f_k >= 0.0 else -f_k)))
+    return base + resid
 
 
 def update_gls_penalties(snap: _StepSnapshot) -> tuple[str, int, int] | None:
@@ -1653,6 +1918,7 @@ __all__ = [
     "WINDOW_SECONDS",
     "estimate_move_delta",
     "exact_augmented_potential",
+    "extract_move_delta_features",
     "generate_atomic_moves",
     "materialize_move",
     "run_npgls_trajectory",

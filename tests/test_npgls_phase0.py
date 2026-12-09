@@ -7,6 +7,7 @@ from dataclasses import replace
 from pathlib import Path
 from random import Random
 
+import numpy as np
 import pytest
 
 from geo_llm_scheduler.archive.pareto import Archive
@@ -45,15 +46,35 @@ from geo_llm_scheduler.lsv2.npgls import (
     NPGLSConfig,
     _build_step_snapshot,
     _build_trajectory_ref,
+    _cmax_idle_tou_delta,
+    _queue_insert_stats,
+    _uncovered_fraction,
     estimate_move_delta,
     exact_augmented_potential,
+    extract_move_delta_features,
     generate_atomic_moves,
     materialize_move,
     run_npgls_trajectory,
     select_focus_jobs,
     update_gls_penalties,
 )
-from geo_llm_scheduler.lsv2.npgls_model import LearnedWeights, NPGLSModel, get_problem_cache
+from geo_llm_scheduler.lsv2.npgls_model import (
+    LearnedWeights,
+    NPGLSModel,
+    extract_context_vector,
+    get_problem_cache,
+)
+from geo_llm_scheduler.lsv2.npgls_train import (
+    PreferenceBatch,
+    TrajBOPOConfig,
+    build_preference_batch,
+    evaluate_offline_ranking,
+    learned_weights_to_params,
+    params_to_learned_weights,
+    score_moves_numpy,
+    train_traj_bopo,
+    traj_bopo_loss_and_grad,
+)
 from geo_llm_scheduler.scheduling.ssgs import decode
 from geo_llm_scheduler.utils.rng import RNGManager
 
@@ -556,4 +577,199 @@ def test_b_diff_wide_gap_donor_never_collapses():
         ctx = sel.select(problem, frame, front, by_obj, [c0, c1], Random(5))
         assert ctx.donor_candidate is not None
         assert len(ctx.donor_diff_jobs) > 0
+
+
+def test_residual_zero_weights_and_numpy_python_exact_equivalence():
+    """Verify zero residual weights match phys_only and NumPy forward matches Python to 1e-12."""
+    problem = _heavy_kv_region_problem()
+    g0 = Genotype((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 2, 3, 0, 1, 2, 3))
+    c0 = _eval_candidate(problem, g0)
+    front = [c0.evaluation.objectives]
+    frame = FrozenFrame.of(front)
+    ctx = donor_free_context(problem, frame, front, 0, c0)
+    cfg = NPGLSConfig(focus_jobs=4, os_shift_radius=2)
+
+    m_phys = NPGLSModel.default_physical(use_gls=True)
+    m_zero = NPGLSModel(mode="learned", learned=LearnedWeights.zeros(hidden=8), use_gls=True)
+    f_phys = m_phys.score_root(problem, ctx, progress=0.4)
+    f_zero = m_zero.score_root(problem, ctx, progress=0.4)
+    assert f_phys.weights == f_zero.weights
+    assert f_phys.alpha_windows == f_zero.alpha_windows
+    assert f_phys.gamma_jobs == f_zero.gamma_jobs
+
+    ref_p = _build_trajectory_ref(problem, c0, frame, ctx, f_phys)
+    snap_p = _build_step_snapshot(problem, c0, ctx, f_phys, GLSPenalties(), ref_p, cfg)
+    ref_z = _build_trajectory_ref(problem, c0, frame, ctx, f_zero)
+    snap_z = _build_step_snapshot(problem, c0, ctx, f_zero, GLSPenalties(), ref_z, cfg)
+    moves = generate_atomic_moves(snap_p, (0, 1, 2, 3), Random(3), materialize=False)
+    for mv in moves:
+        assert estimate_move_delta(snap_p, mv) == pytest.approx(
+            estimate_move_delta(snap_z, mv), abs=1e-12
+        )
+
+    # Non-zero random weights: NumPy vectorized forward MUST match Python inference to 1e-12
+    rng_np = np.random.default_rng(77)
+    theta_dim = 8 * 10 + 8 + 6 * 8 + 6 + 16 * 8 + 16
+    theta = rng_np.normal(0.0, 0.25, size=(theta_dim,))
+    lw = params_to_learned_weights(theta, hidden=8)
+    theta_rt, h_rt = learned_weights_to_params(lw)
+    assert h_rt == 8 and np.allclose(theta, theta_rt, atol=1e-12)
+
+    m_lrn = NPGLSModel(mode="learned", learned=lw, use_gls=True)
+    f_lrn = m_lrn.score_root(problem, ctx, progress=0.4)
+    ref_l = _build_trajectory_ref(problem, c0, frame, ctx, f_lrn)
+    snap_l = _build_step_snapshot(problem, c0, ctx, f_lrn, GLSPenalties(), ref_l, cfg)
+    z_vec = np.asarray(extract_context_vector(problem, ctx, progress=0.4), dtype=np.float64)
+    pw_vec = np.asarray(
+        [
+            f_phys.weights.w_peak,
+            f_phys.weights.w_tou,
+            f_phys.weights.w_kv,
+            f_phys.weights.w_floor,
+            f_phys.weights.w_donor,
+            f_phys.weights.eta_gls,
+        ],
+        dtype=np.float64,
+    )
+    phis = np.asarray([extract_move_delta_features(snap_p, mv) for mv in moves], dtype=np.float64)
+    np_scores = score_moves_numpy(
+        theta,
+        8,
+        np.repeat(z_vec[None, :], len(moves), axis=0),
+        np.repeat(pw_vec[None, :], len(moves), axis=0),
+        phis,
+    )
+    py_scores = np.asarray([estimate_move_delta(snap_l, mv) for mv in moves], dtype=np.float64)
+    assert np.max(np.abs(np_scores - py_scores)) < 1e-12
+
+
+def test_traj_bopo_analytical_gradient_and_convergence():
+    """Central finite-difference check (< 1e-6) and L-BFGS-B training convergence test."""
+    rng = np.random.default_rng(123)
+    cfg = TrajBOPOConfig(hidden=6, kappa=10.0, l2_reg=1e-3, max_iter=60, seed=123)
+    n_pairs = 18
+    batch = PreferenceBatch(
+        z_ctx=rng.uniform(0.0, 1.0, size=(n_pairs, 10)),
+        phys_w=rng.uniform(0.05, 0.9, size=(n_pairs, 6)),
+        phi_pos=rng.normal(-0.05, 0.2, size=(n_pairs, 16)),
+        phi_neg=rng.normal(0.05, 0.2, size=(n_pairs, 16)),
+        pair_weight=rng.uniform(1.0, 3.0, size=(n_pairs,)),
+    )
+    theta_dim = 6 * 10 + 6 + 6 * 6 + 6 + 16 * 6 + 16
+    theta = rng.normal(0.0, 0.2, size=(theta_dim,))
+    _, grad_an = traj_bopo_loss_and_grad(theta, batch, cfg)
+
+    eps = 1e-6
+    max_err = 0.0
+    for idx in range(theta_dim):
+        t_plus = theta.copy()
+        t_minus = theta.copy()
+        t_plus[idx] += eps
+        t_minus[idx] -= eps
+        l_plus, _ = traj_bopo_loss_and_grad(t_plus, batch, cfg)
+        l_minus, _ = traj_bopo_loss_and_grad(t_minus, batch, cfg)
+        fd = (l_plus - l_minus) / (2.0 * eps)
+        err = abs(grad_an[idx] - fd)
+        if err > max_err:
+            max_err = err
+    assert max_err < 1e-6
+
+    # Synthetic separable state ranking convergence
+    states = []
+    for _ in range(25):
+        z = rng.uniform(0.0, 1.0, size=(10,)).tolist()
+        pw = [0.4, 0.2, 0.3, 0.1, 0.05, 0.08]
+        moves = []
+        for _ in range(6):
+            phi = rng.normal(0.0, 0.3, size=(16,))
+            # True value strongly driven by hidden nonlinear feature interaction (pure physical channels)
+            val = float(-0.8 * phi[10] - 0.6 * phi[3] + 0.5 * z[0] * phi[11])
+            moves.append({"phi": phi.tolist(), "value": val})
+        states.append({"z_ctx": z, "phys_w": pw, "moves": moves})
+
+    tr_batch = build_preference_batch(states)
+    lw, info = train_traj_bopo(tr_batch, cfg)
+    assert info["final_loss"] < info["initial_loss"]
+    m_phys = evaluate_offline_ranking(states, None)
+    m_lrn = evaluate_offline_ranking(states, lw)
+    assert m_lrn["pairwise_acc"] > m_phys["pairwise_acc"]
+    assert m_lrn["top2_capture"] >= m_phys["top2_capture"]
+
+
+def test_physics_proxy_coexecutable_floor_os_priority_and_cmax_idle():
+    """Guard against boolean floor zeroing, OS-priority inversion, Cmax idle omission, and 1e25 HV spikes."""
+    # 1. Uncovered busy-floor fraction: 1s overlap on 100s op leaves 0.99 uncovered (never 0.0)
+    mach_ops_1s = ((10.0, 11.0, 2),)
+    pmax_1s = (11.0,)
+    assert _uncovered_fraction(mach_ops_1s, pmax_1s, 0.0, 100.0, exclude_op=0) == pytest.approx(
+        0.99, abs=1e-9
+    )
+
+    # Resource-conflicting op covering [0, 100] cannot co-execute -> uncovered must remain 1.0
+    full_conflict = ((0.0, 100.0, 2),)
+    pmax_full = (100.0,)
+    conflict_prob = ProblemInstance(
+        jobs=(
+            Job("j0", 0.0, Profile(100.0, 0.8, 4.0), Profile(100.0, 0.8, 4.0), kv_delay=0.0),
+            Job("j1", 0.0, Profile(100.0, 0.8, 4.0), Profile(100.0, 0.8, 4.0), kv_delay=0.0),
+        ),
+        regions=(Region("r0", (Tariff(0.0, 10000.0, 1.0),), demand_rate=1.0),),
+        instances=(
+            ServingInstance("r0_m0", 0, 16.0, idle_kw=0.2, active_kw=1.0, phases=(0, 1)),
+        ),
+        power_model=PowerModel(beta=1.0, kappa_prefill=1.0, kappa_decode=1.0),
+    )
+    cpc = get_problem_cache(conflict_prob)
+    assert _uncovered_fraction(
+        full_conflict, pmax_full, 0.0, 100.0, exclude_op=0, pc=cpc, machine=0, check_op=0
+    ) == pytest.approx(1.0, abs=1e-9)
+
+    # 2. OS-priority-aware queue insertion: higher OS priority is not delayed, lower OS priority waits
+    waits_z = (0.0, 0.0, 0.0, 0.0)
+    w_hi, pushed_hi = _queue_insert_stats(
+        full_conflict,
+        pmax_full,
+        est=0.0,
+        dur=50.0,
+        exclude_op=0,
+        pc=cpc,
+        machine=0,
+        check_op=0,
+        waits=waits_z,
+        op_pos=(0, 1, 2, 3),  # op 0 has higher OS priority than op 2
+    )
+    assert w_hi == pytest.approx(0.0, abs=1e-9)
+    assert pushed_hi == 1
+
+    w_lo, pushed_lo = _queue_insert_stats(
+        full_conflict,
+        pmax_full,
+        est=0.0,
+        dur=50.0,
+        exclude_op=0,
+        pc=cpc,
+        machine=0,
+        check_op=0,
+        waits=waits_z,
+        op_pos=(3, 4, 0, 1),  # op 2 has higher OS priority than op 0
+    )
+    assert w_lo == pytest.approx(100.0, abs=1e-9)
+    assert pushed_lo == 0
+
+    # 3. Cmax idle TOU delta: +3600s on 0.2 kW idle at 1.0 CNY/kWh = +0.20 CNY
+    assert _cmax_idle_tou_delta(cpc, 100.0, 3700.0) == pytest.approx(0.2, abs=1e-9)
+
+    # 4. Degenerate FrozenFrame HV spike (> max_hv_guard) is filtered out by build_preference_batch
+    bad_state = {
+        "z_ctx": [0.5] * 10,
+        "phys_w": [0.2] * 6,
+        "moves": [
+            {"phi": [0.0] * 16, "value": 1e25, "hv_gain": 1e25},
+            {"phi": [0.1] * 16, "value": -0.01, "hv_gain": 0.0},
+        ],
+    }
+    filtered = build_preference_batch([bad_state])
+    assert len(filtered.pair_weight) == 0
+
+
 
