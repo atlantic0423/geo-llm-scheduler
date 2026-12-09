@@ -48,11 +48,12 @@ from geo_llm_scheduler.lsv2.npgls import (
     estimate_move_delta,
     exact_augmented_potential,
     generate_atomic_moves,
+    materialize_move,
     run_npgls_trajectory,
     select_focus_jobs,
     update_gls_penalties,
 )
-from geo_llm_scheduler.lsv2.npgls_model import LearnedWeights, NPGLSModel
+from geo_llm_scheduler.lsv2.npgls_model import LearnedWeights, NPGLSModel, get_problem_cache
 from geo_llm_scheduler.scheduling.ssgs import decode
 from geo_llm_scheduler.utils.rng import RNGManager
 
@@ -230,8 +231,9 @@ def test_m2_intra_unbiased_completeness_and_m1_precedence():
 
     # Every generated move must pass strict validate_genotype and preserve Counter(os)
     for mv in moves:
-        validate_genotype(problem, mv.genotype)
-        assert Counter(mv.genotype.os) == Counter({u: 2 for u in range(len(problem.jobs))})
+        g_mv = materialize_move(c0.genotype, mv)
+        validate_genotype(problem, g_mv)
+        assert Counter(g_mv.os) == Counter({u: 2 for u in range(len(problem.jobs))})
 
     # M2_INTRA must cover EVERY eligible same-region server for both P and D of every focused job
     m2_pairs = {
@@ -374,7 +376,7 @@ def test_contract_28_zero_illegal_atomic_moves():
         moves = generate_atomic_moves(snap, focus, Random(idx))
         total_moves += len(moves)
         for mv in moves:
-            validate_genotype(problem, mv.genotype)
+            validate_genotype(problem, materialize_move(ctx.seed_candidate.genotype, mv))
         try:
             res = run_npgls_trajectory(
                 problem, ctx.seed_candidate, frame, ctx, model, gateway, Random(idx), cfg
@@ -501,3 +503,57 @@ def test_moead_seam_modes_determinism_and_i05_bucket_isolation():
     assert search_iso._b_diff_selector.i05_rate(
         search_iso.frame.weight_for(c_i05_ref.evaluation.objectives)[0]
     ) > 0.0
+
+
+def test_lazy_materialization_and_problem_cache_equivalence():
+    """Verify ProblemCache and lazy Genotype materialization are bit-identical to eager path."""
+    problem = _heavy_kv_region_problem()
+    pc = get_problem_cache(problem)
+    for o in range(problem.operation_count):
+        for m in range(len(problem.instances)):
+            assert pc.load_kw(o, m) == pytest.approx(problem.load_kw(o, m), abs=0.0)
+    for r, reg in enumerate(problem.regions):
+        for t in (0.0, 100.0, 1800.0, 3599.0, 4000.0):
+            expected = reg.tariffs[-1].price
+            for seg in reg.tariffs:
+                if seg.start <= t < seg.end:
+                    expected = seg.price
+                    break
+            assert pc.tariff_at(r, t) == expected
+
+    g0 = Genotype((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 2, 3, 0, 1, 2, 3))
+    c0 = _eval_candidate(problem, g0)
+    front = [c0.evaluation.objectives]
+    frame = FrozenFrame.of(front)
+    ctx = donor_free_context(problem, frame, front, 0, c0)
+    field = NPGLSModel.default_physical().score_root(problem, ctx)
+    cfg = NPGLSConfig(focus_jobs=4, os_shift_radius=2)
+    ref = _build_trajectory_ref(problem, c0, frame, ctx, field)
+    snap = _build_step_snapshot(problem, c0, ctx, field, GLSPenalties(), ref, cfg)
+    focus = select_focus_jobs(snap, cfg.focus_jobs)
+
+    eager = generate_atomic_moves(snap, focus, Random(21), materialize=True)
+    lazy = generate_atomic_moves(snap, focus, Random(21), materialize=False)
+    assert len(eager) == len(lazy) > 0
+    for mv_e, mv_l in zip(eager, lazy):
+        assert mv_l.genotype is None
+        assert mv_e.genotype == materialize_move(c0.genotype, mv_l)
+        assert estimate_move_delta(snap, mv_e) == estimate_move_delta(snap, mv_l)
+
+
+def test_b_diff_wide_gap_donor_never_collapses():
+    """Smooth cliff kernel + gap-facing bridge must always return a structural donor across gaps."""
+    problem = _heavy_kv_region_problem()
+    g0 = Genotype((0, 0, 1, 1, 2, 2, 0, 0), (0, 0, 1, 1, 2, 2, 3, 3))
+    g1 = Genotype((3, 3, 4, 4, 3, 3, 4, 4), (0, 0, 1, 1, 2, 2, 3, 3))
+    c0 = _eval_candidate(problem, g0)
+    c1 = _eval_candidate(problem, g1)
+    by_obj = {c0.evaluation.objectives: c0, c1.evaluation.objectives: c1}
+    front = nondominated(list(by_obj))
+    if len(front) == 2:
+        frame = FrozenFrame.of(front)
+        sel = BDiffSelector(BDiffConfig(tau0=0.05))
+        ctx = sel.select(problem, frame, front, by_obj, [c0, c1], Random(5))
+        assert ctx.donor_candidate is not None
+        assert len(ctx.donor_diff_jobs) > 0
+

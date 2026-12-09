@@ -1,14 +1,13 @@
 """MOEA/D neighborhood structural-objective dissonance selector (MOEAD-B-DIFF).
 
 Selects local-search starting points from the non-dominated Archive front by
-comparing adjacent MOEA/D weight neighbors across both decision structure
-(Prefill/Decode machine-assignment Hamming distance) and normalized objectives,
-while accounting for 900-second tie-peak saturation and recent I05 cone yield.
+anchoring on frontier hypervolume gap scores and boosting seeds with either
+high structural-cliff donor leverage or high 900-second tie-peak lock (with
+cone-level backoff where I05 is already productive).
 
-Instead of returning only an integer index, this module returns a structured
-``LSContext`` tuple carrying the seed, its ray weight, the best heterogeneous
-MOEA/D neighbor donor, the job-level assignment disagreement set, and a
-diagnostic regime tag for downstream local search.
+Returns a structured ``LSContext`` tuple carrying the seed, its ray weight,
+the best gap-spanning / structural-cliff MOEA/D neighbor donor, the job-level
+assignment disagreement set, and a diagnostic regime tag.
 """
 
 from __future__ import annotations
@@ -28,7 +27,7 @@ Point = tuple[float, float]
 AssignSig = tuple[tuple[int, int], ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class LSContext:
     """Structured selection context passed from MOEAD-B-DIFF to local search."""
 
@@ -48,16 +47,17 @@ class LSContext:
 class BDiffConfig:
     """Explicit hyperparameters of the MOEAD-B-DIFF selector."""
 
-    neighborhood_size: int = 8
-    pool_size: int = 24
-    tau0: float = 0.08
+    neighborhood_size: int = 6
+    pool_size: int = 12
+    tau0: float = 0.20
     tie_ratio: float = 0.98
     kv_tail_threshold: float = 0.08
     i05_bins: int = 10
     i05_decay: float = 0.96
-    mix_cliff: float = 0.45
-    mix_lock: float = 0.35
-    mix_gap: float = 0.20
+    gap_floor: float = 0.08
+    cliff_boost: float = 0.65
+    lock_boost: float = 0.45
+    gap_bridge_bonus: float = 1.35
     eps: float = 1e-4
     cache_limit: int = 4096
     shuffle_donor: bool = False
@@ -71,10 +71,10 @@ class BDiffConfig:
             raise ValueError("tau0 and eps must be positive")
         if self.i05_bins < 2 or not 0.0 < self.i05_decay < 1.0:
             raise ValueError("Invalid I05 cone backoff parameters")
-        if self.mix_cliff < 0 or self.mix_lock < 0 or self.mix_gap < 0:
-            raise ValueError("Mixture weights must be non-negative")
-        if self.mix_cliff + self.mix_lock + self.mix_gap <= 0:
-            raise ValueError("At least one mixture weight must be positive")
+        if not 0.0 <= self.gap_floor <= 1.0:
+            raise ValueError("gap_floor must lie in [0, 1]")
+        if self.cliff_boost < 0.0 or self.lock_boost < 0.0 or self.gap_bridge_bonus < 1.0:
+            raise ValueError("Invalid boost parameters")
 
 
 def assignment_signature(genotype: Genotype) -> AssignSig:
@@ -123,7 +123,9 @@ def tie_saturation(windows: tuple[tuple[float, ...], ...], ratio: float = 0.98) 
 
 def tchebycheff_norm(norm_point: Point, weight: tuple[float, float]) -> float:
     """Normalized Tchebycheff scalarization value for a two-objective point."""
-    return max(weight[0] * norm_point[0], weight[1] * norm_point[1])
+    a = weight[0] * norm_point[0]
+    b = weight[1] * norm_point[1]
+    return a if a >= b else b
 
 
 def kv_delay_share(problem: ProblemInstance, candidate: Candidate) -> float:
@@ -134,8 +136,9 @@ def kv_delay_share(problem: ProblemInstance, candidate: Candidate) -> float:
     ms = candidate.genotype.ms
     kv_total = 0.0
     for j, job in enumerate(problem.jobs):
-        if job.kv_delay > 0.0 and ms[2 * j] != ms[2 * j + 1]:
-            kv_total += job.kv_delay
+        kv = job.kv_delay
+        if kv > 0.0 and ms[2 * j] != ms[2 * j + 1]:
+            kv_total += kv
     return kv_total / flow
 
 
@@ -174,8 +177,8 @@ class BDiffSelector:
 
     def __init__(self, config: BDiffConfig | None = None) -> None:
         self.config = config or BDiffConfig()
-        self._sig_cache: OrderedDict[Genotype, AssignSig] = OrderedDict()
         self._tie_cache: OrderedDict[tuple[tuple[float, ...], ...], float] = OrderedDict()
+        self._kv_cache: OrderedDict[tuple[int, tuple[int, ...], float], float] = OrderedDict()
         bins = self.config.i05_bins
         self._i05_hits = [0.0] * bins
         self._i05_calls = [0.0] * bins
@@ -204,18 +207,6 @@ class BDiffSelector:
             return 0.0
         return min(1.0, max(0.0, self._i05_hits[b] / calls))
 
-    def _signature(self, candidate: Candidate) -> AssignSig:
-        key = candidate.genotype
-        sig = self._sig_cache.get(key)
-        if sig is not None:
-            self._sig_cache.move_to_end(key)
-            return sig
-        sig = assignment_signature(key)
-        self._sig_cache[key] = sig
-        if len(self._sig_cache) > self.config.cache_limit:
-            self._sig_cache.popitem(last=False)
-        return sig
-
     def _tie_sat(self, candidate: Candidate) -> float:
         key = candidate.evaluation.windows
         val = self._tie_cache.get(key)
@@ -228,21 +219,40 @@ class BDiffSelector:
             self._tie_cache.popitem(last=False)
         return val
 
+    def _kv_share(self, problem: ProblemInstance, candidate: Candidate) -> float:
+        key = (id(problem), candidate.genotype.ms, candidate.evaluation.flow)
+        val = self._kv_cache.get(key)
+        if val is not None:
+            self._kv_cache.move_to_end(key)
+            return val
+        val = kv_delay_share(problem, candidate)
+        self._kv_cache[key] = val
+        if len(self._kv_cache) > self.config.cache_limit:
+            self._kv_cache.popitem(last=False)
+        return val
+
     def _candidate_pool(self, front_len: int, gaps: list[float], rng: Random) -> list[int]:
-        """Select up to ``pool_size`` stratified + high-gap front indices."""
+        """Select up to ``pool_size`` top-gap + stratified front indices."""
         limit = self.config.pool_size
         if front_len <= limit:
             return list(range(front_len))
         chosen: set[int] = {0, front_len - 1}
-        # Stratified anchors across the ordered front
-        n_strat = max(2, limit // 2)
-        step = (front_len - 1) / (n_strat - 1)
+        # Reserve half the pool for top frontier gaps so HV holes are never missed.
+        n_gap = max(2, limit // 2)
+        ranked = sorted(range(front_len), key=lambda idx: gaps[idx], reverse=True)
+        for idx in ranked:
+            if len(chosen) >= n_gap + 2:
+                break
+            chosen.add(idx)
+        # Fill remaining slots with stratified coverage across the front.
+        n_strat = max(2, limit - len(chosen) + 2)
+        step = (front_len - 1) / max(n_strat - 1, 1)
         for k in range(n_strat):
+            if len(chosen) >= limit:
+                break
             base = int(round(k * step))
             jitter = rng.randint(-1, 1) if 0 < base < front_len - 1 else 0
             chosen.add(min(front_len - 1, max(0, base + jitter)))
-        # Fill remaining slots with top gap indices
-        ranked = sorted(range(front_len), key=lambda idx: gaps[idx], reverse=True)
         for idx in ranked:
             if len(chosen) >= limit:
                 break
@@ -262,7 +272,7 @@ class BDiffSelector:
         discount: float = 0.5,
         end_bonus: float = 1.0,
     ) -> LSContext:
-        """Choose a seed and paired MOEA/D neighbor donor using structural dissonance."""
+        """Choose a gap-anchored seed and gap-spanning / structural-cliff MOEA/D donor."""
         if not front:
             raise ValueError("Empty front")
         n_front = len(front)
@@ -287,69 +297,95 @@ class BDiffSelector:
         half_nb = max(1, self.config.neighborhood_size // 2)
         cfg = self.config
 
-        # Pre-index feasible population members sorted by ray weight for O(log P) lookup
-        pop_entries: list[tuple[float, Candidate, Point]] = []
-        for member in population:
-            if member.evaluation.feasible:
-                mp = member.evaluation.objectives
-                mw = frame.weight_for(mp)[0]
-                pop_entries.append((mw, member, frame.normalize(mp)))
-        pop_entries.sort(key=lambda item: item[0])
-        pop_weights = [item[0] for item in pop_entries]
+        # Precompute box areas between consecutive front points to identify gap-facing neighbors.
+        boxes = [
+            (front_norm[k + 1][0] - front_norm[k][0]) * (front_norm[k][1] - front_norm[k + 1][1])
+            for k in range(n_front - 1)
+        ]
+
+        # Precompute weights only for touched front indices (pool + their neighborhoods).
+        touched: set[int] = set()
+        for idx in pool:
+            lo = max(0, idx - half_nb)
+            hi = min(n_front, idx + half_nb + 1)
+            for j in range(lo, hi):
+                touched.add(j)
+        weights_by_idx: dict[int, tuple[float, float]] = {}
+        cands_by_idx: dict[int, Candidate] = {}
+        for j in touched:
+            pj = front[j]
+            zf, zb = front_norm[j]
+            zf_c = zf if zf > 1e-6 else 1e-6
+            zb_c = zb if zb > 1e-6 else 1e-6
+            inv = 1.0 / (zf_c + zb_c)
+            weights_by_idx[j] = (zb_c * inv, zf_c * inv)
+            cands_by_idx[j] = by_objective[pj]
+
+        # Only scan population for extra donors when the Archive front itself is tiny.
+        pop_entries: list[tuple[float, Candidate, Point, tuple[float, float]]] = []
+        pop_weights: list[float] = []
+        if n_front < 6 and population:
+            for member in population:
+                if member.evaluation.feasible:
+                    mp = member.evaluation.objectives
+                    mn = frame.normalize(mp)
+                    zf_c = mn[0] if mn[0] > 1e-6 else 1e-6
+                    zb_c = mn[1] if mn[1] > 1e-6 else 1e-6
+                    inv = 1.0 / (zf_c + zb_c)
+                    mw = (zb_c * inv, zf_c * inv)
+                    pop_entries.append((mw[0], member, mn, mw))
+            pop_entries.sort(key=lambda item: item[0])
+            pop_weights = [item[0] for item in pop_entries]
         n_pop = len(pop_entries)
 
         cliff_scores: list[float] = []
         lock_scores: list[float] = []
         gap_vals: list[float] = []
+        decays: list[float] = []
         best_donors: list[Candidate | None] = []
         tie_vals: list[float] = []
         weights_list: list[tuple[float, float]] = []
+        inv_tau0 = 1.0 / cfg.tau0
 
         for idx in pool:
             pt = front[idx]
-            cand_i = by_objective[pt]
+            cand_i = cands_by_idx[idx]
             ms_i = cand_i.genotype.ms
             norm_i = front_norm[idx]
-            lam_i = frame.weight_for(pt)
+            lam_i = weights_by_idx[idx]
             sat_i = self._tie_sat(cand_i)
             g_ii = tchebycheff_norm(norm_i, lam_i)
 
-            # Weight-adjacent front neighbors B(i)
+            # Identify the front neighbor bounding this seed's largest empty HV box.
+            if idx == 0:
+                gap_nb = 1
+            elif idx == n_front - 1:
+                gap_nb = n_front - 2
+            else:
+                gap_nb = (idx + 1) if boxes[idx] >= boxes[idx - 1] else (idx - 1)
+
             lo = max(0, idx - half_nb)
             hi = min(n_front, idx + half_nb + 1)
-            neighbors_i: list[tuple[Candidate, Point, tuple[float, float]]] = []
-            for j in range(lo, hi):
-                if j == idx:
-                    continue
-                pj = front[j]
-                neighbors_i.append((by_objective[pj], front_norm[j], frame.weight_for(pj)))
 
-            # Include up to 2 nearest feasible population members via O(log P) bisect
-            if n_pop:
-                w0 = lam_i[0]
-                pos = bisect_left(pop_weights, w0)
-                cand_idxs = [k for k in (pos - 1, pos, pos + 1, pos - 2) if 0 <= k < n_pop]
-                cand_idxs.sort(key=lambda k: abs(pop_weights[k] - w0))
-                added_pop = 0
-                for k in cand_idxs:
-                    _, pm, pnorm = pop_entries[k]
-                    if pm.genotype != cand_i.genotype:
-                        neighbors_i.append((pm, pnorm, frame.weight_for(pm.evaluation.objectives)))
-                        added_pop += 1
-                        if added_pop >= 2:
-                            break
-
-            best_cliff = 0.0
+            best_cliff = -1.0
             best_donor: Candidate | None = None
             min_dms = 2.0
             min_dms_obj_jump = 0.0
 
-            for cand_j, norm_j, lam_j in neighbors_i:
+            for j in range(lo, hi):
+                if j == idx:
+                    continue
+                cand_j = cands_by_idx[j]
+                norm_j = front_norm[j]
+                lam_j = weights_by_idx[j]
                 dms = _ms_hamming(ms_i, cand_j.genotype.ms, n_jobs)
                 w_dist = abs(lam_i[0] - lam_j[0]) + abs(lam_i[1] - lam_j[1])
                 g_ji = tchebycheff_norm(norm_j, lam_i)
-                margin = max(0.0, cfg.tau0 - (g_ji - g_ii))
-                cliff = (margin / (1.0 + w_dist)) * math.log1p(n_jobs * dms)
+                excess = g_ji - g_ii
+                comp = 1.0 / (1.0 + (excess * inv_tau0 if excess > 0.0 else 0.0))
+                cliff = (comp / (1.0 + w_dist)) * math.log1p(n_jobs * dms)
+                if j == gap_nb and dms > 0.0:
+                    cliff *= cfg.gap_bridge_bonus
                 if cliff > best_cliff:
                     best_cliff = cliff
                     best_donor = cand_j
@@ -361,14 +397,40 @@ class BDiffSelector:
                     min_dms = dms
                     min_dms_obj_jump = obj_jump
 
+            if n_pop:
+                w0 = lam_i[0]
+                pos = bisect_left(pop_weights, w0)
+                cand_idxs = [k for k in (pos - 1, pos, pos + 1) if 0 <= k < n_pop]
+                cand_idxs.sort(key=lambda k: abs(pop_weights[k] - w0))
+                added_pop = 0
+                for k in cand_idxs:
+                    _, pm, pnorm, plam = pop_entries[k]
+                    if pm.genotype == cand_i.genotype:
+                        continue
+                    dms = _ms_hamming(ms_i, pm.genotype.ms, n_jobs)
+                    w_dist = abs(lam_i[0] - plam[0]) + abs(lam_i[1] - plam[1])
+                    g_ji = tchebycheff_norm(pnorm, lam_i)
+                    excess = g_ji - g_ii
+                    comp = 1.0 / (1.0 + (excess * inv_tau0 if excess > 0.0 else 0.0))
+                    cliff = (comp / (1.0 + w_dist)) * math.log1p(n_jobs * dms)
+                    if cliff > best_cliff:
+                        best_cliff = cliff
+                        best_donor = pm
+                    added_pop += 1
+                    if added_pop >= 2:
+                        break
+
+            if best_cliff < 0.0:
+                best_cliff = 0.0
             backoff = 1.0 - self.i05_rate(lam_i[0])
             lock = (min_dms_obj_jump / (cfg.eps + min_dms)) * (1.0 + sat_i) * backoff
 
             fail_count = failures.get(pt, 0) if failures is not None else 0
             decay = discount**fail_count
-            cliff_scores.append(best_cliff * decay)
-            lock_scores.append(lock * decay)
-            gap_vals.append(gaps[idx] * decay)
+            cliff_scores.append(best_cliff)
+            lock_scores.append(lock)
+            gap_vals.append(gaps[idx])
+            decays.append(decay)
             best_donors.append(best_donor)
             tie_vals.append(sat_i)
             weights_list.append(lam_i)
@@ -376,18 +438,20 @@ class BDiffSelector:
         max_c = max(cliff_scores, default=0.0) or 1.0
         max_l = max(lock_scores, default=0.0) or 1.0
         max_g = max(gap_vals, default=0.0) or 1.0
+        g_floor = cfg.gap_floor
+        g_span = 1.0 - g_floor
         combined = [
-            cfg.mix_cliff * (c / max_c)
-            + cfg.mix_lock * (lk / max_l)
-            + cfg.mix_gap * (g / max_g)
+            (g_floor + g_span * (g / max_g))
+            * (1.0 + cfg.cliff_boost * (c / max_c) + cfg.lock_boost * (lk / max_l))
+            * dec
             + 1e-12
-            for c, lk, g in zip(cliff_scores, lock_scores, gap_vals)
+            for c, lk, g, dec in zip(cliff_scores, lock_scores, gap_vals, decays)
         ]
 
         pick_pos = rng.choices(range(len(pool)), weights=combined)[0]
         seed_idx = pool[pick_pos]
         seed_pt = front[seed_idx]
-        seed_cand = by_objective[seed_pt]
+        seed_cand = cands_by_idx[seed_idx]
         lam_star = weights_list[pick_pos]
         cliff_star = cliff_scores[pick_pos]
         lock_star = lock_scores[pick_pos]
@@ -396,16 +460,18 @@ class BDiffSelector:
 
         if cfg.shuffle_donor and len(pool) > 1:
             others = [pool[k] for k in range(len(pool)) if k != pick_pos]
-            donor = by_objective[front[rng.choice(others)]]
+            donor = cands_by_idx[rng.choice(others)]
             self._inc("shuffled_donor")
 
         diff_jobs: tuple[int, ...] = ()
         if donor is not None:
-            sig_seed = self._signature(seed_cand)
-            sig_don = self._signature(donor)
-            diff_jobs = tuple(u for u in range(n_jobs) if sig_seed[u] != sig_don[u])
+            ms_s = seed_cand.genotype.ms
+            ms_d = donor.genotype.ms
+            diff_jobs = tuple(
+                u for u in range(n_jobs) if ms_s[2 * u] != ms_d[2 * u] or ms_s[2 * u + 1] != ms_d[2 * u + 1]
+            )
 
-        kv_share = kv_delay_share(problem, seed_cand)
+        kv_share = self._kv_share(problem, seed_cand)
         if kv_share >= cfg.kv_tail_threshold:
             regime = "KV_TAIL"
         elif cliff_star >= lock_star and diff_jobs:

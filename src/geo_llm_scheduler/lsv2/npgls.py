@@ -17,11 +17,18 @@ move generation: all move ranking is governed solely by the augmented potential
 field ``H_theta`` and online Guided Local Search (GLS) feature penalties, while
 every accepted trajectory transition and Archive entrant is verified through
 ``EvaluationGateway.evaluate`` (SSGS + exact evaluator ground truth).
+
+Performance design (semantics-preserving pure Python):
+- Flattened read-only ``ProblemCache`` avoids repeated ``profile/eligible/tariff`` calls.
+- Lazy ``Genotype`` materialization avoids copying 2*N-element tuples for rejected
+  screened candidates: only the Top-B evaluated winners are materialized.
+- Monotone ``prefix_max_end`` arrays enable O(log |O_m|) binary-search queue lookup.
 """
 
 from __future__ import annotations
 
 import time
+from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from random import Random
@@ -34,11 +41,17 @@ from geo_llm_scheduler.engine.evaluation import (
 )
 from geo_llm_scheduler.lsv2.b_diff_selector import LSContext
 from geo_llm_scheduler.lsv2.frontier import FrozenFrame
-from geo_llm_scheduler.lsv2.npgls_model import NPGLSModel, PotentialField
+from geo_llm_scheduler.lsv2.npgls_model import (
+    NPGLSModel,
+    PotentialField,
+    ProblemCache,
+    get_problem_cache,
+)
 
 WINDOW_SECONDS = 900.0
+INV_WINDOW_SECONDS = 1.0 / WINDOW_SECONDS
+INV_3600 = 1.0 / 3600.0
 MOVE_KINDS = ("M1_OS", "M2_INTRA", "M3_DONOR", "M3_REGION")
-GLSFeature = tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -69,18 +82,35 @@ class NPGLSConfig:
             raise ValueError("gls_peak_threshold must lie in [0, 1]")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AtomicMove:
-    """One minimal legal atomic edit to ``Genotype(ms, os)``."""
+    """One minimal legal atomic edit descriptor for ``Genotype(ms, os)``."""
 
     kind: str
     job: int
-    genotype: Genotype
+    genotype: Genotype | None = None
     ms_changes: tuple[tuple[int, int, int], ...] = ()
-    os_shift: tuple[int, int, int] | None = None  # (op, target_op, direction: -1 earlier / +1 later)
+    # (op, target_op, direction: -1 earlier / +1 later, pos_in_os, tgt_pos_in_os)
+    os_shift: tuple[int, int, int, int, int] | None = None
 
 
-@dataclass
+def materialize_move(base: Genotype, move: AtomicMove) -> Genotype:
+    """Materialize a concrete ``Genotype(ms, os)`` from an ``AtomicMove`` descriptor."""
+    if move.genotype is not None:
+        return move.genotype
+    if move.os_shift is not None:
+        _, _, _, pos, tgt_pos = move.os_shift
+        buf = list(base.os)
+        job_val = buf.pop(pos)
+        buf.insert(tgt_pos, job_val)
+        return Genotype(base.ms, tuple(buf))
+    ms_buf = list(base.ms)
+    for op, _, new_m in move.ms_changes:
+        ms_buf[op] = new_m
+    return Genotype(tuple(ms_buf), base.os)
+
+
+@dataclass(slots=True)
 class GLSPenalties:
     """Trajectory-local online Guided Local Search penalty state."""
 
@@ -97,7 +127,7 @@ class GLSPenalties:
         return new_val
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class NPGLSStepTelemetry:
     """Per-step execution record for diagnostics and Phase 0/1 analysis."""
 
@@ -139,29 +169,32 @@ class NPGLSTrajectoryResult:
     step_logs: tuple[NPGLSStepTelemetry, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _TrajectoryRef:
     """Fixed root-level reference scales so SoftPeak stays strictly monotone."""
 
+    pc: ProblemCache
     ideal_f: float
     ideal_b: float
+    inv_span_f: float
+    inv_span_b: float
     span_f: float
     span_b: float
-    bill_scale: float
+    inv_bill_scale: float
     ref_peaks: tuple[float, ...]
+    inv_ref_peaks: tuple[float, ...]
     dem_weights: tuple[float, ...]
-    mean_tariffs: tuple[float, ...]
     donor_ms: tuple[int, ...] | None
     donor_diff_set: frozenset[int]
-    donor_denom: float
-    eligible_cache: dict[tuple[int, int], tuple[int, ...]]
+    inv_donor_denom: float
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _StepSnapshot:
     """O(|O|) per-step index shared by focus selection and O(1) move screening."""
 
     problem: ProblemInstance
+    pc: ProblemCache
     candidate: Candidate
     context: LSContext
     field: PotentialField
@@ -172,6 +205,7 @@ class _StepSnapshot:
     ends: tuple[float, ...]
     waits: tuple[float, ...]
     mach_ops: tuple[tuple[tuple[float, float, int], ...], ...]
+    mach_prefix_max_end: tuple[tuple[float, ...], ...]
     mach_wait: tuple[float, ...]
     mach_busy_sec: tuple[float, ...]
     op_downstream_queued: tuple[int, ...]
@@ -181,30 +215,6 @@ class _StepSnapshot:
     base_tch: float
 
 
-def _mean_tariff(problem: ProblemInstance, region: int) -> float:
-    tariffs = problem.regions[region].tariffs
-    if not tariffs:
-        return 0.0
-    total_dur = 0.0
-    weighted = 0.0
-    for seg in tariffs:
-        d = seg.end - seg.start
-        if d > 0.0:
-            total_dur += d
-            weighted += d * seg.price
-    return (weighted / total_dur) if total_dur > 0.0 else tariffs[0].price
-
-
-def _tariff_at(problem: ProblemInstance, region: int, t: float) -> float:
-    tariffs = problem.regions[region].tariffs
-    if not tariffs:
-        return 0.0
-    for seg in tariffs:
-        if seg.start <= t < seg.end:
-            return seg.price
-    return tariffs[-1].price
-
-
 def _build_trajectory_ref(
     problem: ProblemInstance,
     root: Candidate,
@@ -212,6 +222,7 @@ def _build_trajectory_ref(
     context: LSContext,
     field: PotentialField,
 ) -> _TrajectoryRef:
+    pc = get_problem_cache(problem)
     span_f = frame.nadir[0] - frame.ideal[0]
     span_b = frame.nadir[1] - frame.ideal[1]
     if span_f <= 1e-9 * max(1.0, abs(root.evaluation.flow)):
@@ -222,78 +233,86 @@ def _build_trajectory_ref(
 
     windows = root.evaluation.windows
     ref_peaks = tuple(
-        max(windows[r], default=0.0) if r < len(windows) else 0.0
-        for r in range(len(problem.regions))
+        max(windows[r], default=0.0) if r < len(windows) else 0.0 for r in range(pc.n_regions)
     )
-    total_dem = sum(
-        problem.regions[r].demand_rate * ref_peaks[r] for r in range(len(problem.regions))
-    )
+    inv_ref_peaks = tuple((1.0 / rp) if rp > 1e-12 else 0.0 for rp in ref_peaks)
+    total_dem = sum(pc.reg_dem_rate[r] * ref_peaks[r] for r in range(pc.n_regions))
     dem_norm_base = max(total_dem, span_b, 1.0)
     dem_weights = tuple(
-        (problem.regions[r].demand_rate * ref_peaks[r]) / dem_norm_base
-        for r in range(len(problem.regions))
+        (pc.reg_dem_rate[r] * ref_peaks[r]) / dem_norm_base for r in range(pc.n_regions)
     )
-    mean_tariffs = tuple(_mean_tariff(problem, r) for r in range(len(problem.regions)))
 
     donor_ms = context.donor_candidate.genotype.ms if context.donor_candidate is not None else None
     diff_set = frozenset(context.donor_diff_jobs) if donor_ms is not None else frozenset()
-    # Normalize donor deviation by total job-level salience O(N) so 1-job alignment
-    # stays strictly O(1/N), commensurate with 1-job Flow/Bill changes.
-    donor_denom = max(sum(field.gamma_jobs), float(len(problem.jobs)), 1.0)
+    donor_denom = max(sum(field.gamma_jobs), float(pc.n_jobs), 1.0)
     return _TrajectoryRef(
+        pc=pc,
         ideal_f=frame.ideal[0],
         ideal_b=frame.ideal[1],
+        inv_span_f=1.0 / span_f,
+        inv_span_b=1.0 / span_b,
         span_f=span_f,
         span_b=span_b,
-        bill_scale=bill_scale,
+        inv_bill_scale=1.0 / bill_scale,
         ref_peaks=ref_peaks,
+        inv_ref_peaks=inv_ref_peaks,
         dem_weights=dem_weights,
-        mean_tariffs=mean_tariffs,
         donor_ms=donor_ms,
         donor_diff_set=diff_set,
-        donor_denom=donor_denom,
-        eligible_cache={},
+        inv_donor_denom=1.0 / donor_denom,
     )
 
 
 def _aug_tch(
     flow: float, bill: float, weight: tuple[float, float], ref: _TrajectoryRef, rho: float
 ) -> float:
-    zf = (flow - ref.ideal_f) / ref.span_f
-    zb = (bill - ref.ideal_b) / ref.span_b
-    lf, lb = weight
-    return max(lf * zf, lb * zb) + rho * (lf * zf + lb * zb)
+    lf_zf = weight[0] * (flow - ref.ideal_f) * ref.inv_span_f
+    lb_zb = weight[1] * (bill - ref.ideal_b) * ref.inv_span_b
+    hi = lf_zf if lf_zf >= lb_zb else lb_zb
+    return hi + rho * (lf_zf + lb_zb)
 
 
-def _soft_peak_cell(power: float, ref_peak: float, thr: float) -> float:
-    if ref_peak <= 1e-12 or power <= 0.0:
+def _soft_peak_cell(power: float, inv_ref_peak: float, thr: float, inv_one_minus_thr: float) -> float:
+    if inv_ref_peak == 0.0 or power <= 0.0:
         return 0.0
-    excess = power / ref_peak - thr
+    excess = power * inv_ref_peak - thr
     if excess <= 0.0:
         return 0.0
-    return (excess * excess) / (1.0 - thr)
+    return (excess * excess) * inv_one_minus_thr
 
 
-def _machine_busy_seconds(
-    problem: ProblemInstance, candidate: Candidate
-) -> tuple[tuple[tuple[tuple[float, float, int], ...], ...], tuple[float, ...]]:
-    n_mach = len(problem.instances)
+def _machine_busy_index(
+    pc: ProblemCache, candidate: Candidate
+) -> tuple[
+    tuple[tuple[tuple[float, float, int], ...], ...],
+    tuple[tuple[float, ...], ...],
+    tuple[float, ...],
+]:
+    n_mach = pc.n_mach
     buckets: list[list[tuple[float, float, int]]] = [[] for _ in range(n_mach)]
     ms = candidate.genotype.ms
     starts = candidate.schedule.starts
-    for o, m in enumerate(ms):
+    op_dur = pc.op_dur
+    for o in range(pc.n_ops):
         a = starts[o]
-        b = a + problem.profile(o).duration
-        buckets[m].append((a, b, o))
+        buckets[ms[o]].append((a, a + op_dur[o], o))
+
     mach_ops: list[tuple[tuple[float, float, int], ...]] = []
+    prefix_ends: list[tuple[float, ...]] = []
     busy_secs: list[float] = []
     for ops in buckets:
-        ops.sort()
+        if len(ops) > 1:
+            ops.sort()
         mach_ops.append(tuple(ops))
         total = 0.0
         cur_a = -1.0
         cur_b = -1.0
+        max_end = -1.0
+        pends: list[float] = []
         for a, b, _ in ops:
+            if b > max_end:
+                max_end = b
+            pends.append(max_end)
             if b <= a:
                 continue
             if cur_b < 0.0:
@@ -306,12 +325,13 @@ def _machine_busy_seconds(
                 cur_a, cur_b = a, b
         if cur_b > cur_a:
             total += cur_b - cur_a
+        prefix_ends.append(tuple(pends))
         busy_secs.append(total)
-    return tuple(mach_ops), tuple(busy_secs)
+    return tuple(mach_ops), tuple(prefix_ends), tuple(busy_secs)
 
 
 def _active_gls_features(
-    problem: ProblemInstance,
+    pc: ProblemCache,
     candidate: Candidate,
     ref: _TrajectoryRef,
     config: NPGLSConfig,
@@ -320,22 +340,30 @@ def _active_gls_features(
     """Return active GLS features mapped to their dimensionless physical utility."""
     active: dict[tuple[str, int, int], float] = {}
     windows = candidate.evaluation.windows
+    gls_thr = config.gls_peak_threshold
+    inv_span_f = ref.inv_span_f
     for r, avgs in enumerate(windows):
         rp = ref.ref_peaks[r]
         if rp <= 1e-12:
             continue
-        thr = config.gls_peak_threshold * rp
+        thr = gls_thr * rp
+        inv_rp = ref.inv_ref_peaks[r]
         dw = ref.dem_weights[r]
-        for w, p in enumerate(avgs):
+        for w_idx, p in enumerate(avgs):
             if p >= thr:
-                active[("win", r, w)] = max(1e-6, dw * (p / rp))
+                u_val = dw * (p * inv_rp)
+                active[("win", r, w_idx)] = u_val if u_val > 1e-6 else 1e-6
     for m, w_sum in enumerate(mach_wait):
         if w_sum > 1e-9:
-            active[("mach", m, 0)] = max(1e-6, w_sum / ref.span_f)
+            u_val = w_sum * inv_span_f
+            active[("mach", m, 0)] = u_val if u_val > 1e-6 else 1e-6
     ms = candidate.genotype.ms
-    for u, job in enumerate(problem.jobs):
-        if job.kv_delay > 0.0 and ms[2 * u] != ms[2 * u + 1]:
-            active[("kv", u, 0)] = max(1e-6, job.kv_delay / ref.span_f)
+    job_kv = pc.job_kv
+    for u in range(pc.n_jobs):
+        kv = job_kv[u]
+        if kv > 0.0 and ms[2 * u] != ms[2 * u + 1]:
+            u_val = kv * inv_span_f
+            active[("kv", u, 0)] = u_val if u_val > 1e-6 else 1e-6
     return active
 
 
@@ -349,12 +377,15 @@ def exact_augmented_potential(
     config: NPGLSConfig | None = None,
     *,
     ref: _TrajectoryRef | None = None,
+    busy_secs: tuple[float, ...] | None = None,
+    mach_wait: tuple[float, ...] | None = None,
 ) -> float:
     """Compute exact augmented potential ``H_theta`` from an exact-evaluated candidate."""
     cfg = config or NPGLSConfig()
     if not candidate.evaluation.feasible:
         return float("inf")
     tref = ref or _build_trajectory_ref(problem, context.seed_candidate, frame, context, field)
+    pc = tref.pc
     w = field.weights
     ev = candidate.evaluation
     ms = candidate.genotype.ms
@@ -363,57 +394,79 @@ def exact_augmented_potential(
 
     # 1. Smooth tie-peak potential over all 900s regional windows
     soft_peak = 0.0
-    for r, avgs in enumerate(ev.windows):
-        rp = tref.ref_peaks[r]
-        if rp <= 1e-12:
-            continue
-        dw = tref.dem_weights[r]
-        alpha_r = field.alpha_windows[r] if r < len(field.alpha_windows) else ()
-        default_a = alpha_r[-1] if alpha_r else 1.0
-        for idx_w, p in enumerate(avgs):
-            cell = _soft_peak_cell(p, rp, cfg.soft_peak_threshold)
-            if cell > 0.0:
-                a_rw = alpha_r[idx_w] if idx_w < len(alpha_r) else default_a
-                soft_peak += dw * a_rw * cell
+    if w.w_peak > 0.0:
+        thr = cfg.soft_peak_threshold
+        inv_omt = 1.0 / (1.0 - thr)
+        for r, avgs in enumerate(ev.windows):
+            inv_rp = tref.inv_ref_peaks[r]
+            if inv_rp == 0.0:
+                continue
+            dw = tref.dem_weights[r]
+            alpha_r = field.alpha_windows[r] if r < len(field.alpha_windows) else ()
+            n_ar = len(alpha_r)
+            default_a = alpha_r[-1] if n_ar else 1.0
+            for idx_w, p in enumerate(avgs):
+                cell = _soft_peak_cell(p, inv_rp, thr, inv_omt)
+                if cell > 0.0:
+                    a_rw = alpha_r[idx_w] if idx_w < n_ar else default_a
+                    soft_peak += dw * a_rw * cell
 
     # 2. Normalized TOU energy term
-    tou_term = ev.tou / tref.bill_scale
+    tou_term = ev.tou * tref.inv_bill_scale if w.w_tou > 0.0 else 0.0
 
     # 3. Cross-machine KV delay term
-    kv_total = 0.0
-    for u, job in enumerate(problem.jobs):
-        if job.kv_delay > 0.0 and ms[2 * u] != ms[2 * u + 1]:
-            kv_total += job.kv_delay
-    kv_term = kv_total / tref.span_f
+    kv_term = 0.0
+    if w.w_kv > 0.0:
+        kv_total = 0.0
+        job_kv = pc.job_kv
+        for u in range(pc.n_jobs):
+            kv = job_kv[u]
+            if kv > 0.0 and ms[2 * u] != ms[2 * u + 1]:
+                kv_total += kv
+        kv_term = kv_total * tref.inv_span_f
 
     # 4. Busy-machine floor energy term
-    _, busy_secs = _machine_busy_seconds(problem, candidate)
-    floor_cny = 0.0
-    for m, sec in enumerate(busy_secs):
-        if sec > 0.0:
-            reg = problem.instances[m].region
-            floor_cny += problem.floor_kw(m) * (sec / 3600.0) * tref.mean_tariffs[reg]
-    floor_term = floor_cny / tref.bill_scale
+    floor_term = 0.0
+    if w.w_floor > 0.0:
+        bsecs = busy_secs
+        if bsecs is None:
+            _, _, bsecs = _machine_busy_index(pc, candidate)
+        floor_cny = 0.0
+        mach_region = pc.mach_region
+        mach_floor = pc.mach_floor
+        mean_tariffs = pc.mean_tariffs
+        for m, sec in enumerate(bsecs):
+            if sec > 0.0:
+                floor_cny += mach_floor[m] * (sec * INV_3600) * mean_tariffs[mach_region[m]]
+        floor_term = floor_cny * tref.inv_bill_scale
 
     # 5. MOEA/D neighbor donor disagreement term
     donor_term = 0.0
     if tref.donor_ms is not None and tref.donor_diff_set and w.w_donor > 0.0:
+        dms = tref.donor_ms
+        gammas = field.gamma_jobs
+        n_g = len(gammas)
         diff_w = 0.0
         for u in tref.donor_diff_set:
-            if ms[2 * u] != tref.donor_ms[2 * u] or ms[2 * u + 1] != tref.donor_ms[2 * u + 1]:
-                diff_w += field.gamma_jobs[u] if u < len(field.gamma_jobs) else 1.0
-        donor_term = diff_w / tref.donor_denom
+            op_p = 2 * u
+            if ms[op_p] != dms[op_p] or ms[op_p + 1] != dms[op_p + 1]:
+                diff_w += gammas[u] if u < n_g else 1.0
+        donor_term = diff_w * tref.inv_donor_denom
 
     # 6. Online GLS penalty term
     gls_term = 0.0
     if w.eta_gls > 0.0 and penalties.values:
-        waits = candidate.schedule.resource_wait
-        n_mach = len(problem.instances)
-        m_waits = [0.0] * n_mach
-        for o, m in enumerate(ms):
-            if o < len(waits):
-                m_waits[m] += waits[o]
-        active = _active_gls_features(problem, candidate, tref, cfg, tuple(m_waits))
+        mw = mach_wait
+        if mw is None:
+            waits = candidate.schedule.resource_wait
+            m_list = [0.0] * pc.n_mach
+            if len(waits) == pc.n_ops:
+                for o in range(pc.n_ops):
+                    wt = waits[o]
+                    if wt > 0.0:
+                        m_list[ms[o]] += wt
+            mw = tuple(m_list)
+        active = _active_gls_features(pc, candidate, tref, cfg, mw)
         for feat, p_val in penalties.values.items():
             if feat in active:
                 gls_term += float(p_val)
@@ -438,28 +491,26 @@ def _build_step_snapshot(
     ref: _TrajectoryRef,
     config: NPGLSConfig,
 ) -> _StepSnapshot:
+    pc = ref.pc
     starts = candidate.schedule.starts
-    ends = tuple(starts[o] + problem.profile(o).duration for o in range(problem.operation_count))
-    waits = (
-        candidate.schedule.resource_wait
-        if len(candidate.schedule.resource_wait) == problem.operation_count
-        else (0.0,) * problem.operation_count
-    )
-    mach_ops, mach_busy = _machine_busy_seconds(problem, candidate)
-    ms = candidate.genotype.ms
-    n_mach = len(problem.instances)
-    m_wait = [0.0] * n_mach
-    for o, m in enumerate(ms):
-        m_wait[m] += waits[o]
+    op_dur = pc.op_dur
+    ends = tuple(starts[o] + op_dur[o] for o in range(pc.n_ops))
+    raw_waits = candidate.schedule.resource_wait
+    waits = raw_waits if len(raw_waits) == pc.n_ops else (0.0,) * pc.n_ops
+    mach_ops, mach_prefix_end, mach_busy = _machine_busy_index(pc, candidate)
 
-    # Compute downstream queued operations in the same busy cluster per op in O(|O|).
-    # Moving an upstream blocker off a congested machine relieves all queued ops behind it.
-    op_downstream = [0] * problem.operation_count
+    ms = candidate.genotype.ms
+    m_wait = [0.0] * pc.n_mach
+    for o in range(pc.n_ops):
+        wt = waits[o]
+        if wt > 0.0:
+            m_wait[ms[o]] += wt
+
+    op_downstream = [0] * pc.n_ops
     for ops in mach_ops:
         n_m = len(ops)
         if n_m < 2:
             continue
-        # Walk backwards tracking the continuous busy cluster and count of waiting ops behind.
         cluster_start = ops[-1][0]
         queued_behind = 0
         for idx_m in range(n_m - 1, -1, -1):
@@ -467,20 +518,19 @@ def _build_step_snapshot(
             if idx_m < n_m - 1 and b_m < cluster_start - 1e-6:
                 queued_behind = 0
                 cluster_start = a_m
-            else:
-                if a_m < cluster_start:
-                    cluster_start = a_m
+            elif a_m < cluster_start:
+                cluster_start = a_m
             op_downstream[op_id] = queued_behind
             if waits[op_id] > 1e-6:
                 queued_behind += 1
 
-    # Map every operation to its exact index in OS, and group OS indices by machine.
-    op_pos = [-1] * problem.operation_count
-    mach_os_lists: list[list[tuple[int, int]]] = [[] for _ in range(n_mach)]
-    seen = [0] * len(problem.jobs)
+    op_pos = [-1] * pc.n_ops
+    mach_os_lists: list[list[tuple[int, int]]] = [[] for _ in range(pc.n_mach)]
+    seen = [0] * pc.n_jobs
     for pos, job_idx in enumerate(candidate.genotype.os):
-        op = 2 * job_idx + seen[job_idx]
-        seen[job_idx] += 1
+        s_cnt = seen[job_idx]
+        op = 2 * job_idx + s_cnt
+        seen[job_idx] = s_cnt + 1
         op_pos[op] = pos
         mach_os_lists[ms[op]].append((pos, op))
 
@@ -489,6 +539,7 @@ def _build_step_snapshot(
     base_tch = _aug_tch(ev.flow, ev.bill, context.weight, ref, config.aug_tch_rho)
     return _StepSnapshot(
         problem=problem,
+        pc=pc,
         candidate=candidate,
         context=context,
         field=field,
@@ -499,6 +550,7 @@ def _build_step_snapshot(
         ends=ends,
         waits=waits,
         mach_ops=mach_ops,
+        mach_prefix_max_end=mach_prefix_end,
         mach_wait=tuple(m_wait),
         mach_busy_sec=mach_busy,
         op_downstream_queued=tuple(op_downstream),
@@ -517,8 +569,8 @@ def select_focus_jobs(
     shuffle_scores: bool = False,
 ) -> tuple[int, ...]:
     """Rank jobs purely by local augmented-potential stress and return top ``k``."""
-    problem = snap.problem
-    n_jobs = len(problem.jobs)
+    pc = snap.pc
+    n_jobs = pc.n_jobs
     if k >= n_jobs:
         if shuffle_scores and rng is not None:
             all_jobs = list(range(n_jobs))
@@ -531,409 +583,468 @@ def select_focus_jobs(
     w = snap.field.weights
     ref = snap.ref
     pen = snap.penalties
+    pen_vals = pen.values
+    has_pen = bool(pen_vals)
     cfg = snap.config
+    thr = cfg.soft_peak_threshold
+    inv_omt = 1.0 / (1.0 - thr)
     lam_f, _ = snap.context.weight
 
-    mach_counts = [len(ops) for ops in snap.mach_ops]
-    max_floor = max((problem.floor_kw(m) for m in range(len(problem.instances))), default=1.0)
-    if max_floor <= 0.0:
-        max_floor = 1.0
+    mach_region = pc.mach_region
+    mach_floor = pc.mach_floor
+    inv_max_floor = 1.0 / pc.max_floor
+    mach_fl_per_op = [
+        (mach_floor[m] * inv_max_floor) / (len(snap.mach_ops[m]) or 1) for m in range(pc.n_mach)
+    ]
+    op_dur = pc.op_dur
+    job_kv = pc.job_kv
+    starts = snap.starts
+    ends = snap.ends
+    waits = snap.waits
+    downstream = snap.op_downstream_queued
+    gammas_f = snap.field.gamma_jobs
+    n_gf = len(gammas_f)
+    donor_ms = ref.donor_ms
+    donor_diff = ref.donor_diff_set
 
-    # Collect per-job raw stress dimensions, then scale each dimension to [0, 1]
-    # across jobs so Flow/KV/wait/peak/floor/donor remain mutually commensurate.
-    raw_pk: list[float] = []
-    raw_wt: list[float] = []
-    raw_kv: list[float] = []
-    raw_fl: list[float] = []
-    raw_dn: list[float] = []
-    raw_gls: list[float] = []
-    gammas: list[float] = []
+    # Precompute SoftPeak cell values per (region, window) once in O(|W|) instead of per-job
+    win_cells: list[tuple[float, ...]] = []
+    for r, avgs in enumerate(windows):
+        inv_rp = ref.inv_ref_peaks[r]
+        if inv_rp == 0.0 or not avgs:
+            win_cells.append(())
+            continue
+        dw = ref.dem_weights[r]
+        alpha_r = snap.field.alpha_windows[r] if r < len(snap.field.alpha_windows) else ()
+        n_ar = len(alpha_r)
+        win_cells.append(
+            tuple(
+                dw * (alpha_r[iw] if iw < n_ar else 1.0) * _soft_peak_cell(p, inv_rp, thr, inv_omt)
+                for iw, p in enumerate(avgs)
+            )
+        )
 
-    for u, job in enumerate(problem.jobs):
+    raw_pk = [0.0] * n_jobs
+    raw_wt = [0.0] * n_jobs
+    raw_kv = [0.0] * n_jobs
+    raw_fl = [0.0] * n_jobs
+    raw_dn = [0.0] * n_jobs
+    raw_gls = [0.0] * n_jobs
+
+    max_pk = 0.0
+    max_wt = 0.0
+    max_kv = 0.0
+    max_fl = 0.0
+    max_dn = 0.0
+    max_gls = 0.0
+
+    for u in range(n_jobs):
         op_p = 2 * u
-        op_d = 2 * u + 1
+        op_d = op_p + 1
         mp = ms[op_p]
         md = ms[op_d]
-        reg = problem.instances[mp].region
+        reg = mach_region[mp]
 
-        pk_stress = 0.0
-        gls_stress = 0.0
-        avgs = windows[reg] if reg < len(windows) else ()
-        rp = ref.ref_peaks[reg]
-        if avgs and rp > 1e-12:
-            alpha_r = snap.field.alpha_windows[reg] if reg < len(snap.field.alpha_windows) else ()
-            wa_p = min(len(avgs) - 1, max(0, int(snap.starts[op_p] // WINDOW_SECONDS)))
-            wb_p = min(
-                len(avgs) - 1,
-                max(0, int(max(snap.starts[op_p], snap.ends[op_p] - 1e-9) // WINDOW_SECONDS)),
-            )
-            wa_d = min(len(avgs) - 1, max(0, int(snap.starts[op_d] // WINDOW_SECONDS)))
-            wb_d = min(
-                len(avgs) - 1,
-                max(0, int(max(snap.starts[op_d], snap.ends[op_d] - 1e-9) // WINDOW_SECONDS)),
-            )
-            seen_w: set[int] = set()
-            for lo_w, hi_w in ((wa_p, wb_p), (wa_d, wb_d)):
-                for idx_w in range(lo_w, hi_w + 1):
-                    if idx_w in seen_w:
-                        continue
-                    seen_w.add(idx_w)
-                    cell = _soft_peak_cell(avgs[idx_w], rp, cfg.soft_peak_threshold)
-                    a_rw = alpha_r[idx_w] if idx_w < len(alpha_r) else 1.0
-                    pk_stress += ref.dem_weights[reg] * a_rw * cell
-                    gls_w = pen.get(("win", reg, idx_w))
-                    if gls_w > 0:
-                        gls_stress += float(gls_w)
+        pk_s = 0.0
+        gls_s = 0.0
+        cells_r = win_cells[reg]
+        n_w = len(cells_r)
+        if n_w:
+            wp0 = int(starts[op_p] * INV_WINDOW_SECONDS)
+            if wp0 >= n_w:
+                wp0 = n_w - 1
+            elif wp0 < 0:
+                wp0 = 0
+            wp1 = int((ends[op_p] - 1e-9) * INV_WINDOW_SECONDS)
+            if wp1 >= n_w:
+                wp1 = n_w - 1
+            elif wp1 < wp0:
+                wp1 = wp0
+            wd0 = int(starts[op_d] * INV_WINDOW_SECONDS)
+            if wd0 >= n_w:
+                wd0 = n_w - 1
+            elif wd0 < 0:
+                wd0 = 0
+            wd1 = int((ends[op_d] - 1e-9) * INV_WINDOW_SECONDS)
+            if wd1 >= n_w:
+                wd1 = n_w - 1
+            elif wd1 < wd0:
+                wd1 = wd0
+            if wp0 == wp1 and wd0 == wd1:
+                pk_s = cells_r[wp0] + (cells_r[wd0] if wd0 != wp0 else 0.0)
+                if has_pen:
+                    gls_s += pen_vals.get(("win", reg, wp0), 0)
+                    if wd0 != wp0:
+                        gls_s += pen_vals.get(("win", reg, wd0), 0)
+            else:
+                seen_w: set[int] = set()
+                for lo_w, hi_w in ((wp0, wp1), (wd0, wd1)):
+                    for iw in range(lo_w, hi_w + 1):
+                        if iw not in seen_w:
+                            seen_w.add(iw)
+                            pk_s += cells_r[iw]
+                            if has_pen:
+                                gls_s += pen_vals.get(("win", reg, iw), 0)
 
-        # Flow/queue stress combines own wait + downstream blocker externality (k_behind * dur)
-        dur_p = job.prefill.duration
-        dur_d = job.decode.duration
-        wt_stress = (
-            snap.waits[op_p]
-            + snap.waits[op_d]
-            + snap.op_downstream_queued[op_p] * dur_p
-            + snap.op_downstream_queued[op_d] * dur_d
+        wt_s = (
+            waits[op_p]
+            + waits[op_d]
+            + downstream[op_p] * op_dur[op_p]
+            + downstream[op_d] * op_dur[op_d]
         )
-        gls_stress += float(pen.get(("mach", mp, 0)))
-        if md != mp:
-            gls_stress += float(pen.get(("mach", md, 0)))
+        if has_pen:
+            gls_s += pen_vals.get(("mach", mp, 0), 0)
+            if md != mp:
+                gls_s += pen_vals.get(("mach", md, 0), 0)
 
-        kv_stress = job.kv_delay if (job.kv_delay > 0.0 and mp != md) else 0.0
-        if kv_stress > 0.0:
-            gls_stress += float(pen.get(("kv", u, 0)))
+        kv_s = job_kv[u] if (mp != md and job_kv[u] > 0.0) else 0.0
+        if has_pen and kv_s > 0.0:
+            gls_s += pen_vals.get(("kv", u, 0), 0)
 
-        fl_stress = (
-            (problem.floor_kw(mp) / max_floor) / max(mach_counts[mp], 1)
-            + (problem.floor_kw(md) / max_floor) / max(mach_counts[md], 1)
-        ) * 0.5
-
-        gamma_u = snap.field.gamma_jobs[u] if u < len(snap.field.gamma_jobs) else 0.5
-        dn_stress = (
+        fl_s = 0.5 * (mach_fl_per_op[mp] + mach_fl_per_op[md])
+        gamma_u = gammas_f[u] if u < n_gf else 0.5
+        dn_s = (
             gamma_u
             if (
-                ref.donor_ms is not None
-                and u in ref.donor_diff_set
-                and (mp != ref.donor_ms[op_p] or md != ref.donor_ms[op_d])
+                donor_ms is not None
+                and u in donor_diff
+                and (mp != donor_ms[op_p] or md != donor_ms[op_d])
             )
             else 0.0
         )
 
-        raw_pk.append(pk_stress)
-        raw_wt.append(wt_stress)
-        raw_kv.append(kv_stress)
-        raw_fl.append(fl_stress)
-        raw_dn.append(dn_stress)
-        raw_gls.append(gls_stress)
-        gammas.append(gamma_u)
-
-    max_pk = max(raw_pk, default=0.0) or 1.0
-    max_wt = max(raw_wt, default=0.0) or 1.0
-    max_kv = max(raw_kv, default=0.0) or 1.0
-    max_fl = max(raw_fl, default=0.0) or 1.0
-    max_dn = max(raw_dn, default=0.0) or 1.0
-    max_gls = max(raw_gls, default=0.0) or 1.0
-
-    scores: list[tuple[float, int]] = []
-    for u in range(n_jobs):
-        total = (
-            w.w_peak * (raw_pk[u] / max_pk)
-            + max(0.25, lam_f) * (raw_wt[u] / max_wt)
-            + w.w_kv * (raw_kv[u] / max_kv)
-            + w.w_floor * (raw_fl[u] / max_fl)
-            + w.w_donor * (raw_dn[u] / max_dn)
-            + w.eta_gls * (raw_gls[u] / max_gls)
-            + 0.15 * gammas[u]
-        )
-        scores.append((total, u))
+        raw_pk[u] = pk_s
+        raw_wt[u] = wt_s
+        raw_kv[u] = kv_s
+        raw_fl[u] = fl_s
+        raw_dn[u] = dn_s
+        raw_gls[u] = gls_s
+        if pk_s > max_pk:
+            max_pk = pk_s
+        if wt_s > max_wt:
+            max_wt = wt_s
+        if kv_s > max_kv:
+            max_kv = kv_s
+        if fl_s > max_fl:
+            max_fl = fl_s
+        if dn_s > max_dn:
+            max_dn = dn_s
+        if gls_s > max_gls:
+            max_gls = gls_s
 
     if shuffle_scores and rng is not None:
-        jobs_only = [u for _, u in scores]
+        jobs_only = list(range(n_jobs))
         rng.shuffle(jobs_only)
         return tuple(jobs_only[:k])
 
+    c_pk = w.w_peak / (max_pk or 1.0)
+    c_wt = (lam_f if lam_f >= 0.25 else 0.25) / (max_wt or 1.0)
+    c_kv = w.w_kv / (max_kv or 1.0)
+    c_fl = w.w_floor / (max_fl or 1.0)
+    c_dn = w.w_donor / (max_dn or 1.0)
+    c_gls = w.eta_gls / (max_gls or 1.0)
+
+    scores = [
+        (
+            c_pk * raw_pk[u]
+            + c_wt * raw_wt[u]
+            + c_kv * raw_kv[u]
+            + c_fl * raw_fl[u]
+            + c_dn * raw_dn[u]
+            + c_gls * raw_gls[u]
+            + 0.15 * (gammas_f[u] if u < n_gf else 0.5),
+            u,
+        )
+        for u in range(n_jobs)
+    ]
     scores.sort(key=lambda item: (-item[0], item[1]))
     return tuple(u for _, u in scores[:k])
 
 
-def _shifted_os(
-    os_tuple: tuple[int, ...],
-    pos: int,
-    tgt_pos: int,
-    op: int,
-    pos_p: int,
-    pos_d: int,
-) -> tuple[int, ...] | None:
-    """Shift ``os_tuple[pos]`` to ``tgt_pos`` while strictly preserving P-before-D."""
+def _valid_os_shift(
+    pos: int, tgt_pos: int, op: int, pos_p: int, pos_d: int
+) -> bool:
+    """True when shifting ``os[pos]`` to ``tgt_pos`` strictly preserves P-before-D."""
     if pos == tgt_pos:
-        return None
-    is_decode = op % 2 == 1
+        return False
     if tgt_pos < pos:
-        # Moving earlier: Decode must remain strictly after its own Prefill.
-        if is_decode and tgt_pos <= pos_p:
-            return None
-    else:
-        # Moving later: Prefill must remain strictly before its own Decode.
-        if (not is_decode) and tgt_pos >= pos_d:
-            return None
-    buf = list(os_tuple)
-    job_val = buf.pop(pos)
-    buf.insert(tgt_pos, job_val)
-    out = tuple(buf)
-    return None if out == os_tuple else out
+        return not ((op & 1) and tgt_pos <= pos_p)
+    return not ((not (op & 1)) and tgt_pos >= pos_d)
 
 
 def generate_atomic_moves(
     snap: _StepSnapshot,
     focus_jobs: tuple[int, ...],
     rng: Random,
+    *,
+    materialize: bool = True,
 ) -> list[AtomicMove]:
-    """Generate unbiased legal atomic moves (M1_OS, M2_INTRA, M3_DONOR, M3_REGION)."""
-    problem = snap.problem
-    cfg = snap.config
-    ms = snap.candidate.genotype.ms
-    os_tuple = snap.candidate.genotype.os
-    moves: list[AtomicMove] = []
-    seen_genotypes: set[Genotype] = {snap.candidate.genotype}
+    """Generate unbiased legal atomic moves (M1_OS, M2_INTRA, M3_DONOR, M3_REGION).
 
-    def _add(move: AtomicMove) -> None:
-        if move.genotype not in seen_genotypes:
-            seen_genotypes.add(move.genotype)
-            moves.append(move)
+    Pass ``materialize=False`` during inner-loop screening to skip copying 2*N-element
+    ``Genotype`` tuples until the Top-B winners are chosen via ``materialize_move``.
+    """
+    pc = snap.pc
+    cfg = snap.config
+    base_g = snap.candidate.genotype
+    ms = base_g.ms
+    os_tuple = base_g.os
+    mach_region = pc.mach_region
+    moves: list[AtomicMove] = []
+    seen_keys: set[tuple[object, ...]] = set()
+
+    def _emit_os(job_u: int, op: int, tgt_op: int, direction: int, pos: int, tgt_pos: int) -> None:
+        if os_tuple[pos] == os_tuple[tgt_pos] and abs(pos - tgt_pos) == 1:
+            return
+        if abs(pos - tgt_pos) == 1:
+            lo_p, hi_p = (pos, tgt_pos) if pos < tgt_pos else (tgt_pos, pos)
+            key: tuple[object, ...] = ("os_adj", lo_p, hi_p)
+        else:
+            key = ("os", pos, tgt_pos)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        mv = AtomicMove(
+            kind="M1_OS",
+            job=job_u,
+            genotype=None,
+            os_shift=(op, tgt_op, direction, pos, tgt_pos),
+        )
+        if materialize:
+            g = materialize_move(base_g, mv)
+            if g == base_g:
+                return
+            mv = AtomicMove(
+                kind="M1_OS",
+                job=job_u,
+                genotype=g,
+                os_shift=mv.os_shift,
+            )
+        moves.append(mv)
+
+    def _emit_ms(kind: str, job_u: int, changes: tuple[tuple[int, int, int], ...]) -> None:
+        if not changes:
+            return
+        key: tuple[object, ...] = ("ms",) + tuple((o, nm) for o, _, nm in changes)
+        if key in seen_keys:
+            return
+        seen_keys.add(key)
+        mv = AtomicMove(kind=kind, job=job_u, genotype=None, ms_changes=changes)
+        if materialize:
+            mv = AtomicMove(
+                kind=kind,
+                job=job_u,
+                genotype=materialize_move(base_g, mv),
+                ms_changes=changes,
+            )
+        moves.append(mv)
 
     # 1. M1_OS: Unbiased legal same-machine local OS shifts (+-1 .. +-os_shift_radius)
     radius = cfg.os_shift_radius
+    op_pos_in_os = snap.op_pos_in_os
+    mach_os_seq = snap.mach_os_seq
     for u in focus_jobs:
         op_p = 2 * u
-        op_d = 2 * u + 1
-        pos_p = snap.op_pos_in_os[op_p]
-        pos_d = snap.op_pos_in_os[op_d]
+        op_d = op_p + 1
+        pos_p = op_pos_in_os[op_p]
+        pos_d = op_pos_in_os[op_d]
         for op in (op_p, op_d):
-            m = ms[op]
-            seq = snap.mach_os_seq[m]
-            if len(seq) < 2:
+            seq = mach_os_seq[ms[op]]
+            n_seq = len(seq)
+            if n_seq < 2:
                 continue
-            pos = snap.op_pos_in_os[op]
-            # Locate op in its same-machine OS subsequence
-            idx = -1
-            for k_idx, (p_k, o_k) in enumerate(seq):
-                if o_k == op:
-                    idx = k_idx
-                    break
-            if idx < 0:
+            pos = op_pos_in_os[op]
+            # Locate op in its same-machine OS subsequence (seq is ordered by pos)
+            idx = bisect_right(seq, (pos, op)) - 1
+            if idx < 0 or seq[idx][1] != op:
                 continue
-            for delta in range(-radius, radius + 1):
-                if delta == 0:
+            lo_i = idx - radius if idx > radius else 0
+            hi_i = idx + radius if idx + radius < n_seq else n_seq - 1
+            for nb_idx in range(lo_i, hi_i + 1):
+                if nb_idx == idx:
                     continue
-                nb_idx = idx + delta
-                if 0 <= nb_idx < len(seq):
-                    tgt_pos, tgt_op = seq[nb_idx]
-                    new_os = _shifted_os(os_tuple, pos, tgt_pos, op, pos_p, pos_d)
-                    if new_os is not None:
-                        _add(
-                            AtomicMove(
-                                kind="M1_OS",
-                                job=u,
-                                genotype=Genotype(ms, new_os),
-                                os_shift=(op, tgt_op, -1 if delta < 0 else 1),
-                            )
-                        )
-
-    elig_cache = snap.ref.eligible_cache
-
-    def _elig(op_idx: int, reg_idx: int) -> tuple[int, ...]:
-        key = (op_idx, reg_idx)
-        cached = elig_cache.get(key)
-        if cached is None:
-            cached = problem.eligible(op_idx, region=reg_idx)
-            elig_cache[key] = cached
-        return cached
+                tgt_pos, tgt_op = seq[nb_idx]
+                if _valid_os_shift(pos, tgt_pos, op, pos_p, pos_d):
+                    _emit_os(u, op, tgt_op, -1 if nb_idx < idx else 1, pos, tgt_pos)
 
     # 2. M2_INTRA: Unbiased enumeration of ALL eligible same-region servers
     for u in focus_jobs:
         op_p = 2 * u
-        op_d = 2 * u + 1
+        op_d = op_p + 1
         cur_p = ms[op_p]
         cur_d = ms[op_d]
-        reg = problem.instances[cur_p].region
-        for new_m in _elig(op_p, reg):
-            if new_m == cur_p:
-                continue
-            new_ms = list(ms)
-            new_ms[op_p] = new_m
-            _add(
-                AtomicMove(
-                    kind="M2_INTRA",
-                    job=u,
-                    genotype=Genotype(tuple(new_ms), os_tuple),
-                    ms_changes=((op_p, cur_p, new_m),),
-                )
-            )
-        for new_m in _elig(op_d, reg):
-            if new_m == cur_d:
-                continue
-            new_ms = list(ms)
-            new_ms[op_d] = new_m
-            _add(
-                AtomicMove(
-                    kind="M2_INTRA",
-                    job=u,
-                    genotype=Genotype(tuple(new_ms), os_tuple),
-                    ms_changes=((op_d, cur_d, new_m),),
-                )
-            )
+        reg = mach_region[cur_p]
+        for new_m in pc.eligible(op_p, reg):
+            if new_m != cur_p:
+                _emit_ms("M2_INTRA", u, ((op_p, cur_p, new_m),))
+        for new_m in pc.eligible(op_d, reg):
+            if new_m != cur_d:
+                _emit_ms("M2_INTRA", u, ((op_d, cur_d, new_m),))
 
     # 3. M3_DONOR: Donor-guided single-job (ms[2u], ms[2u+1]) switch
     donor_ms = snap.ref.donor_ms
     if donor_ms is not None and snap.ref.donor_diff_set:
         donor_targets = [u for u in focus_jobs if u in snap.ref.donor_diff_set]
         if len(donor_targets) < 2:
+            gammas = snap.field.gamma_jobs
+            n_g = len(gammas)
             extra = [
                 u
                 for u in sorted(
                     snap.ref.donor_diff_set,
-                    key=lambda j: (
-                        -(snap.field.gamma_jobs[j] if j < len(snap.field.gamma_jobs) else 0.0),
-                        j,
-                    ),
+                    key=lambda j: (-(gammas[j] if j < n_g else 0.0), j),
                 )
                 if u not in donor_targets
             ]
             donor_targets.extend(extra[: 2 - len(donor_targets)])
         for u in donor_targets:
             op_p = 2 * u
-            op_d = 2 * u + 1
+            op_d = op_p + 1
             cur_p, cur_d = ms[op_p], ms[op_d]
             dp, dd = donor_ms[op_p], donor_ms[op_d]
             if dp == cur_p and dd == cur_d:
                 continue
-            new_ms = list(ms)
-            new_ms[op_p] = dp
-            new_ms[op_d] = dd
-            changes: list[tuple[int, int, int]] = []
-            if dp != cur_p:
-                changes.append((op_p, cur_p, dp))
-            if dd != cur_d:
-                changes.append((op_d, cur_d, dd))
-            _add(
-                AtomicMove(
-                    kind="M3_DONOR",
-                    job=u,
-                    genotype=Genotype(tuple(new_ms), os_tuple),
-                    ms_changes=tuple(changes),
-                )
-            )
+            if dp != cur_p and dd != cur_d:
+                _emit_ms("M3_DONOR", u, ((op_p, cur_p, dp), (op_d, cur_d, dd)))
+            elif dp != cur_p:
+                _emit_ms("M3_DONOR", u, ((op_p, cur_p, dp),))
+            else:
+                _emit_ms("M3_DONOR", u, ((op_d, cur_d, dd),))
 
     # 4. M3_REGION: Unbiased cross-region single-job moves for top focused jobs
-    n_regions = len(problem.regions)
+    n_regions = pc.n_regions
     if n_regions > 1 and cfg.cross_region_jobs > 0:
         cap_pairs = cfg.cross_region_pairs_per_region
         for u in focus_jobs[: cfg.cross_region_jobs]:
             op_p = 2 * u
-            op_d = 2 * u + 1
+            op_d = op_p + 1
             cur_p, cur_d = ms[op_p], ms[op_d]
-            cur_reg = problem.instances[cur_p].region
+            cur_reg = mach_region[cur_p]
             for r_tgt in range(n_regions):
                 if r_tgt == cur_reg:
                     continue
-                ep = _elig(op_p, r_tgt)
-                ed = _elig(op_d, r_tgt)
-                if not ep or not ed:
-                    continue
-                ed_set = set(ed)
-                common = [m for m in ep if m in ed_set]
-                pairs: list[tuple[int, int]] = []
+                common = pc.common_eligible(u, r_tgt)
                 if common:
                     if len(common) <= cap_pairs:
-                        pairs = [(m, m) for m in common]
+                        for m in common:
+                            _emit_ms("M3_REGION", u, ((op_p, cur_p, m), (op_d, cur_d, m)))
                     else:
-                        chosen = rng.sample(common, cap_pairs)
-                        pairs = [(m, m) for m in chosen]
+                        for m in rng.sample(common, cap_pairs):
+                            _emit_ms("M3_REGION", u, ((op_p, cur_p, m), (op_d, cur_d, m)))
                 else:
-                    # Disaggregated P-only / D-only target region
-                    pairs.append((ep[0], ed[0]))
+                    ep = pc.eligible(op_p, r_tgt)
+                    ed = pc.eligible(op_d, r_tgt)
+                    if not ep or not ed:
+                        continue
+                    p1, d1 = ep[0], ed[0]
+                    _emit_ms("M3_REGION", u, ((op_p, cur_p, p1), (op_d, cur_d, d1)))
                     if cap_pairs >= 2 and (len(ep) > 1 or len(ed) > 1):
                         p2 = ep[rng.randrange(len(ep))]
                         d2 = ed[rng.randrange(len(ed))]
-                        if (p2, d2) != pairs[0]:
-                            pairs.append((p2, d2))
-                for np_m, nd_m in pairs:
-                    new_ms = list(ms)
-                    new_ms[op_p] = np_m
-                    new_ms[op_d] = nd_m
-                    _add(
-                        AtomicMove(
-                            kind="M3_REGION",
-                            job=u,
-                            genotype=Genotype(tuple(new_ms), os_tuple),
-                            ms_changes=((op_p, cur_p, np_m), (op_d, cur_d, nd_m)),
-                        )
-                    )
+                        if p2 != p1 or d2 != d1:
+                            _emit_ms("M3_REGION", u, ((op_p, cur_p, p2), (op_d, cur_d, d2)))
 
     return moves
 
 
+def _has_overlap(
+    mach_ops: tuple[tuple[float, float, int], ...],
+    prefix_max_end: tuple[float, ...],
+    a: float,
+    b: float,
+    exclude_op: int,
+) -> bool:
+    """O(log |O_m|) check whether any other operation on ``machine`` overlaps ``[a, b]``."""
+    n = len(mach_ops)
+    if n == 0:
+        return False
+    idx = bisect_right(prefix_max_end, a)
+    while idx < n:
+        oa, ob, op_id = mach_ops[idx]
+        if oa >= b:
+            return False
+        if op_id != exclude_op and ob > a:
+            return True
+        idx += 1
+    return False
+
+
 def _queue_insert_stats(
     mach_ops: tuple[tuple[float, float, int], ...],
+    prefix_max_end: tuple[float, ...],
     est: float,
     dur: float,
     *,
     exclude_op: int,
-    problem: ProblemInstance,
+    pc: ProblemCache,
     machine: int,
     check_op: int,
     waits: tuple[float, ...],
 ) -> tuple[bool, float, int]:
-    """Estimate overlap, queue wait from ``est``, and displaced downstream ops on ``machine``."""
-    prof = problem.profile(check_op)
-    comp_new = prof.compute
-    vram_new = prof.vram
-    vram_cap = problem.instances[machine].vram
+    """O(log |O_m| + local) estimate of overlap, wait from ``est``, and pushed ops."""
+    n = len(mach_ops)
+    if n == 0:
+        return False, 0.0, 0
+    comp_new = pc.op_comp[check_op]
+    vram_new = pc.op_vram[check_op]
+    vram_cap = pc.mach_vram[machine]
+    op_comp = pc.op_comp
+    op_vram = pc.op_vram
 
-    # Advance earliest conflict-free start through the busy cluster starting at est
     cur_a = est
     cur_b = est + dur
     any_overlap = False
     downstream_pushed = 0
-    for oa, ob, op_id in mach_ops:
-        if op_id == exclude_op:
-            continue
-        if ob <= cur_a:
+    idx = bisect_right(prefix_max_end, est)
+    while idx < n:
+        oa, ob, op_id = mach_ops[idx]
+        idx += 1
+        if op_id == exclude_op or ob <= cur_a:
             continue
         if oa < cur_b:
             any_overlap = True
-            oprof = problem.profile(op_id)
-            if (oprof.compute + comp_new > 1.0 + 1e-9) or (
-                oprof.vram + vram_new > vram_cap + 1e-9
+            if (op_comp[op_id] + comp_new > 1.0 + 1e-9) or (
+                op_vram[op_id] + vram_new > vram_cap + 1e-9
             ):
                 if oa <= cur_a:
-                    # Conflicting op already running/ahead at cur_a pushes check_op forward
                     cur_a = ob
                     cur_b = cur_a + dur
                 else:
-                    # check_op starts ahead of a later conflicting op and pushes it back
                     downstream_pushed += 1
-        elif oa >= cur_b:
-            # Count queued ops chained immediately behind this busy cluster
+        else:
             if waits[op_id] > 1e-6 and oa <= cur_b + dur:
                 downstream_pushed += 1
             elif oa > cur_b + dur:
                 break
-    return any_overlap, max(0.0, cur_a - est), downstream_pushed
+    return any_overlap, cur_a - est, downstream_pushed
 
 
-def _window_overlaps(a: float, b: float) -> list[tuple[int, float]]:
-    """Return ``(window_index, fraction_of_900s)`` overlapped by ``[a, b]``."""
-    if b <= a:
-        return []
-    w0 = max(0, int(a // WINDOW_SECONDS))
-    w1 = max(w0, int(max(a, b - 1e-9) // WINDOW_SECONDS))
-    out: list[tuple[int, float]] = []
-    for w in range(w0, w1 + 1):
-        lo = max(a, w * WINDOW_SECONDS)
-        hi = min(b, (w + 1) * WINDOW_SECONDS)
+def _add_window_delta(
+    win_deltas: dict[tuple[int, int], float], reg: int, a: float, b: float, kw_signed: float
+) -> None:
+    """Accumulate signed window average-power deltas for ``[a, b]`` with 1-window fast path."""
+    if b <= a or kw_signed == 0.0:
+        return
+    w0 = int(a * INV_WINDOW_SECONDS)
+    if w0 < 0:
+        w0 = 0
+    w1 = int((b - 1e-9) * INV_WINDOW_SECONDS)
+    if w1 <= w0:
+        key = (reg, w0)
+        win_deltas[key] = win_deltas.get(key, 0.0) + kw_signed * ((b - a) * INV_WINDOW_SECONDS)
+        return
+    for w_idx in range(w0, w1 + 1):
+        lo = w_idx * WINDOW_SECONDS
+        if a > lo:
+            lo = a
+        hi = (w_idx + 1) * WINDOW_SECONDS
+        if b < hi:
+            hi = b
         if hi > lo:
-            out.append((w, (hi - lo) / WINDOW_SECONDS))
-    return out
+            key = (reg, w_idx)
+            win_deltas[key] = (
+                win_deltas.get(key, 0.0) + kw_signed * ((hi - lo) * INV_WINDOW_SECONDS)
+            )
 
 
 def _estimate_win_and_peak_deltas(
@@ -941,45 +1052,60 @@ def _estimate_win_and_peak_deltas(
     win_deltas: dict[tuple[int, int], float],
 ) -> tuple[float, float, float]:
     """Compute ``(d_soft_peak, d_demand_cny, d_gls_win)`` for sparse ``(region, win)`` edits."""
-    problem = snap.problem
+    if not win_deltas:
+        return 0.0, 0.0, 0.0
+    pc = snap.pc
     windows = snap.candidate.evaluation.windows
     ref = snap.ref
     cfg = snap.config
-    pen = snap.penalties
+    thr = cfg.soft_peak_threshold
+    inv_omt = 1.0 / (1.0 - thr)
+    gls_thr_ratio = cfg.gls_peak_threshold
+    pen_vals = snap.penalties.values
+    has_pen = bool(pen_vals)
 
     d_soft_peak = 0.0
     d_gls_win = 0.0
     touched_regions: dict[int, dict[int, float]] = {}
 
     for (r, w_idx), dp in win_deltas.items():
-        if abs(dp) <= 1e-12:
+        if -1e-12 < dp < 1e-12:
             continue
         avgs = windows[r] if r < len(windows) else ()
         old_p = avgs[w_idx] if w_idx < len(avgs) else 0.0
-        new_p = max(0.0, old_p + dp)
-        touched_regions.setdefault(r, {})[w_idx] = new_p
+        new_p = old_p + dp
+        if new_p < 0.0:
+            new_p = 0.0
+        reg_map = touched_regions.get(r)
+        if reg_map is None:
+            touched_regions[r] = {w_idx: new_p}
+        else:
+            reg_map[w_idx] = new_p
 
-        rp = ref.ref_peaks[r]
-        if rp > 1e-12:
+        inv_rp = ref.inv_ref_peaks[r]
+        if inv_rp > 0.0:
             dw = ref.dem_weights[r]
             alpha_r = snap.field.alpha_windows[r] if r < len(snap.field.alpha_windows) else ()
-            a_rw = alpha_r[w_idx] if w_idx < len(alpha_r) else (alpha_r[-1] if alpha_r else 1.0)
-            old_cell = _soft_peak_cell(old_p, rp, cfg.soft_peak_threshold)
-            new_cell = _soft_peak_cell(new_p, rp, cfg.soft_peak_threshold)
-            d_soft_peak += dw * a_rw * (new_cell - old_cell)
+            n_ar = len(alpha_r)
+            a_rw = alpha_r[w_idx] if w_idx < n_ar else (alpha_r[-1] if n_ar else 1.0)
+            old_cell = _soft_peak_cell(old_p, inv_rp, thr, inv_omt)
+            new_cell = _soft_peak_cell(new_p, inv_rp, thr, inv_omt)
+            if new_cell != old_cell:
+                d_soft_peak += dw * a_rw * (new_cell - old_cell)
 
-            gls_p = pen.get(("win", r, w_idx))
-            if gls_p > 0:
-                thr = cfg.gls_peak_threshold * rp
-                was_active = old_p >= thr
-                now_active = new_p >= thr
-                if was_active != now_active:
-                    d_gls_win += float(gls_p) if now_active else -float(gls_p)
-                elif was_active:
-                    # Continuous directional gradient inside a penalized peak window
-                    d_gls_win += float(gls_p) * (dp / rp)
+            if has_pen:
+                gls_p = pen_vals.get(("win", r, w_idx), 0)
+                if gls_p > 0:
+                    abs_thr = gls_thr_ratio * ref.ref_peaks[r]
+                    was_active = old_p >= abs_thr
+                    now_active = new_p >= abs_thr
+                    if was_active != now_active:
+                        d_gls_win += float(gls_p) if now_active else -float(gls_p)
+                    elif was_active:
+                        d_gls_win += float(gls_p) * (dp * inv_rp)
 
     d_demand_cny = 0.0
+    reg_dem_rate = pc.reg_dem_rate
     for r, overrides in touched_regions.items():
         avgs = windows[r] if r < len(windows) else ()
         old_peak = snap.win_peaks[r] if r < len(snap.win_peaks) else 0.0
@@ -988,88 +1114,101 @@ def _estimate_win_and_peak_deltas(
             cand_p = overrides.get(w_idx, val)
             if cand_p > new_peak:
                 new_peak = cand_p
+        n_avgs = len(avgs)
         for w_idx, val in overrides.items():
-            if w_idx >= len(avgs) and val > new_peak:
+            if w_idx >= n_avgs and val > new_peak:
                 new_peak = val
-        d_demand_cny += problem.regions[r].demand_rate * (new_peak - old_peak)
+        if new_peak != old_peak:
+            d_demand_cny += reg_dem_rate[r] * (new_peak - old_peak)
 
     return d_soft_peak, d_demand_cny, d_gls_win
 
 
 def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
     """Fast O(1) first-order estimate of ``H_theta(move) - H_theta(current)``."""
-    problem = snap.problem
+    pc = snap.pc
     w = snap.field.weights
     ref = snap.ref
     ev = snap.candidate.evaluation
-    pen = snap.penalties
+    pen_vals = snap.penalties.values
+    has_pen = bool(pen_vals)
 
     if move.os_shift is not None:
-        op, tgt_op, direction = move.os_shift
+        op, tgt_op, direction, _, _ = move.os_shift
         m = snap.candidate.genotype.ms[op]
-        reg = problem.instances[m].region
-        prof_op = problem.profile(op)
-        prof_tgt = problem.profile(tgt_op)
-        server = problem.instances[m]
-        conflict = (prof_op.compute + prof_tgt.compute > 1.0 + 1e-9) or (
-            prof_op.vram + prof_tgt.vram > server.vram + 1e-9
+        reg = pc.mach_region[m]
+        dur_op = pc.op_dur[op]
+        dur_tgt = pc.op_dur[tgt_op]
+        conflict = (pc.op_comp[op] + pc.op_comp[tgt_op] > 1.0 + 1e-9) or (
+            pc.op_vram[op] + pc.op_vram[tgt_op] > pc.mach_vram[m] + 1e-9
         )
         a_op = snap.starts[op]
-        a_tgt, b_tgt = snap.starts[tgt_op], snap.ends[tgt_op]
+        a_tgt = snap.starts[tgt_op]
+        b_tgt = snap.ends[tgt_op]
         est_op = a_op - snap.waits[op]
 
         if direction < 0:
-            # Moving op earlier before tgt_op (Smith's rule when op is shorter than tgt_op)
-            new_a_op = max(est_op, a_tgt)
-            reclaim = max(0.0, a_op - new_a_op)
-            new_a_tgt = (new_a_op + prof_op.duration) if conflict else a_tgt
-            push_tgt = max(0.0, new_a_tgt - a_tgt)
-            op_mult = 1.5 if op % 2 == 0 else 1.0
-            tgt_mult = 1.5 if tgt_op % 2 == 0 else 1.0
+            new_a_op = est_op if est_op >= a_tgt else a_tgt
+            reclaim = a_op - new_a_op
+            if reclaim < 0.0:
+                reclaim = 0.0
+            new_a_tgt = (new_a_op + dur_op) if conflict else a_tgt
+            push_tgt = new_a_tgt - a_tgt
+            if push_tgt < 0.0:
+                push_tgt = 0.0
+            op_mult = 1.0 if (op & 1) else 1.5
+            tgt_mult = 1.0 if (tgt_op & 1) else 1.5
             d_flow = tgt_mult * push_tgt - op_mult * reclaim
         else:
-            # Moving op later after tgt_op: if tgt_op was waiting on op (or op is longer
-            # than tgt_op in a tight queue), tgt_op starts earlier (Smith's rule!).
             est_tgt = a_tgt - snap.waits[tgt_op]
             if conflict and a_tgt >= a_op - 1e-6:
-                new_a_tgt = max(est_tgt, a_op)
-                tgt_reclaim = max(0.0, a_tgt - new_a_tgt)
-                new_a_op = max(a_op, new_a_tgt + prof_tgt.duration)
-                push_op = max(0.0, new_a_op - a_op)
-                op_mult = 1.5 if op % 2 == 0 else 1.0
-                tgt_mult = 1.5 if tgt_op % 2 == 0 else 1.0
+                new_a_tgt = est_tgt if est_tgt >= a_op else a_op
+                tgt_reclaim = a_tgt - new_a_tgt
+                if tgt_reclaim < 0.0:
+                    tgt_reclaim = 0.0
+                cand_op = new_a_tgt + dur_tgt
+                new_a_op = a_op if a_op >= cand_op else cand_op
+                push_op = new_a_op - a_op
+                if push_op < 0.0:
+                    push_op = 0.0
+                op_mult = 1.0 if (op & 1) else 1.5
+                tgt_mult = 1.0 if (tgt_op & 1) else 1.5
                 d_flow = op_mult * push_op - tgt_mult * tgt_reclaim
             else:
-                new_a_op = max(a_op, b_tgt) if conflict else max(a_op, a_tgt)
-                push_op = max(0.0, new_a_op - a_op)
+                bound = b_tgt if conflict else a_tgt
+                new_a_op = a_op if a_op >= bound else bound
+                push_op = new_a_op - a_op
+                if push_op < 0.0:
+                    push_op = 0.0
                 new_a_tgt = a_tgt
-                op_mult = 1.5 if op % 2 == 0 else 1.0
+                op_mult = 1.0 if (op & 1) else 1.5
                 d_flow = op_mult * push_op
 
         win_deltas: dict[tuple[int, int], float] = {}
         d_tou = 0.0
         for o_id, old_a, new_a, dur in (
-            (op, a_op, new_a_op, prof_op.duration),
-            (tgt_op, a_tgt, new_a_tgt, prof_tgt.duration),
+            (op, a_op, new_a_op, dur_op),
+            (tgt_op, a_tgt, new_a_tgt, dur_tgt),
         ):
-            if abs(new_a - old_a) <= 1e-9:
+            if -1e-9 < new_a - old_a < 1e-9:
                 continue
-            op_kw = problem.load_kw(o_id, m)
+            op_kw = pc.load_kw(o_id, m)
             if op_kw <= 0.0:
-                op_kw = problem.floor_kw(m) * 0.5
-            for w_idx, frac in _window_overlaps(old_a, old_a + dur):
-                win_deltas[(reg, w_idx)] = win_deltas.get((reg, w_idx), 0.0) - op_kw * frac
-            for w_idx, frac in _window_overlaps(new_a, new_a + dur):
-                win_deltas[(reg, w_idx)] = win_deltas.get((reg, w_idx), 0.0) + op_kw * frac
-            old_price = _tariff_at(problem, reg, old_a + 0.5 * dur)
-            new_price = _tariff_at(problem, reg, new_a + 0.5 * dur)
-            d_tou += op_kw * (new_price - old_price) * (dur / 3600.0)
+                op_kw = pc.mach_floor[m] * 0.5
+            _add_window_delta(win_deltas, reg, old_a, old_a + dur, -op_kw)
+            _add_window_delta(win_deltas, reg, new_a, new_a + dur, op_kw)
+            old_price = pc.tariff_at(reg, old_a + 0.5 * dur)
+            new_price = pc.tariff_at(reg, new_a + 0.5 * dur)
+            if new_price != old_price:
+                d_tou += op_kw * (new_price - old_price) * (dur * INV_3600)
 
         d_soft_peak, d_demand, d_gls_win = _estimate_win_and_peak_deltas(snap, win_deltas)
         d_gls_mach = 0.0
-        gls_m = pen.get(("mach", m, 0))
-        if gls_m > 0 and d_flow < 0.0:
-            d_gls_mach = -float(gls_m) * min(1.0, (-d_flow) / max(prof_op.duration, 1.0))
+        if has_pen and d_flow < 0.0:
+            gls_m = pen_vals.get(("mach", m, 0), 0)
+            if gls_m > 0:
+                ratio = (-d_flow) / (dur_op if dur_op > 1.0 else 1.0)
+                d_gls_mach = -float(gls_m) * (1.0 if ratio > 1.0 else ratio)
 
         new_tch = _aug_tch(
             ev.flow + d_flow,
@@ -1081,106 +1220,123 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
         return (
             (new_tch - snap.base_tch)
             + w.w_peak * d_soft_peak
-            + w.w_tou * (d_tou / ref.bill_scale)
+            + w.w_tou * (d_tou * ref.inv_bill_scale)
             + w.eta_gls * (d_gls_win + d_gls_mach)
         )
 
-    # MS move (M2_INTRA, M3_DONOR, M3_REGION)
+    # MS move (M2_INTRA, M3_DONOR, M3_REGION) — zero Genotype copy needed!
     u = move.job
-    job = problem.jobs[u]
     op_p = 2 * u
-    op_d = 2 * u + 1
+    op_d = op_p + 1
     old_ms = snap.candidate.genotype.ms
-    new_ms = move.genotype.ms
+    old_p = old_ms[op_p]
+    old_d = old_ms[op_d]
+    new_p = old_p
+    new_d = old_d
+    for ch_op, _, ch_nm in move.ms_changes:
+        if ch_op == op_p:
+            new_p = ch_nm
+        elif ch_op == op_d:
+            new_d = ch_nm
 
     # Exact KV delay delta
     d_kv = 0.0
     d_gls_kv = 0.0
-    if job.kv_delay > 0.0:
-        was_split = old_ms[op_p] != old_ms[op_d]
-        now_split = new_ms[op_p] != new_ms[op_d]
+    kv = pc.job_kv[u]
+    if kv > 0.0:
+        was_split = old_p != old_d
+        now_split = new_p != new_d
         if was_split != now_split:
-            d_kv = job.kv_delay if now_split else -job.kv_delay
-            gls_k = pen.get(("kv", u, 0))
-            if gls_k > 0:
-                d_gls_kv = float(gls_k) if now_split else -float(gls_k)
+            d_kv = kv if now_split else -kv
+            if has_pen:
+                gls_k = pen_vals.get(("kv", u, 0), 0)
+                if gls_k > 0:
+                    d_gls_kv = float(gls_k) if now_split else -float(gls_k)
 
     d_flow = d_kv
     d_tou = 0.0
     d_floor_cny = 0.0
     d_gls_mach = 0.0
     win_deltas = {}
+    starts = snap.starts
+    ends = snap.ends
+    waits = snap.waits
+    mach_ops = snap.mach_ops
+    mach_pends = snap.mach_prefix_max_end
+    mach_region = pc.mach_region
+    mach_floor = pc.mach_floor
+    mean_tariffs = pc.mean_tariffs
+    downstream = snap.op_downstream_queued
 
     for op, old_m, new_m in move.ms_changes:
-        a = snap.starts[op]
-        b = snap.ends[op]
+        a = starts[op]
+        b = ends[op]
         dur = b - a
-        est_op = a - snap.waits[op]
-        # True earliest availability on new_m shifts by d_kv when Decode KV link changes.
+        old_wt = waits[op]
+        est_op = a - old_wt
         if op == op_d and d_kv != 0.0:
-            est_new = max(snap.ends[op_p], est_op + d_kv)
+            est_new = est_op + d_kv
+            end_p = ends[op_p]
+            if end_p > est_new:
+                est_new = end_p
         else:
             est_new = est_op
-        old_reg = problem.instances[old_m].region
-        new_reg = problem.instances[new_m].region
 
-        old_overlaps = any(
-            op_id != op and ob > a and oa < b for oa, ob, op_id in snap.mach_ops[old_m]
-        )
+        old_reg = mach_region[old_m]
+        new_reg = mach_region[new_m]
+        old_overlaps = _has_overlap(mach_ops[old_m], mach_pends[old_m], a, b, op)
         new_overlaps, est_new_wait, pushed_new = _queue_insert_stats(
-            snap.mach_ops[new_m],
+            mach_ops[new_m],
+            mach_pends[new_m],
             est_new,
             dur,
             exclude_op=op,
-            problem=problem,
+            pc=pc,
             machine=new_m,
             check_op=op,
-            waits=snap.waits,
+            waits=waits,
         )
         new_a = est_new + est_new_wait
         new_b = new_a + dur
 
-        # First-order Flow delta: own wait change + downstream queue externality on old_m vs new_m
-        wait_delta = est_new_wait - snap.waits[op]
-        relieved_old = snap.op_downstream_queued[op]
-        queue_ext = (pushed_new - relieved_old) * dur * 0.75
-        d_flow += (1.5 if op % 2 == 0 else 1.0) * wait_delta + queue_ext
+        wait_delta = est_new_wait - old_wt
+        queue_ext = (pushed_new - downstream[op]) * dur * 0.75
+        d_flow += (1.0 if (op & 1) else 1.5) * wait_delta + queue_ext
 
-        # Effective power removed from old_m and added to new_m
-        old_floor_marginal = 0.0 if old_overlaps else problem.floor_kw(old_m)
-        new_floor_marginal = 0.0 if new_overlaps else problem.floor_kw(new_m)
-        old_kw = problem.load_kw(op, old_m) + old_floor_marginal
-        new_kw = problem.load_kw(op, new_m) + new_floor_marginal
+        old_floor_m = 0.0 if old_overlaps else mach_floor[old_m]
+        new_floor_m = 0.0 if new_overlaps else mach_floor[new_m]
+        old_kw = pc.load_kw(op, old_m) + old_floor_m
+        new_kw = pc.load_kw(op, new_m) + new_floor_m
 
-        for w_idx, frac in _window_overlaps(a, b):
-            win_deltas[(old_reg, w_idx)] = win_deltas.get((old_reg, w_idx), 0.0) - old_kw * frac
-        for w_idx, frac in _window_overlaps(new_a, new_b):
-            win_deltas[(new_reg, w_idx)] = win_deltas.get((new_reg, w_idx), 0.0) + new_kw * frac
+        _add_window_delta(win_deltas, old_reg, a, b, -old_kw)
+        _add_window_delta(win_deltas, new_reg, new_a, new_b, new_kw)
 
-        old_p = _tariff_at(problem, old_reg, a + 0.5 * dur)
-        new_p = _tariff_at(problem, new_reg, new_a + 0.5 * dur)
-        d_tou += (new_kw * new_p - old_kw * old_p) * (dur / 3600.0)
+        dur_h = dur * INV_3600
+        old_price = pc.tariff_at(old_reg, a + 0.5 * dur)
+        new_price = pc.tariff_at(new_reg, new_a + 0.5 * dur)
+        d_tou += (new_kw * new_price - old_kw * old_price) * dur_h
 
-        d_floor_cny += (
-            new_floor_marginal * ref.mean_tariffs[new_reg]
-            - old_floor_marginal * ref.mean_tariffs[old_reg]
-        ) * (dur / 3600.0)
+        if new_floor_m != 0.0 or old_floor_m != 0.0:
+            d_floor_cny += (
+                new_floor_m * mean_tariffs[new_reg] - old_floor_m * mean_tariffs[old_reg]
+            ) * dur_h
 
-        if snap.waits[op] > 1e-9 and est_new_wait < snap.waits[op]:
-            gls_om = pen.get(("mach", old_m, 0))
+        if has_pen and old_wt > 1e-9 and est_new_wait < old_wt:
+            gls_om = pen_vals.get(("mach", old_m, 0), 0)
             if gls_om > 0:
-                d_gls_mach -= float(gls_om) * ((snap.waits[op] - est_new_wait) / max(dur, 1.0))
+                d_gls_mach -= float(gls_om) * ((old_wt - est_new_wait) / (dur if dur > 1.0 else 1.0))
 
     d_soft_peak, d_demand, d_gls_win = _estimate_win_and_peak_deltas(snap, win_deltas)
 
     # Exact donor disagreement delta
     d_donor = 0.0
-    if ref.donor_ms is not None and u in ref.donor_diff_set and w.w_donor > 0.0:
-        was_diff = old_ms[op_p] != ref.donor_ms[op_p] or old_ms[op_d] != ref.donor_ms[op_d]
-        now_diff = new_ms[op_p] != ref.donor_ms[op_p] or new_ms[op_d] != ref.donor_ms[op_d]
+    donor_ms = ref.donor_ms
+    if donor_ms is not None and u in ref.donor_diff_set and w.w_donor > 0.0:
+        was_diff = old_p != donor_ms[op_p] or old_d != donor_ms[op_d]
+        now_diff = new_p != donor_ms[op_p] or new_d != donor_ms[op_d]
         if was_diff != now_diff:
             gu = snap.field.gamma_jobs[u] if u < len(snap.field.gamma_jobs) else 1.0
-            d_donor = (gu / ref.donor_denom) if now_diff else -(gu / ref.donor_denom)
+            d_donor = (gu * ref.inv_donor_denom) if now_diff else -(gu * ref.inv_donor_denom)
 
     new_tch = _aug_tch(
         ev.flow + d_flow,
@@ -1192,9 +1348,9 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
     return (
         (new_tch - snap.base_tch)
         + w.w_peak * d_soft_peak
-        + w.w_tou * (d_tou / ref.bill_scale)
-        + w.w_kv * (d_kv / ref.span_f)
-        + w.w_floor * (d_floor_cny / ref.bill_scale)
+        + w.w_tou * (d_tou * ref.inv_bill_scale)
+        + w.w_kv * (d_kv * ref.inv_span_f)
+        + w.w_floor * (d_floor_cny * ref.inv_bill_scale)
         + w.w_donor * d_donor
         + w.eta_gls * (d_gls_win + d_gls_mach + d_gls_kv)
     )
@@ -1205,14 +1361,15 @@ def update_gls_penalties(snap: _StepSnapshot) -> tuple[str, int, int] | None:
     if snap.field.weights.eta_gls <= 0.0:
         return None
     active = _active_gls_features(
-        snap.problem, snap.candidate, snap.ref, snap.config, snap.mach_wait
+        snap.pc, snap.candidate, snap.ref, snap.config, snap.mach_wait
     )
     if not active:
         return None
     best_feat: tuple[str, int, int] | None = None
     best_ratio = -1.0
+    pen_get = snap.penalties.values.get
     for feat, utility in active.items():
-        ratio = utility / (1.0 + snap.penalties.get(feat))
+        ratio = utility / (1.0 + pen_get(feat, 0))
         if ratio > best_ratio:
             best_ratio = ratio
             best_feat = feat
@@ -1264,21 +1421,41 @@ def run_npgls_trajectory(
     stopped_reason = "completed"
     shuf_ai = model.mode == "shuf_ai"
 
+    # Cache snapshot across stall steps where `current` did not change (only GLS penalties rose).
+    cached_snap: _StepSnapshot | None = None
+
     for step in range(cfg.steps):
         if deadline is not None and deadline():
             stopped_reason = "deadline"
             break
 
         tg0 = timer()
-        snap = _build_step_snapshot(problem, current, context, field, penalties, ref, cfg)
+        if cached_snap is None or cached_snap.candidate is not current:
+            snap = _build_step_snapshot(problem, current, context, field, penalties, ref, cfg)
+            cached_snap = snap
+        else:
+            snap = cached_snap
         focus = select_focus_jobs(snap, cfg.focus_jobs, rng=rng, shuffle_scores=shuf_ai)
-        all_moves = generate_atomic_moves(snap, focus, rng)
-        candidates = [mv for mv in all_moves if mv.genotype not in seen_genotypes]
+        candidates = generate_atomic_moves(snap, focus, rng, materialize=False)
         gen_s += timer() - tg0
+
+        cur_pot = exact_augmented_potential(
+            problem,
+            current,
+            frame,
+            context,
+            field,
+            penalties,
+            cfg,
+            ref=ref,
+            busy_secs=snap.mach_busy_sec,
+            mach_wait=snap.mach_wait,
+        )
 
         if not candidates:
             bumped = update_gls_penalties(snap)
             stalls += 1
+            pot_after = cur_pot + (field.weights.eta_gls if bumped is not None else 0.0)
             step_logs.append(
                 NPGLSStepTelemetry(
                     step=step,
@@ -1287,12 +1464,8 @@ def run_npgls_trajectory(
                     best_est_delta=0.0,
                     accepted=False,
                     accepted_kind=None,
-                    potential_before=exact_augmented_potential(
-                        problem, current, frame, context, field, penalties, cfg, ref=ref
-                    ),
-                    potential_after=exact_augmented_potential(
-                        problem, current, frame, context, field, penalties, cfg, ref=ref
-                    ),
+                    potential_before=cur_pot,
+                    potential_after=pot_after,
                     bill_delta=0.0,
                     flow_delta=0.0,
                     gls_bumped=bumped is not None,
@@ -1310,27 +1483,59 @@ def run_npgls_trajectory(
             rng.shuffle(scored)
         else:
             scored.sort(key=lambda item: (item[0], item[1]))
-        chosen = scored[: cfg.eval_budget]
-        best_est = chosen[0][0]
+
+        # Materialize ONLY the top unseen genotypes needed for Level-2 exact verification.
+        base_g = current.genotype
+        chosen: list[tuple[float, AtomicMove, Genotype]] = []
+        for est_val, _, mv in scored:
+            g = materialize_move(base_g, mv)
+            if g in seen_genotypes:
+                continue
+            chosen.append((est_val, mv, g))
+            if len(chosen) >= cfg.eval_budget:
+                break
         screen_s += timer() - ts0
 
-        cur_pot = exact_augmented_potential(
-            problem, current, frame, context, field, penalties, cfg, ref=ref
-        )
+        if not chosen:
+            bumped = update_gls_penalties(snap)
+            stalls += 1
+            pot_after = cur_pot + (field.weights.eta_gls if bumped is not None else 0.0)
+            step_logs.append(
+                NPGLSStepTelemetry(
+                    step=step,
+                    moves_generated=len(candidates),
+                    moves_evaluated=0,
+                    best_est_delta=0.0,
+                    accepted=False,
+                    accepted_kind=None,
+                    potential_before=cur_pot,
+                    potential_after=pot_after,
+                    bill_delta=0.0,
+                    flow_delta=0.0,
+                    gls_bumped=bumped is not None,
+                    entrants=0,
+                )
+            )
+            if stalls >= cfg.max_stalls or bumped is None:
+                stopped_reason = "exhausted"
+                break
+            continue
+
+        best_est = chosen[0][0]
         step_before_ids = {id(m) for m in archive.members}
         best_child: Candidate | None = None
         best_kind: str | None = None
         best_pot = cur_pot
         evals_this_step = 0
 
-        for _, _, mv in chosen:
+        for _, mv, g in chosen:
             if deadline is not None and deadline():
                 stopped_reason = "deadline"
                 break
-            seen_genotypes.add(mv.genotype)
+            seen_genotypes.add(g)
             te0 = timer()
             try:
-                child = gateway.evaluate(mv.genotype, origin=f"LSV2:NPGLS_{mv.kind}")
+                child = gateway.evaluate(g, origin=f"LSV2:NPGLS_{mv.kind}")
             except (EvaluationCapReached, CommitDeadlineReached):
                 exact_s += timer() - te0
                 stopped_reason = "budget"
@@ -1357,6 +1562,7 @@ def run_npgls_trajectory(
                 plateau_steps += 1
                 had_plateau_step = True
             current = best_child
+            cached_snap = None
             accepted_moves += 1
             accepted_by_kind[best_kind] = accepted_by_kind.get(best_kind, 0) + 1
             stalls = 0
@@ -1379,9 +1585,7 @@ def run_npgls_trajectory(
         else:
             bumped = update_gls_penalties(snap)
             stalls += 1
-            pot_after = exact_augmented_potential(
-                problem, current, frame, context, field, penalties, cfg, ref=ref
-            )
+            pot_after = cur_pot + (field.weights.eta_gls if bumped is not None else 0.0)
             step_logs.append(
                 NPGLSStepTelemetry(
                     step=step,
@@ -1450,6 +1654,7 @@ __all__ = [
     "estimate_move_delta",
     "exact_augmented_potential",
     "generate_atomic_moves",
+    "materialize_move",
     "run_npgls_trajectory",
     "select_focus_jobs",
     "update_gls_penalties",
