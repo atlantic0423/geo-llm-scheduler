@@ -236,7 +236,10 @@ class GuidedVariation:
     group_proposal: Callable[..., Genotype | None] | None = None
     group_coexist: bool = False
     group_min_share: float = 0.20
-    group_max_share: float = 0.85
+    group_max_share: float = 0.65
+    group_budget_soft_cap: float = 0.08
+    group_budget_hard_cap: float = 0.14
+    group_overhead_seconds: float = 0.0
     slots: int = 0
     cells: dict[tuple[str, str], Cell] = field(default_factory=dict)
     guided_bins: list[PathBin] = field(default_factory=lambda: [PathBin() for _ in range(10)])
@@ -249,6 +252,11 @@ class GuidedVariation:
     def __post_init__(self) -> None:
         if not 0.0 <= self.group_min_share <= self.group_max_share <= 1.0:
             raise ValueError("Invalid group coexistence share bounds")
+        if (
+            self.group_budget_soft_cap < 0.0
+            or self.group_budget_hard_cap < self.group_budget_soft_cap
+        ):
+            raise ValueError("Invalid group budget cap bounds")
         self.rates = PathRates(self.options.tau_seconds)
         self.group_rates = PathRates(self.options.tau_seconds)
         self.t0 = self.timer() if self.options.timed else 0.0
@@ -256,6 +264,25 @@ class GuidedVariation:
 
     def group_share(self, now: float) -> float:
         """Adaptive share of guided slots routed to ``group_proposal`` under coexistence."""
+        effective_max = self.group_max_share
+        budget = self.config.seconds
+        if (
+            budget is not None
+            and budget > 0.0
+            and self.group_budget_hard_cap > self.group_budget_soft_cap
+            and self.group_overhead_seconds > 0.0
+        ):
+            frac = self.group_overhead_seconds / budget
+            if frac > self.group_budget_soft_cap:
+                t = min(
+                    1.0,
+                    (frac - self.group_budget_soft_cap)
+                    / (self.group_budget_hard_cap - self.group_budget_soft_cap),
+                )
+                effective_max = self.group_max_share - t * (
+                    self.group_max_share - self.group_min_share
+                )
+        neutral = min(effective_max, max(self.group_min_share, 0.5))
         f = self.group_rates._factor(now)
         sg = self.group_rates.seconds["g"] * f
         so = self.group_rates.seconds["o"] * f
@@ -268,13 +295,21 @@ class GuidedVariation:
             or so < self.options.warmup_seconds
             or (rho_g <= 0.0 and rho_o <= 0.0)
         ):
-            return 0.5
+            return neutral
         if rho_g <= 0.0:
             return self.group_min_share
-        if rho_o <= 0.0:
-            return self.group_max_share
-        ratio = (rho_g / rho_o) ** self.options.gamma
-        return min(self.group_max_share, max(self.group_min_share, 0.5 * ratio))
+        sec_ord = self.rates.seconds["o"]
+        rho_ord = (
+            self.rates.gain["o"] / sec_ord
+            if sec_ord > 0.0 and sec_ord * self.rates._factor(now) >= self.options.warmup_seconds
+            else 0.0
+        )
+        # Anchor zero-TDR stalls against ordinary MOEA/D productivity to avoid lock-in.
+        rho_ref = max(rho_o, 0.5 * rho_ord)
+        if rho_ref <= 0.0:
+            return min(effective_max, max(self.group_min_share, 0.5 * (neutral + effective_max)))
+        raw_share = rho_g / (rho_g + rho_ref)
+        return min(effective_max, max(self.group_min_share, raw_share))
 
     # ---------------- policy ----------------
     def mode_for(self, direction: int, rng: Any) -> str:
@@ -372,6 +407,9 @@ class GuidedVariation:
                     self.group_attempts += 1
                 g_start = self.timer() if (timed and coexist) else 0.0
                 draft = self.group_proposal(population, subproblem, lambdas, gateway, streams)
+                prop_end = self.timer() if (timed and coexist) else 0.0
+                if coexist and timed:
+                    self.group_overhead_seconds += max(0.0, prop_end - g_start)
                 if draft is not None:
                     before = gateway.archive.insertions
                     child = gateway.evaluate(draft)
@@ -388,9 +426,10 @@ class GuidedVariation:
                     return None
                 self.group_fallbacks += 1
                 if timed:
-                    g_end = self.timer()
-                    self.group_rates.observe("g", max(0.0, g_end - g_start), 0.0, g_end - self.t0)
-                tdr_start = self.timer() if timed else 0.0
+                    self.group_rates.observe(
+                        "g", max(0.0, prop_end - g_start), 0.0, prop_end - self.t0
+                    )
+                tdr_start = prop_end
             else:
                 tdr_start = start
             self.tdr_coexist_attempts += 1

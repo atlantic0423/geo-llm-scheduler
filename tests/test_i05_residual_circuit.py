@@ -904,17 +904,82 @@ def test_guided_variation_coexist_adapts_share_falls_back_and_preserves_base_rng
     assert coexist_gv.group_share(1.0) == 0.5
     coexist_gv.group_rates.observe("g", 6.0, 1.2, 6.0)
     coexist_gv.group_rates.observe("o", 6.0, 0.3, 6.0)
-    assert coexist_gv.group_share(6.0) == pytest.approx(0.85)
-    coexist_gv.group_rates.observe("o", 6.0, 4.8, 7.0)
+    assert coexist_gv.group_share(6.0) == pytest.approx(0.65)
+    coexist_gv.group_rates.observe("o", 6.0, 10.0, 7.0)
     assert coexist_gv.group_share(7.0) == pytest.approx(0.20)
+
+    # Smooth proportional response, anti-lock-in against rho_ord, calm stall nudge, and budget pullback.
+    smooth_gv = GuidedVariation(
+        cfg,
+        opt,
+        timer=lambda: clock[0],
+        group_proposal=lambda *_: None,
+        group_coexist=True,
+    )
+    smooth_gv.group_rates.observe("g", 6.0, 1.3, 6.0)
+    smooth_gv.group_rates.observe("o", 6.0, 1.0, 6.0)
+    assert smooth_gv.group_share(6.0) == pytest.approx(1.3 / 2.3)
+
+    anti_lock_gv = GuidedVariation(
+        cfg,
+        opt,
+        timer=lambda: clock[0],
+        group_proposal=lambda *_: None,
+        group_coexist=True,
+    )
+    anti_lock_gv.group_rates.observe("g", 6.0, 0.12, 6.0)  # rho_g = 0.02
+    anti_lock_gv.group_rates.observe("o", 6.0, 0.0, 6.0)  # rho_o = 0.0
+    assert anti_lock_gv.group_share(6.0) == pytest.approx(0.575)
+    anti_lock_gv.rates.observe("o", 6.0, 1.8, 6.0)  # rho_ord = 0.30 -> rho_ref = 0.15
+    assert anti_lock_gv.group_share(6.0) == pytest.approx(0.20)
+    anti_lock_gv.group_rates.observe("g", 6.0, 6.0, 7.0)  # strong g still reaches 0.65 ceiling
+    assert anti_lock_gv.group_share(7.0) == pytest.approx(0.65)
+
+    budget_gv = GuidedVariation(
+        Config(population=3, neighborhood=2, seconds=100.0),
+        opt,
+        timer=lambda: clock[0],
+        group_proposal=lambda *_: None,
+        group_coexist=True,
+    )
+    budget_gv.group_rates.observe("g", 6.0, 2.4, 6.0)
+    budget_gv.group_rates.observe("o", 6.0, 0.1, 6.0)
+    budget_gv.group_overhead_seconds = 8.0
+    assert budget_gv.group_share(6.0) == pytest.approx(0.65)
+    budget_gv.group_overhead_seconds = 11.0
+    assert budget_gv.group_share(6.0) == pytest.approx(0.425)
+    budget_gv.group_overhead_seconds = 14.0
+    assert budget_gv.group_share(6.0) == pytest.approx(0.20)
+
+    warmup_budget_gv = GuidedVariation(
+        Config(population=3, neighborhood=2, seconds=100.0),
+        opt,
+        timer=lambda: clock[0],
+        group_proposal=lambda *_: None,
+        group_coexist=True,
+    )
+    warmup_budget_gv.group_overhead_seconds = 14.0
+    assert warmup_budget_gv.group_share(1.0) == pytest.approx(0.20)
+
+    with pytest.raises(ValueError, match="Invalid group budget cap bounds"):
+        GuidedVariation(cfg, opt, group_budget_soft_cap=-0.1)
+    with pytest.raises(ValueError, match="Invalid group budget cap bounds"):
+        GuidedVariation(cfg, opt, group_budget_soft_cap=0.10, group_budget_hard_cap=0.05)
+
+    # Fallback path charges only group_proposal time to group_overhead_seconds.
+    fb_clock = [0.0]
+
+    def slow_none(*_args: object) -> None:
+        fb_clock[0] += 1.5
+        return None
 
     # Pick deterministic seed whose first I05:mix draw is < 0.5.
     fb_opt = GuidedOptions(probability=1.0, p_probe=1.0, warmup_seconds=5.0, controller="switch")
     fb_gv = GuidedVariation(
         cfg,
         fb_opt,
-        timer=lambda: clock[0],
-        group_proposal=lambda *_: None,
+        timer=lambda: fb_clock[0],
+        group_proposal=slow_none,
         group_coexist=True,
     )
     seed = next(s for s in range(1, 50) if RNGManager(s).stream("I05:mix").random() < 0.5)
@@ -922,6 +987,8 @@ def test_guided_variation_coexist_adapts_share_falls_back_and_preserves_base_rng
     assert fb_gv.group_attempts == 1
     assert fb_gv.group_fallbacks == 1
     assert fb_gv.tdr_coexist_attempts == 1
+    assert fb_gv.group_overhead_seconds == pytest.approx(1.5)
+    assert fb_gv.group_rates.seconds["g"] == pytest.approx(1.5)
     assert child is not None and child.evaluation.feasible
 
 
