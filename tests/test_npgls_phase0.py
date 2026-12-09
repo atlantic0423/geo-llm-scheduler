@@ -772,4 +772,153 @@ def test_physics_proxy_coexecutable_floor_os_priority_and_cmax_idle():
     assert len(filtered.pair_weight) == 0
 
 
+def test_guided_group_proposal_i05_attribution_and_n7_isolation():
+    """Verify GuidedVariation.last_used_group routes structural I05 children to B-DIFF & N7 bucket."""
+    from geo_llm_scheduler.lsv2.guided_variation import GuidedOptions, GuidedVariation
+
+    problem = _heavy_kv_region_problem()
+    cfg = Config(population=8, neighborhood=4, generations=2, seconds=20.0, seed=11)
+    g0 = Genotype((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 2, 3, 0, 1, 2, 3))
+    g1 = Genotype((0, 0, 1, 1, 2, 2, 3, 3), (0, 0, 1, 1, 2, 2, 3, 3))
+    c0 = _eval_candidate(problem, g0)
+    arch = Archive()
+    arch.consider(c0)
+    gw = EvaluationGateway(problem, arch)
+    pop = [c0] * 8
+    streams = RNGManager(11)
+
+    cal = {"rho": 0.001, "h": 0.01, "w_cutoff": 1.5}
+    search = s4_decouple.make_search(s4_decouple.TERMINAL, cfg, cal)
+    with_moead(
+        search,
+        MoeadOptions(
+            terminal_ops=("A7", "A8"),
+            seed_mode="b_diff",
+            ls_engine="npgls",
+            share_mode="equimarginal",
+            isolate_i05_bucket=True,
+        ),
+    )
+    assert isinstance(search, MoeadMixin)
+    search._setup(pop, gw, streams)
+    search.frame = FrozenFrame.of([c0.evaluation.objectives])
+
+    seen_flag: list[bool] = []
+
+    def fake_group_proposal(*_args):
+        return g1
+
+    guided = GuidedVariation(
+        cfg,
+        GuidedOptions(probability=1.0, controller="fixed", record_paths=False),
+        gain_probe=search.last_gain,
+        group_proposal=fake_group_proposal,
+        group_coexist=False,
+    )
+    search.guided = guided
+
+    orig_sink = gw.candidate_sink
+
+    def spy_sink(cand: Candidate) -> None:
+        seen_flag.append(guided.last_used_group)
+        if orig_sink is not None:
+            orig_sink(cand)
+
+    gw.candidate_sink = spy_sink
+
+    lambdas = tuple((i / 7.0, 1.0 - i / 7.0) for i in range(8))
+    child = guided(pop, 0, (0, 1, 2, 3), lambdas, gw, streams)
+    assert child is not None
+    assert child.origin == "structural"
+    assert seen_flag == [True]
+    assert guided.last_used_group is False
+    assert search._b_diff_selector is not None
+    assert sum(search._b_diff_selector._i05_calls) > 0.0
+    assert search._mgain["evo"] == 0.0
+
+
+def test_phase2_lp_dual_extraction_weights_and_smoke_wiring(tmp_path: Path):
+    """Test read-only ShadowPulse dual extraction, weight SHA verification, and Phase 2 wiring."""
+    import json
+
+    from geo_llm_scheduler.lsv2.shadow_lp import ShadowPulse
+    from research.npgls.phase2_e2e import (
+        extract_window_duals_from_pulse,
+        load_frozen_weights,
+        run_phase2_arm,
+        verify_front_exact,
+    )
+
+    # 1. Read-only dual extraction from ShadowPulse ledger
+    pulse = ShadowPulse("early_lp_only", 60.0, Random(7))
+    assert extract_window_duals_from_pulse(pulse, n_regions=2) is None
+    pulse.ledger.append(
+        {
+            "roots": [
+                {
+                    "dual": {
+                        "peak_rows": [[0, 1, -2.0, 0.0], [0, 3, -4.0, 0.0], [1, 2, -0.5, 0.0]]
+                    }
+                }
+            ]
+        }
+    )
+    pulse.ledger.append({"roots": [{"dual": {"peak_rows": [[0, 0, 0.0, 1.0]]}}]})
+    duals = extract_window_duals_from_pulse(pulse, n_regions=2)
+    assert duals is not None
+    assert len(duals) == 2
+    assert duals[0] == pytest.approx((0.0, 0.5, 0.0, 1.0), abs=1e-12)
+    assert duals[1] == pytest.approx((0.0, 0.0, 1.0), abs=1e-12)
+
+    # 2. Frozen weight loading and SHA mismatch guard
+    lw = LearnedWeights.zeros(hidden=8)
+    w_file = tmp_path / "weights.json"
+    w_file.write_text(json.dumps(lw.to_dict()), encoding="utf-8")
+    loaded, digest = load_frozen_weights(w_file)
+    assert loaded == lw and len(digest) == 64
+    with pytest.raises(ValueError, match="SHA256"):
+        load_frozen_weights(w_file, expected_sha256="0" * 64)
+
+    # 3. End-to-end Phase 2 arm wiring with LP dual provider + independent exact check
+    dev_f02 = Path(
+        r"E:\LLM调度\outputs\stress_bench_v2_dev_20261129\dev_30\F02_50.json"
+    )
+    if dev_f02.exists():
+        problem = load_instance(dev_f02)
+    else:
+        tariffs = (Tariff(0.0, 1800.0, 0.4), Tariff(1800.0, 86400.0, 1.2))
+        problem = ProblemInstance(
+            jobs=tuple(
+                Job(f"j{u}", 0.0, Profile(30.0 + u, 0.3, 3.0), Profile(50.0 + u, 0.3, 3.0), 40.0)
+                for u in range(16)
+            ),
+            regions=(Region("r0", tariffs, demand_rate=20.0), Region("r1", tariffs, demand_rate=15.0)),
+            instances=(
+                ServingInstance("r0_m0", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
+                ServingInstance("r0_m1", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
+                ServingInstance("r1_m0", 1, 16.0, idle_kw=1.0, active_kw=9.0, phases=(0, 1)),
+                ServingInstance("r1_m1", 1, 16.0, idle_kw=1.0, active_kw=9.0, phases=(0, 1)),
+            ),
+            power_model=PowerModel(beta=0.35, kappa_prefill=0.8, kappa_decode=0.5),
+        )
+    cal = {"rho": 0.001, "h": 0.01, "w_cutoff": 1.5}
+    ledger, raw, p1, lp, tail, front = run_phase2_arm(
+        problem,
+        "NPGLS_B11_LEARNED_DUAL_LP",
+        seed=29101,
+        budget=6.0,
+        calibration=cal,
+        weights=lw,
+        weights_sha256=digest,
+        lp_dual_gain=0.35,
+    )
+    assert ledger["commits_after_deadline"] == 0
+    assert ledger["weights_sha256"] == digest
+    assert len(ledger["slots"]) == 8
+    assert len(front) >= 1
+    checked, mismatches = verify_front_exact(problem, front)
+    assert checked == len(front) and mismatches == 0
+
+
+
 

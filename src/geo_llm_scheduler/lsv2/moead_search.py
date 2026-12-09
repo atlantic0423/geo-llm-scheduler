@@ -190,6 +190,7 @@ class MoeadOptions:
     npgls_use_gls: bool = True
     npgls_mode: str = "phys_only"
     npgls_weights: LearnedWeights | None = None
+    npgls_lp_dual_gain: float = 0.0
     b_diff_shuffle_donor: bool = False
     isolate_i05_bucket: bool = False
 
@@ -202,6 +203,8 @@ class MoeadOptions:
             raise ValueError("npgls_mode='learned' requires npgls_weights")
         if self.npgls_steps < 1 or self.npgls_focus_jobs < 1 or self.npgls_eval_budget < 1:
             raise ValueError("N-PGLS steps, focus_jobs, and eval_budget must be >= 1")
+        if self.npgls_lp_dual_gain < 0.0:
+            raise ValueError("N-PGLS LP dual gain must be non-negative")
         if self.terminal_gate is not None and self.terminal_gate not in POLICIES:
             raise ValueError("Unknown terminal gate")
         if self.continuation not in CONTINUATIONS:
@@ -318,10 +321,12 @@ class MoeadMixin:
                 mode=options.npgls_mode,
                 learned=options.npgls_weights,
                 use_gls=options.npgls_use_gls,
+                lp_dual_gain=options.npgls_lp_dual_gain,
             )
             if options.ls_engine == "npgls"
             else None
         )
+        self.lp_duals_provider: Callable[[], tuple[tuple[float, ...], ...] | None] | None = None
         self._npgls_config = NPGLSConfig(
             steps=options.npgls_steps,
             focus_jobs=options.npgls_focus_jobs,
@@ -591,6 +596,13 @@ class MoeadMixin:
         base.trajectories += 1
         current = _with_diagnostics(problem, ctx.seed_candidate)
         self._before_execute(current, frame, gateway)
+        lp_duals = (
+            self.lp_duals_provider()
+            if (self.lp_duals_provider is not None and self.moead.npgls_lp_dual_gain > 0.0)
+            else None
+        )
+        if lp_duals is not None:
+            self._mcount("npgls_lp_dual_calibrated")
         res = run_npgls_trajectory(
             problem,
             current,
@@ -602,6 +614,7 @@ class MoeadMixin:
             self._npgls_config,
             deadline=lambda: bool(base._deadline(budget_elapsed())),
             progress=self._budget_fraction(),
+            lp_window_duals=lp_duals,
         )
         replaced = base.reflow(population, gateway, list(res.entrants))
         base.sampler.report(ctx.seed_point, res.hv_gain > 0.0 or bool(res.entrants))
@@ -757,6 +770,11 @@ class MoeadMixin:
             origin.startswith("I05")
             or origin.startswith("i05")
             or "RESIDUAL" in origin.upper()
+            or (
+                origin == "structural"
+                and self.guided is not None
+                and bool(getattr(self.guided, "last_used_group", False))
+            )
         )
         if is_i05 and self._b_diff_selector is not None and frame is not None:
             self._b_diff_selector.record_i05_outcome(
@@ -1291,6 +1309,7 @@ class MoeadMixin:
                 npgls_eval_budget=self.moead.npgls_eval_budget,
                 npgls_use_gls=self.moead.npgls_use_gls,
                 npgls_mode=self.moead.npgls_mode,
+                npgls_lp_dual_gain=self.moead.npgls_lp_dual_gain,
                 b_diff_shuffle_donor=self.moead.b_diff_shuffle_donor,
                 isolate_i05_bucket=self.moead.isolate_i05_bucket,
             )

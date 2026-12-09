@@ -1595,29 +1595,61 @@ def estimate_move_delta(snap: _StepSnapshot, move: AtomicMove) -> float:
     if not sw:
         return base
     lf, lb = snap.context.weight
-    kind = move.kind
-    feats = (
-        d_tch,
-        lf * d_flow * ref.inv_span_f,
-        lb * bill_delta * ref.inv_span_b,
-        d_soft_peak,
-        d_tou_n,
-        d_demand * ref.inv_bill_scale,
-        d_kv_n,
-        d_fl_n,
-        d_donor,
-        d_gls,
-        queue_ext * ref.inv_span_f,
-        own_wait * ref.inv_span_f,
-        1.0 if kind == "M1_OS" else 0.0,
-        1.0 if kind == "M2_INTRA" else 0.0,
-        1.0 if kind == "M3_DONOR" else 0.0,
-        1.0 if kind == "M3_REGION" else 0.0,
-    )
+    inv_sf = ref.inv_span_f
+    inv_bs = ref.inv_bill_scale
     resid = 0.0
-    for u_k, f_k in zip(sw, feats):
-        if f_k != 0.0 and u_k != 0.0:
-            resid += u_k * (f_k / (1.0 + (f_k if f_k >= 0.0 else -f_k)))
+
+    u = sw[0]
+    if u != 0.0 and d_tch != 0.0:
+        resid += u * (d_tch / (1.0 + (d_tch if d_tch >= 0.0 else -d_tch)))
+    u = sw[1]
+    if u != 0.0 and d_flow != 0.0 and lf != 0.0:
+        f = lf * d_flow * inv_sf
+        resid += u * (f / (1.0 + (f if f >= 0.0 else -f)))
+    u = sw[2]
+    if u != 0.0 and bill_delta != 0.0 and lb != 0.0:
+        f = lb * bill_delta * ref.inv_span_b
+        resid += u * (f / (1.0 + (f if f >= 0.0 else -f)))
+    u = sw[3]
+    if u != 0.0 and d_soft_peak != 0.0:
+        resid += u * (d_soft_peak / (1.0 + (d_soft_peak if d_soft_peak >= 0.0 else -d_soft_peak)))
+    u = sw[4]
+    if u != 0.0 and d_tou_n != 0.0:
+        resid += u * (d_tou_n / (1.0 + (d_tou_n if d_tou_n >= 0.0 else -d_tou_n)))
+    u = sw[5]
+    if u != 0.0 and d_demand != 0.0:
+        f = d_demand * inv_bs
+        resid += u * (f / (1.0 + (f if f >= 0.0 else -f)))
+    u = sw[6]
+    if u != 0.0 and d_kv_n != 0.0:
+        resid += u * (d_kv_n / (1.0 + (d_kv_n if d_kv_n >= 0.0 else -d_kv_n)))
+    u = sw[7]
+    if u != 0.0 and d_fl_n != 0.0:
+        resid += u * (d_fl_n / (1.0 + (d_fl_n if d_fl_n >= 0.0 else -d_fl_n)))
+    u = sw[8]
+    if u != 0.0 and d_donor != 0.0:
+        resid += u * (d_donor / (1.0 + (d_donor if d_donor >= 0.0 else -d_donor)))
+    u = sw[9]
+    if u != 0.0 and d_gls != 0.0:
+        resid += u * (d_gls / (1.0 + (d_gls if d_gls >= 0.0 else -d_gls)))
+    u = sw[10]
+    if u != 0.0 and queue_ext != 0.0:
+        f = queue_ext * inv_sf
+        resid += u * (f / (1.0 + (f if f >= 0.0 else -f)))
+    u = sw[11]
+    if u != 0.0 and own_wait != 0.0:
+        f = own_wait * inv_sf
+        resid += u * (f / (1.0 + (f if f >= 0.0 else -f)))
+
+    kind = move.kind
+    if kind == "M1_OS":
+        resid += 0.5 * sw[12]
+    elif kind == "M2_INTRA":
+        resid += 0.5 * sw[13]
+    elif kind == "M3_DONOR":
+        resid += 0.5 * sw[14]
+    elif kind == "M3_REGION":
+        resid += 0.5 * sw[15]
     return base + resid
 
 
@@ -1668,7 +1700,10 @@ def run_npgls_trajectory(
     penalties = GLSPenalties()
     seen_genotypes: set[Genotype] = {current.genotype}
     archive = gateway.archive
-    before_ids = {id(m) for m in archive.members}
+    # Retain strong references to pre-trajectory members so CPython cannot recycle
+    # the memory address of an evicted member onto a new entrant before entrants are built.
+    before_members = list(archive.members)
+    before_ids = {id(m) for m in before_members}
     hv_before = frame.hv([m.evaluation.objectives for m in archive.members])
     root_bill = current.evaluation.bill
     root_flow = current.evaluation.flow
@@ -1787,7 +1822,8 @@ def run_npgls_trajectory(
             continue
 
         best_est = chosen[0][0]
-        step_before_ids = {id(m) for m in archive.members}
+        step_before_members = list(archive.members)
+        step_before_ids = {id(m) for m in step_before_members}
         best_child: Candidate | None = None
         best_kind: str | None = None
         best_pot = cur_pot
@@ -1877,6 +1913,7 @@ def run_npgls_trajectory(
             break
 
     entrants = tuple(m for m in archive.members if id(m) not in before_ids)
+    del before_members
     hv_after = frame.hv([m.evaluation.objectives for m in archive.members])
     hv_gain = max(0.0, hv_after - hv_before)
     bill_gain = root_bill - current.evaluation.bill

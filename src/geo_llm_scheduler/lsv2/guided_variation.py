@@ -248,6 +248,7 @@ class GuidedVariation:
     group_attempts: int = 0
     group_fallbacks: int = 0
     tdr_coexist_attempts: int = 0
+    last_used_group: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         if not 0.0 <= self.group_min_share <= self.group_max_share <= 1.0:
@@ -412,7 +413,11 @@ class GuidedVariation:
                     self.group_overhead_seconds += max(0.0, prop_end - g_start)
                 if draft is not None:
                     before = gateway.archive.insertions
-                    child = gateway.evaluate(draft)
+                    self.last_used_group = True
+                    try:
+                        child = gateway.evaluate(draft)
+                    finally:
+                        self.last_used_group = False
                     added = gateway.archive.insertions - before
                     gain = self.gain_probe() if self.gain_probe is not None and added else 0.0
                     end = self.timer() if timed else 0.0
