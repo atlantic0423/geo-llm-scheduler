@@ -16,7 +16,6 @@ from time import perf_counter
 from typing import Any
 
 from geo_llm_scheduler.archive.pareto import Archive
-from geo_llm_scheduler.default_algorithm import DEFAULT_ALGORITHM as GS4
 from geo_llm_scheduler.domain.models import (
     Candidate,
     Genotype,
@@ -27,6 +26,7 @@ from geo_llm_scheduler.domain.models import (
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.experiments import s4_moead
+from geo_llm_scheduler.experiments.gs4_i05_shadow_lp import GS4_BASE_ARM as GS4
 from geo_llm_scheduler.experiments.trans_runner import digest, write_json
 from geo_llm_scheduler.io.loaders import load_instance
 from geo_llm_scheduler.lsv2.destroy_repair import TargetedDestroyRepair

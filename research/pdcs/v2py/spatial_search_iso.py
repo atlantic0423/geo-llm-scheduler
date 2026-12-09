@@ -56,12 +56,13 @@ from geo_llm_scheduler.neural_timing.terminal_refine import (
 )
 from geo_llm_scheduler.scheduling.ssgs import refresh_diagnostics
 from geo_llm_scheduler.utils.numeric import TOL, close, less
-from .engine import PythonBatchEngine as BatchEngine
-from .pulse import DualPulse
-from .shadow_pulse import ShadowPulse
+
 from ..oneb import row as exact_row
 from ..protocol import COMMON_CAPS, hv, physical_id
 from .canonical import CanonicalMachines, machine_groups
+from .engine import PythonBatchEngine as BatchEngine
+from .pulse import DualPulse
+from .shadow_pulse import ShadowPulse
 
 if TYPE_CHECKING:
     from geo_llm_scheduler.neural_timing.upper_v2_snapshot import (

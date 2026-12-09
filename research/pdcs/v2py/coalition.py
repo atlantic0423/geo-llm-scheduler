@@ -9,7 +9,10 @@ from random import Random
 
 from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
 from geo_llm_scheduler.neural_timing.spatial_moves import (
-    Mutation, Pair, SpatialDomain, apply_moves,
+    Mutation,
+    Pair,
+    SpatialDomain,
+    apply_moves,
 )
 from geo_llm_scheduler.scheduling.resources import ResourceCalendar, _earliest_intervals
 

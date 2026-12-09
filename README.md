@@ -1,8 +1,8 @@
 # Geo-distributed LLM Prefill–Decode Scheduling
 
-## 当前默认算法（2026-11-16）
+## 当前默认算法（2026-12-09）
 
-当前默认采用 **收益反馈引导重建 + 自适应局部搜索时间分配 + 末段档案精修**，即已有工作版 B2 + P1 + N7 + GS4。内部标识 `GS4_GUIDED_RAND_SWITCH_D4`。不指定 `--config` 的主 CLI 直接运行该版本；`configs/default.yaml` 指向同一配置。完整行为、校准要求、默认时间预算和历史复现方式见 [默认算法规格](docs/default_algorithm.md)。
+当前默认采用 **完整前默认（B2 + P1 + N7 + GS4）+ I05 残量电路（含 `gshare` 防锁死护栏）+ 双段影子 `1B LP`（`early_lp_only` + 8 档末段 LP）**，内部标识 `GS4_I05_shadow_lp`（profile `working-default/v2`）；上一版默认 `B2 + P1 + N7 + GS4`（`GS4_GUIDED_RAND_SWITCH_D4`）已完整保存在 `legacy/default-gs4-20261116` 分支并保留历史调用入口。不指定 `--config` 的主 CLI 直接运行该版本；`configs/default.yaml` 指向同一配置。完整行为、校准要求、默认时间预算和历史复现方式见 [默认算法规格](docs/default_algorithm.md)。
 
 ```powershell
 python -m geo_llm_scheduler.cli.run --instance path/to/instance.json --calibration path/to/frozen_calibration.json --output outputs/new_run --seed 1

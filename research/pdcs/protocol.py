@@ -1,9 +1,9 @@
 """Shared digest, fixed-frame HV, and capacity-weighted campaign placement."""
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from hashlib import sha256
-import json
 from typing import Any
 
 LEGACY_ARMS = ("base", "random_block", "coalition_nodual", "pdcs_full")

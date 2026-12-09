@@ -15,6 +15,12 @@ from time import perf_counter
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.experiments import ext_hybrid, s4_ablation, s4_c4, s4_decouple, s4_moead
+from geo_llm_scheduler.experiments.gs4_i05_shadow_lp import (
+    DEFAULT_V2_ARM,
+    GS4_BASE_ARM,
+    run_combined_with_front,
+    tail_budgets,
+)
 from geo_llm_scheduler.experiments.r1_observation import RegionalObserver
 from geo_llm_scheduler.experiments.trans_cmoeaaop import run_cmoeaaop
 from geo_llm_scheduler.experiments.trans_cmoeacd import run_cmoeacd
@@ -93,7 +99,7 @@ def run_case(
         **{a: s4_decouple for a in s4_decouple.EXTRA_ARMS},
         **{a: s4_moead for a in s4_moead.EXTRA_ARMS},
     }
-    if algorithm not in ALGORITHMS and algorithm not in extra:
+    if algorithm not in ALGORITHMS and algorithm not in extra and algorithm != DEFAULT_V2_ARM:
         raise ValueError("Unknown algorithm")
     s4_study = extra.get(algorithm, s4_ablation)
     problem = load_instance(instance)
@@ -105,7 +111,7 @@ def run_case(
     regional = RegionalObserver(budget, seed) if regional_observation else None
     mixers: list = []
     allocators: list = []
-    if (algorithm in s4_ablation.ARMS or algorithm in extra) and (
+    if (algorithm in s4_ablation.ARMS or algorithm in extra or algorithm == DEFAULT_V2_ARM) and (
         calibration is None or not {"rho", "h", "w_cutoff"} <= calibration.keys()
     ):
         raise ValueError("Supply an explicit frozen S4 calibration record")
@@ -130,6 +136,8 @@ def run_case(
         if algorithm in NATIVE
         else "enhanced_hybrid_MS_OS"
         if algorithm in ext_hybrid.ARMS
+        else "GS4_I05_shadow_lp_MS_OS_timing"
+        if algorithm == DEFAULT_V2_ARM
         else "S4_MS_OS_timing",
         "archive_policy": "all_complete_feasible_exact_candidates; passive for native ports",
         "source": source_record(),
@@ -172,7 +180,76 @@ def run_case(
 
     try:
         evidence: dict = {}
-        if algorithm in s4_ablation.ARMS or algorithm in extra:
+        extra_audit: list = []
+        if algorithm == DEFAULT_V2_ARM:
+            raw_budget, p1_budget, lp_budget = tail_budgets(budget, True)
+            cfg = s4_moead.arm_config(GS4_BASE_ARM, seed, raw_budget)
+            if max_generations is not None:
+                cfg = replace(cfg, generations=max_generations)
+            assert calibration is not None
+            algo_cfg = s4_moead.configuration_record(GS4_BASE_ARM, cfg, calibration)
+            algo_cfg.update(
+                {
+                    "protocol": "gs4-i05-shadow-lp/v1",
+                    "arm": DEFAULT_V2_ARM,
+                    "base_arm": GS4_BASE_ARM,
+                    "budgets": {
+                        "inclusive_seconds": budget,
+                        "raw_seconds": raw_budget,
+                        "p1_seconds": p1_budget,
+                        "terminal_lp_seconds": lp_budget,
+                    },
+                    "i05": {
+                        "mode": "AB_tightB",
+                        "group_coexist": True,
+                        "group_min_share": 0.20,
+                        "group_max_share": 0.65,
+                        "group_budget_soft_cap": 0.08,
+                        "group_budget_hard_cap": 0.14,
+                    },
+                    "shadow_lp": {
+                        "pulse_arm": "early_lp_only",
+                        "early_milestones": [0.35, 0.70],
+                        "terminal_lp_slots": 8,
+                    },
+                }
+            )
+            write_json(output / "algorithm_config.json", algo_cfg)
+            capture: dict = {}
+            ledger, raw, p1, lp, tail, front = run_combined_with_front(
+                problem,
+                DEFAULT_V2_ARM,
+                seed,
+                budget,
+                calibration,
+                max_generations=max_generations,
+                progress_sink=report if campaign_output else None,
+                capture=capture,
+            )
+            evidence = capture["initialization"]
+            write_json(output / "initialization.json", evidence)
+            write_json(output / "q_table.json", capture["q_table"])
+            artifact("local_search", capture["local_search"])
+            artifact(
+                "shadow_lp",
+                {
+                    "ledger": ledger,
+                    "buckets": {
+                        "raw": [asdict(c) for c in raw],
+                        "p1": [asdict(c) for c in p1],
+                        "lp": [asdict(c) for c in lp],
+                        "tail": [asdict(c) for c in tail],
+                    },
+                },
+            )
+            archive_members = front
+            population = capture["population"]
+            trace = capture["trace"]
+            elapsed = ledger["elapsed_s"]
+            counts = capture["counts"]
+            component_seconds = capture["component_seconds"]
+            extra_audit = [*raw, *p1, *lp, *tail]
+        elif algorithm in s4_ablation.ARMS or algorithm in extra:
             cfg = s4_study.arm_config(algorithm, seed, budget)
             if max_generations is not None:
                 cfg = replace(cfg, generations=max_generations)
@@ -203,6 +280,9 @@ def run_case(
                 result.trace,
                 result.elapsed,
             )
+            archive_members = gateway.archive.members
+            counts = dict(gateway.counts)
+            component_seconds = dict(gateway.seconds)
             write_json(output / "initialization.json", evidence)
             search = searches[0]
             write_json(
@@ -235,6 +315,9 @@ def run_case(
                 result.trace,
                 result.elapsed,
             )
+            archive_members = gateway.archive.members
+            counts = dict(gateway.counts)
+            component_seconds = dict(gateway.seconds)
             write_json(output / "initialization.json", evidence)
         else:
             ctx = SearchContext(
@@ -245,13 +328,20 @@ def run_case(
             returned = NATIVE[algorithm](ctx, int(record["population"]))
             elapsed = perf_counter() - ctx.started
             gateway, population, trace = ctx.gateway, [x.candidate for x in returned], ctx.trace
+            archive_members = gateway.archive.members
+            counts = dict(gateway.counts)
+            component_seconds = dict(gateway.seconds)
             evidence = {"adapter_queries": ctx.evaluations, "generations": ctx.generations}
         # Independent audit after the budget; no additional candidate search or selection.
-        for candidate in gateway.archive.members + population:
+        audited_ids: set[int] = set()
+        for candidate in archive_members + population + extra_audit:
+            if id(candidate) in audited_ids:
+                continue
+            audited_ids.add(id(candidate))
             checked = evaluate(problem, candidate.genotype, candidate.schedule)
             if not checked.feasible or checked != candidate.evaluation:
                 raise AssertionError("Independent exact audit failed")
-        artifact("archive", [asdict(c) for c in gateway.archive.members])
+        artifact("archive", [asdict(c) for c in archive_members])
         artifact("native_population", [asdict(c) for c in population])
         artifact("trace", trace)
         if mixers:
@@ -273,10 +363,10 @@ def run_case(
             "elapsed_seconds": elapsed,
             "budget_seconds": budget,
             "overrun_seconds": max(0.0, elapsed - budget),
-            "archive_size": len(gateway.archive.members),
+            "archive_size": len(archive_members),
             "population_size": len(population),
-            "counts": dict(gateway.counts),
-            "component_seconds": dict(gateway.seconds),
+            "counts": counts,
+            "component_seconds": component_seconds,
             "independent_exact_audit": "passed",
             "run_evidence": evidence,
         }
@@ -299,7 +389,7 @@ def run_case(
 def main() -> None:
     """Parse one experiment task; never launch an implicit matrix or server workload."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--algorithm", required=True, choices=ALGORITHMS)
+    parser.add_argument("--algorithm", required=True, choices=(*ALGORITHMS, DEFAULT_V2_ARM))
     parser.add_argument("--instance", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=16901)
