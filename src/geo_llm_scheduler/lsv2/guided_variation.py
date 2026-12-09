@@ -234,16 +234,47 @@ class GuidedVariation:
     terminal_probe: Callable[[], bool] | None = None
     timer: Callable[[], float] = DEFAULT_CLOCK
     group_proposal: Callable[..., Genotype | None] | None = None
+    group_coexist: bool = False
+    group_min_share: float = 0.20
+    group_max_share: float = 0.85
     slots: int = 0
     cells: dict[tuple[str, str], Cell] = field(default_factory=dict)
     guided_bins: list[PathBin] = field(default_factory=lambda: [PathBin() for _ in range(10)])
     ordinary_bins: list[PathBin] = field(default_factory=lambda: [PathBin() for _ in range(10)])
     trace: dict[int, tuple[float, float, float]] = field(default_factory=dict)
+    group_attempts: int = 0
+    group_fallbacks: int = 0
+    tdr_coexist_attempts: int = 0
 
     def __post_init__(self) -> None:
+        if not 0.0 <= self.group_min_share <= self.group_max_share <= 1.0:
+            raise ValueError("Invalid group coexistence share bounds")
         self.rates = PathRates(self.options.tau_seconds)
+        self.group_rates = PathRates(self.options.tau_seconds)
         self.t0 = self.timer() if self.options.timed else 0.0
         self._gateway: EvaluationGateway | None = None
+
+    def group_share(self, now: float) -> float:
+        """Adaptive share of guided slots routed to ``group_proposal`` under coexistence."""
+        f = self.group_rates._factor(now)
+        sg = self.group_rates.seconds["g"] * f
+        so = self.group_rates.seconds["o"] * f
+        sec_g = self.group_rates.seconds["g"]
+        sec_o = self.group_rates.seconds["o"]
+        rho_g = self.group_rates.gain["g"] / sec_g if sec_g > 0 else 0.0
+        rho_o = self.group_rates.gain["o"] / sec_o if sec_o > 0 else 0.0
+        if (
+            sg < self.options.warmup_seconds
+            or so < self.options.warmup_seconds
+            or (rho_g <= 0.0 and rho_o <= 0.0)
+        ):
+            return 0.5
+        if rho_g <= 0.0:
+            return self.group_min_share
+        if rho_o <= 0.0:
+            return self.group_max_share
+        ratio = (rho_g / rho_o) ** self.options.gamma
+        return min(self.group_max_share, max(self.group_min_share, 0.5 * ratio))
 
     # ---------------- policy ----------------
     def mode_for(self, direction: int, rng: Any) -> str:
@@ -329,18 +360,40 @@ class GuidedVariation:
         start = self.timer() if timed else 0.0
         if streams.stream("F3:route").random() >= self.routing_probability(start - self.t0):
             return None
+        coexist = self.group_proposal is not None and self.group_coexist
+        tdr_start = 0.0
         if self.group_proposal is not None:
-            draft = self.group_proposal(population, subproblem, lambdas, gateway, streams)
-            if draft is None:
-                self._wasted(timed, start)
-                return None
-            before = gateway.archive.insertions
-            child = gateway.evaluate(draft)
-            added = gateway.archive.insertions - before
-            gain = self.gain_probe() if self.gain_probe is not None and added else 0.0
-            end = self.timer()
-            self._observe("g", end - start, gain, added, end - self.t0, True)
-            return child
+            now_rel = start - self.t0 if timed else 0.0
+            run_group = not coexist or (
+                streams.stream("I05:mix").random() < self.group_share(now_rel)
+            )
+            if run_group:
+                if coexist:
+                    self.group_attempts += 1
+                g_start = self.timer() if (timed and coexist) else 0.0
+                draft = self.group_proposal(population, subproblem, lambdas, gateway, streams)
+                if draft is not None:
+                    before = gateway.archive.insertions
+                    child = gateway.evaluate(draft)
+                    added = gateway.archive.insertions - before
+                    gain = self.gain_probe() if self.gain_probe is not None and added else 0.0
+                    end = self.timer() if timed else 0.0
+                    if coexist and timed:
+                        self.group_rates.observe("g", max(0.0, end - g_start), gain, end - self.t0)
+                    if timed:
+                        self._observe("g", end - start, gain, added, end - self.t0, True)
+                    return child
+                if not coexist:
+                    self._wasted(timed, start)
+                    return None
+                self.group_fallbacks += 1
+                if timed:
+                    g_end = self.timer()
+                    self.group_rates.observe("g", max(0.0, g_end - g_start), 0.0, g_end - self.t0)
+                tdr_start = self.timer() if timed else 0.0
+            else:
+                tdr_start = start
+            self.tdr_coexist_attempts += 1
         direction = preference(subproblem, len(population))
         rng = streams.stream("F3:destroy")
         mode = self.mode_for(direction, rng)
@@ -374,11 +427,17 @@ class GuidedVariation:
                 raise
             cell.fallback_no_reinsertion += 1
             cell.fallback_seconds += perf_counter() - started
+            if coexist and timed:
+                o_end = self.timer()
+                self.group_rates.observe("o", max(0.0, o_end - tdr_start), 0.0, o_end - self.t0)
             self._wasted(timed, start)
             return None
         if not batch.proposals:
             cell.fallback_no_proposal += 1
             cell.fallback_seconds += perf_counter() - started
+            if coexist and timed:
+                o_end = self.timer()
+                self.group_rates.observe("o", max(0.0, o_end - tdr_start), 0.0, o_end - self.t0)
             self._wasted(timed, start)
             return None
         proposal = batch.proposals[0]
@@ -414,6 +473,8 @@ class GuidedVariation:
             cell.destroyed_jobs += int(batch.diagnostics.get("destroyed", 0))
         if timed:
             end = self.timer()
+            if coexist:
+                self.group_rates.observe("o", max(0.0, end - tdr_start), gain, end - self.t0)
             self._observe("g", end - start, gain, added, end - self.t0, True)
         return child
 

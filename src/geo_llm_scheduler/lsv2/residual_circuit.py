@@ -813,6 +813,108 @@ def _move_key(moves: tuple[Move, ...]) -> tuple[tuple[int, int, int], ...]:
     return tuple(sorted((m.job, m.p, m.d) for m in moves))
 
 
+def _flex_two_swaps(
+    idx: RootIndex,
+    graph: _Graph,
+    frame: Frame,
+    batch: Batch,
+    completed: list[Group],
+    visited: set[tuple[tuple[int, int, int], ...]],
+    deadline: float,
+    clock: Callable[[], float],
+    max_checks: int = 10,
+) -> int:
+    checks = 0
+    tested_pairs: set[tuple[int, int]] = set()
+    problem = idx.problem
+    for j in list(graph.arcs)[:16]:
+        if clock() >= deadline or checks >= max_checks:
+            break
+        if sum(g.track == "direct" for g in completed) >= 4:
+            break
+        jp, jd = idx.ms[2 * j], idx.ms[2 * j + 1]
+        j_rel = problem.jobs[j].release
+        for arc in graph.arcs[j]:
+            if clock() >= deadline or checks >= max_checks:
+                break
+            if sum(g.track == "direct" for g in completed) >= 4:
+                break
+            i = arc.target
+            if i == j:
+                continue
+            pair_id = (j, i) if j < i else (i, j)
+            if pair_id in tested_pairs:
+                continue
+            tested_pairs.add(pair_id)
+            ip, id_ = idx.ms[2 * i], idx.ms[2 * i + 1]
+            variants = [(ip, id_, jp, jd)]
+            # Single-phase P/D swaps keep P/D inside the same region when both jobs share regions.
+            if idx.region[jp] == idx.region[ip]:
+                if ip != jp:
+                    variants.append((ip, jd, jp, id_))
+                if id_ != jd:
+                    variants.append((jp, id_, ip, jd))
+            removed = {2 * j, 2 * j + 1, 2 * i, 2 * i + 1}
+            i_rel = problem.jobs[i].release
+            pair_best: list[Delta] = []
+            for njp, njd, nip, nid in variants:
+                if clock() >= deadline or checks >= max_checks:
+                    break
+                if sum(g.track == "direct" for g in completed) >= 4:
+                    break
+                if (njp, njd) == (jp, jd) and (nip, nid) == (ip, id_):
+                    continue
+                key = _move_key((Move(j, njp, njd, 0.0, 0.0, i), Move(i, nip, nid, 0.0, 0.0, j)))
+                if key in visited:
+                    continue
+                mpj, mdj = problem.instances[njp], problem.instances[njd]
+                mpi, mdi = problem.instances[nip], problem.instances[nid]
+                if not (
+                    mpj.region == mdj.region
+                    and mpi.region == mdi.region
+                    and 0 in mpj.phases
+                    and not less(mpj.vram, idx.vram[2 * j], TOL.vram)
+                    and 1 in mdj.phases
+                    and not less(mdj.vram, idx.vram[2 * j + 1], TOL.vram)
+                    and 0 in mpi.phases
+                    and not less(mpi.vram, idx.vram[2 * i], TOL.vram)
+                    and 1 in mdi.phases
+                    and not less(mdi.vram, idx.vram[2 * i + 1], TOL.vram)
+                ):
+                    continue
+                adds: dict[int, list[Span]] = {}
+                m1 = _place(idx, j, njp, njd, i, j_rel, 0.0, removed, adds, idx.limit)
+                if m1 is None:
+                    continue
+                adds.setdefault(m1.p, []).append((2 * j, m1.sp, m1.sp + idx.duration[2 * j]))
+                adds.setdefault(m1.d, []).append(
+                    (2 * j + 1, m1.sd, m1.sd + idx.duration[2 * j + 1])
+                )
+                m2 = _place(idx, i, nip, nid, j, i_rel, 0.0, removed, adds, idx.limit)
+                if m2 is None:
+                    continue
+                visited.add(key)
+                checks += 1
+                delta = idx.delta((m1, m2))
+                if delta.feasible:
+                    if any(
+                        not less(delta.flow, b.flow, TOL.time)
+                        and not less(delta.bill, b.bill, TOL.cost)
+                        for b in pair_best
+                    ):
+                        continue
+                    pair_best.append(delta)
+                    track = _track(idx, delta, frame, "A")
+                    group = Group(
+                        "A", (m1, m2), delta, _score(idx, delta, frame), track=track or "direct"
+                    )
+                    if track is not None:
+                        completed.append(group)
+                    else:
+                        batch.audit.append(group)
+    return checks
+
+
 def _closed(
     idx: RootIndex,
     graph: _Graph,
@@ -827,8 +929,13 @@ def _closed(
     n = len(idx.problem.jobs)
     limit = 96 if n <= 50 else 128 if n <= 100 else 176
     delta_limit = 24 if n <= 100 else 32
-    expanded = delta_checks = 0
+    flex_checks = _flex_two_swaps(
+        idx, graph, frame, batch, completed, visited, deadline, clock, min(10, delta_limit)
+    )
+    expanded = delta_checks = flex_checks
     for depth in (2, 3, 4, 5, 6):
+        if sum(g.track == "direct" for g in completed) >= 4:
+            break
         if depth > 4 and (frame.tight or frame.weight[0] >= 0.8) and completed:
             break
         following = []
@@ -867,7 +974,7 @@ def _closed(
                 elif e.target not in jobs:
                     following.append(chain)
         if (
-            len(completed) >= 4
+            sum(g.track == "direct" for g in completed) >= 4
             or not following
             or expanded >= limit
             or delta_checks >= delta_limit
@@ -877,6 +984,8 @@ def _closed(
         following.sort(key=lambda path: (-sum(m.hint for m in path), tuple(m.job for m in path)))
         frontier = following[:32]
     batch.counts["closed_states"] = expanded
+    batch.counts["flex_swaps"] = flex_checks
+    completed.sort(key=lambda g: (g.track == "recovery", g.score, len(g.moves)))
     return completed[:4]
 
 
@@ -1058,7 +1167,7 @@ def _open(
     wf, wb = frame.weight
     u = wf / (wf + wb) if wf + wb else 0.5
     maximum = min(n, 4 if tight else min(16, 2 + int(14 * (1 - u) ** 2 + 0.5)))
-    limit = 48 if n <= 50 else 64 if n <= 100 else 96
+    limit = 20 if tight else (32 if n <= 50 else 48 if n <= 100 else 64)
     best: list[Group] = []
     tried = promotions = 0
     targets = sorted(
@@ -1108,13 +1217,14 @@ def _open(
                 branches.append((valley, 0.0, 0, min(12, len(valley)), True))
         branches.append((initial, tiers[-1], 0, -1, False))
         branches.append((ranked_ratio, tiers[-1], 0 if tight else 4, -2, False))
-        rem_after_valley = limit - tried
+        region_cap = min(limit, tried + 10) if tight else limit
+        rem_after_valley = region_cap - tried
         for ordered, start_ceiling, start_promos, budget_code, is_valley in branches:
             if budget_code == -1:
-                rem_after_valley = max(0, limit - tried)
-                budget = max(16, (rem_after_valley * 2) // 3)
+                rem_after_valley = max(0, region_cap - tried)
+                budget = max(6 if tight else 16, (rem_after_valley * 2) // 3)
             elif budget_code == -2:
-                budget = max(16, rem_after_valley - (rem_after_valley * 2) // 3)
+                budget = max(4 if tight else 16, rem_after_valley - (rem_after_valley * 2) // 3)
             else:
                 budget = budget_code
             prefix = _Prefix(idx)
@@ -1124,7 +1234,7 @@ def _open(
             first_track: Track = "direct"
             fallback: Group | None = None
             best_after: Group | None = None
-            branch_end = min(limit, tried + budget)
+            branch_end = min(region_cap, tried + budget)
             for offer in ordered:
                 if clock() >= deadline or tried >= branch_end or len(prefix.moves) >= maximum:
                     break
@@ -1232,7 +1342,12 @@ def generate(
     start = clock()
     wf, wb = frame.weight
     u = wf / (wf + wb) if wf + wb else 0.5
-    tight_b = mode == "AB_tightB" and frame.tight and frame.cap is not None
+    tight_b = (
+        mode == "AB_tightB"
+        and frame.tight
+        and frame.cap is not None
+        and not less(frame.cap, index.root.evaluation.flow, TOL.time)
+    )
     bill_route = (mode in ("AB", "AB_tightB") and not frame.tight and u < 0.8) or tight_b
     graph = _build(index, streams, deadline, clock, build_b=bill_route)
     batch.times["build"] = clock() - start
@@ -1240,7 +1355,8 @@ def generate(
     batch.counts["edges"] = sum(map(len, graph.arcs.values())) + sum(map(len, graph.sinks.values()))
     a_hint = max((e.hint for row in graph.arcs.values() for e in row), default=0.0)
     b_hint = max((e.primary.hint for row in graph.sinks.values() for e in row), default=0.0)
-    signal = max(-12.0, min(12.0, 4 * (0.5 - u) + (b_hint - a_hint) / 0.02))
+    b_scale = max(0.05, 0.1 * max(frame.top[1] - frame.ideal[1], 0.01))
+    signal = max(-12.0, min(12.0, 4 * (0.5 - u) + (b_hint - a_hint) / b_scale))
     probability = 1.0 if not graph.arcs else max(0.1, min(0.9, 1 / (1 + exp(-signal))))
     order = (
         ("B", "A")
@@ -1258,6 +1374,14 @@ def generate(
         )
         batch.times["closed" if shape == "A" else "open"] = clock() - started
         batch.groups.extend(groups)
+        if not tight_b:
+            direct = [g for g in groups if g.track == "direct"]
+            if direct and (
+                shape == "B"
+                or u >= 0.4
+                or max(-g.delta.bill for g in direct) >= max(0.01, 0.25 * b_hint)
+            ):
+                break
     seen = set()
     unique = []
     for g in sorted(

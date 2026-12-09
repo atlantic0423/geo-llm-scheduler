@@ -13,6 +13,7 @@ import pytest
 
 import geo_llm_scheduler.lsv2.residual_circuit as circuit
 from geo_llm_scheduler.archive.pareto import Archive
+from geo_llm_scheduler.config import Config
 from geo_llm_scheduler.domain.models import (
     Candidate,
     EvaluationResult,
@@ -28,6 +29,8 @@ from geo_llm_scheduler.domain.models import (
 )
 from geo_llm_scheduler.engine.evaluation import CommitDeadlineReached, EvaluationGateway
 from geo_llm_scheduler.evaluation.exact import evaluate, tied_peaks
+from geo_llm_scheduler.io.validation import validate_genotype
+from geo_llm_scheduler.lsv2.guided_variation import GuidedOptions, GuidedVariation
 from geo_llm_scheduler.lsv2.residual_circuit import (
     Batch,
     Delta,
@@ -773,3 +776,166 @@ def test_merge_archive_and_extract_new_members_scale_on_ten_thousand_front() -> 
     assert len(front.members) == 10_073
     keys = [identity(member) for member in front.members]
     assert keys == sorted(keys)
+
+
+def test_flexible_closed_swap_uses_place_and_single_phase_same_region() -> None:
+    cheap_late = (Tariff(0, 900, 10), Tariff(900, 3600, 1))
+    p = ProblemInstance(
+        (
+            Job("j0", 0.0, Profile(5.0, 1.0, 0.2), Profile(5.0, 1.0, 0.2), 0),
+            Job("j1", 15.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+            Job("j2", 12.0, Profile(5.0, 1.0, 0.2), Profile(5.0, 1.0, 0.2), 0),
+            Job("j3", 60.0, Profile(5.0, 1.0, 0.2), Profile(5.0, 1.0, 0.2), 0),
+        ),
+        (Region("a", cheap_late, 0.0), Region("b", cheap_late, 0.0)),
+        (
+            ServingInstance("a0", 0, 1.0, 0.2, 1.1),
+            ServingInstance("a1", 0, 1.0, 0.1, 2.5),
+            ServingInstance("b0", 1, 1.0, 0.4, 1.4),
+        ),
+        PowerModel(0.35, 1.0, 0.35),
+    )
+    g = Genotype((0, 0, 1, 1, 0, 0, 2, 2), (0, 0, 1, 1, 2, 2, 3, 3))
+    s = Schedule((0.0, 5.0, 20.0, 30.0, 12.0, 17.0, 60.0, 65.0))
+    ev = evaluate(p, g, s)
+    assert ev.feasible, ev.violations
+    root = Candidate(g, s, ev, "fixture")
+    idx = RootIndex(p, root)
+    frame = Frame((0.2, 0.8), (0.0, 0.0), root.evaluation.objectives)
+    graph = _Graph(
+        {
+            0: [
+                Move(0, 1, 1, 20.0, 30.0, 1, 0.1),
+                Move(0, 2, 2, 60.0, 65.0, 3, 0.1),
+            ],
+            1: [Move(1, 0, 0, 0.0, 5.0, 0, 0.1)],
+        },
+        {},
+        3,
+    )
+    groups = _closed(idx, graph, frame, Batch(), float("inf"), lambda: 0.0)
+    assert groups
+    assert any(group.delta.bill < -1e-6 for group in groups)
+    for group in groups:
+        gen = materialize(idx, group)
+        validate_genotype(p, gen)
+        truth = evaluate(p, gen, decode(p, gen))
+        assert truth.feasible
+
+
+def test_generate_true_single_shape_routing_skips_secondary_when_primary_hits() -> None:
+    src_tariffs = (Tariff(0, 900, 10), Tariff(900, 3600, 10))
+    dst_tariffs = (Tariff(0, 3600, 1),)
+    heavy = Profile(10.0, 0.8, 0.2)
+    p = tiny()
+    p = replace(
+        p,
+        jobs=tuple(replace(job, prefill=heavy, decode=heavy) for job in p.jobs),
+        regions=(Region("a", src_tariffs, 0.0), Region("b", dst_tariffs, 0.0)),
+    )
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0.0, 10.0, 20.0, 30.0, 0.0, 10.0))
+    idx = RootIndex(p, root)
+    frame_b = Frame((0.0, 1.0), (0.0, 0.0), root.evaluation.objectives)
+    batch_b = generate(idx, frame_b, RNGManager(7), mode="AB")
+    assert any(g.mode == "B" and g.track == "direct" for g in batch_b.groups)
+    assert "open" in batch_b.times and "closed" not in batch_b.times
+
+    p_a = replace(
+        tiny(),
+        jobs=(
+            Job("j0", 0.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+            Job("j1", 0.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+            Job("j2", 0.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+        ),
+        instances=(
+            ServingInstance("a0", 0, 1.0, 0.2, 1.2),
+            ServingInstance("a1", 0, 1.0, 0.1, 2.5),
+            ServingInstance("b0", 1, 1.0, 0.4, 1.4),
+        ),
+    )
+    root_a = cand(p_a, (0, 0, 1, 1, 2, 2), (30.0, 40.0, 0.0, 10.0, 0.0, 10.0))
+    idx_a = RootIndex(p_a, root_a)
+    frame_a = Frame((0.6, 0.4), (0.0, 0.0), root_a.evaluation.objectives)
+    rng_a = RNGManager(11)
+    # Use a draw slot >= 0.9 so order deterministically starts with ("A", "B").
+    while True:
+        snap = rng_a.stream("I05:route").getstate()
+        if rng_a.stream("I05:route").random() >= 0.9:
+            break
+    rng_check = RNGManager(11)
+    rng_check.stream("I05:route").setstate(snap)
+    batch_a = generate(idx_a, frame_a, rng_check, mode="AB")
+    assert any(g.mode == "A" and g.track == "direct" for g in batch_a.groups)
+    assert "closed" in batch_a.times and "open" not in batch_a.times
+
+
+def test_guided_variation_coexist_adapts_share_falls_back_and_preserves_base_rng() -> None:
+    p = tiny()
+    gw_base = EvaluationGateway(p, Archive())
+    gw_ctrl = EvaluationGateway(p, Archive())
+    g0 = Genotype((0, 0, 0, 0, 2, 2), (0, 0, 1, 1, 2, 2))
+    pop = [gw_base.evaluate(g0) for _ in range(3)]
+    for _ in range(3):
+        gw_ctrl.evaluate(g0)
+
+    cfg = Config(population=3, neighborhood=2, seconds=60.0)
+    opt = GuidedOptions(probability=1.0, warmup_seconds=5.0, controller="switch")
+    clock = [0.0]
+    base_gv = GuidedVariation(cfg, opt, timer=lambda: clock[0])
+    ctrl_gv = GuidedVariation(cfg, opt, timer=lambda: clock[0], group_coexist=False)
+    rng_base = RNGManager(19)
+    rng_ctrl = RNGManager(19)
+    weights = ((0.0, 1.0), (0.5, 0.5), (1.0, 0.0))
+    c_base = base_gv(pop, 1, (0, 1), weights, gw_base, rng_base)
+    c_ctrl = ctrl_gv(pop, 1, (0, 1), weights, gw_ctrl, rng_ctrl)
+    assert c_base == c_ctrl
+    assert rng_base.snapshot() == rng_ctrl.snapshot()
+
+    gw_coexist = EvaluationGateway(p, Archive())
+    for _ in range(3):
+        gw_coexist.evaluate(g0)
+    coexist_gv = GuidedVariation(
+        cfg,
+        opt,
+        timer=lambda: clock[0],
+        group_proposal=lambda *_: None,
+        group_coexist=True,
+    )
+    assert coexist_gv.group_share(1.0) == 0.5
+    coexist_gv.group_rates.observe("g", 6.0, 1.2, 6.0)
+    coexist_gv.group_rates.observe("o", 6.0, 0.3, 6.0)
+    assert coexist_gv.group_share(6.0) == pytest.approx(0.85)
+    coexist_gv.group_rates.observe("o", 6.0, 4.8, 7.0)
+    assert coexist_gv.group_share(7.0) == pytest.approx(0.20)
+
+    # Pick deterministic seed whose first I05:mix draw is < 0.5.
+    fb_opt = GuidedOptions(probability=1.0, p_probe=1.0, warmup_seconds=5.0, controller="switch")
+    fb_gv = GuidedVariation(
+        cfg,
+        fb_opt,
+        timer=lambda: clock[0],
+        group_proposal=lambda *_: None,
+        group_coexist=True,
+    )
+    seed = next(s for s in range(1, 50) if RNGManager(s).stream("I05:mix").random() < 0.5)
+    child = fb_gv(pop, 1, (0, 1), weights, gw_coexist, RNGManager(seed))
+    assert fb_gv.group_attempts == 1
+    assert fb_gv.group_fallbacks == 1
+    assert fb_gv.tdr_coexist_attempts == 1
+    assert child is not None and child.evaluation.feasible
+
+
+def test_root_index_cache_default_capacity_covers_moead_population() -> None:
+    assert RootIndexCache().capacity == 128
+    assert RootIndexCache().capacity >= Config().population
+
+
+def test_tight_b_skips_open_on_out_of_cap_root() -> None:
+    p = tiny()
+    root = cand(p, (0, 0, 0, 0, 2, 2), (0, 10, 0, 10, 30, 40))
+    idx = RootIndex(p, root)
+    f = root.evaluation.flow
+    frame = Frame((0.9, 0.1), (0.0, 0.0), (100.0, 100.0), f - 1.0, True)
+    batch = generate(idx, frame, RNGManager(5), mode="AB_tightB")
+    assert "closed_states" in batch.counts
+    assert "open_states" not in batch.counts

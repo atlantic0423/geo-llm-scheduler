@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from math import isfinite
 from time import perf_counter
 
 from geo_llm_scheduler.archive.pareto import Archive
@@ -89,7 +90,7 @@ class Pending:
 class RootIndexCache:
     """Bounded run-local cache keyed by complete immutable physical witness."""
 
-    def __init__(self, capacity: int = 8) -> None:
+    def __init__(self, capacity: int = 128) -> None:
         if capacity < 1:
             raise ValueError("Root cache capacity must be positive")
         self.capacity = capacity
@@ -208,9 +209,9 @@ class ProposalRouter:
                 self.cancelled += 1
             if not root.evaluation.feasible:
                 return None
-            frame = Frame(
-                weights[slot], gateway.ideal, maximum(population), tight=weights[slot][0] >= 0.8
-            )
+            tight = weights[slot][0] >= 0.8
+            cap = 1.05 * gateway.ideal[0] if tight and isfinite(gateway.ideal[0]) else None
+            frame = Frame(weights[slot], gateway.ideal, maximum(population), cap=cap, tight=tight)
             tick = self.clock()
             index, hit = self.cache.lookup(gateway.problem, root)
             spent = self.clock() - tick
@@ -227,6 +228,7 @@ class ProposalRouter:
                 index,
                 frame,
                 streams,
+                mode="AB_tightB",
                 deadline=min(self.deadline, started + allowance),
                 clock=self.clock,
             )
@@ -346,6 +348,7 @@ def _run_combined(
         terminal_probe=search.in_terminal,
         timer=active.active,
         group_proposal=router,
+        group_coexist=router is not None,
     )
     search.guided = guided
     pulse_rng = RNGManager(seed).stream("I05:shadow")
@@ -555,6 +558,10 @@ def _run_combined(
             hot_index_seconds=router.hot_index_seconds,
             cold_index_seconds=router.cold_index_seconds,
             generation_limit_s=GENERATION_LIMITS.get(len(problem.jobs), 0.12),
+            group_attempts=guided.group_attempts,
+            group_fallbacks=guided.group_fallbacks,
+            tdr_coexist_attempts=guided.tdr_coexist_attempts,
+            final_group_share=guided.group_share(max(0.0, active.active() - guided.t0)),
         )
         if router is not None
         else None,
