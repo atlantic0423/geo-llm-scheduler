@@ -61,6 +61,7 @@ class BDiffConfig:
     eps: float = 1e-4
     cache_limit: int = 4096
     shuffle_donor: bool = False
+    protect_endpoints: bool = True
 
     def __post_init__(self) -> None:
         if self.neighborhood_size < 1 or self.pool_size < 2:
@@ -457,8 +458,10 @@ class BDiffSelector:
         lock_star = lock_scores[pick_pos]
         sat_star = tie_vals[pick_pos]
         donor = best_donors[pick_pos]
-
-        if cfg.shuffle_donor and len(pool) > 1:
+        if cfg.protect_endpoints and n_front >= 3 and (seed_idx == 0 or seed_idx == n_front - 1):
+            donor = None
+            self._inc("endpoint_donor_protected")
+        elif cfg.shuffle_donor and len(pool) > 1:
             others = [pool[k] for k in range(len(pool)) if k != pick_pos]
             donor = cands_by_idx[rng.choice(others)]
             self._inc("shuffled_donor")

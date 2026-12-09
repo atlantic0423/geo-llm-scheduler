@@ -578,6 +578,29 @@ def test_b_diff_wide_gap_donor_never_collapses():
         assert ctx.donor_candidate is not None
         assert len(ctx.donor_diff_jobs) > 0
 
+    # Extreme endpoints on fronts with >= 3 points must be protected from inward donor pull
+    by_obj3 = {
+        (100.0, 20.0): c0,
+        (150.0, 15.0): c1,
+        (200.0, 10.0): c0,
+    }
+    front3 = [(100.0, 20.0), (150.0, 15.0), (200.0, 10.0)]
+    frame3 = FrozenFrame.of(front3)
+    sel3 = BDiffSelector(BDiffConfig(protect_endpoints=True))
+    rng3 = Random(9)
+    saw_end = False
+    saw_mid = False
+    for _ in range(40):
+        ctx3 = sel3.select(problem, frame3, front3, by_obj3, [], rng3, end_bonus=2.0)
+        if ctx3.seed_index in (0, 2):
+            assert ctx3.donor_candidate is None and ctx3.donor_diff_jobs == ()
+            saw_end = True
+        else:
+            assert ctx3.donor_candidate is not None
+            saw_mid = True
+    assert saw_end and saw_mid
+    assert sel3.counts.get("endpoint_donor_protected", 0) > 0
+
 
 def test_residual_zero_weights_and_numpy_python_exact_equivalence():
     """Verify zero residual weights match phys_only and NumPy forward matches Python to 1e-12."""
@@ -918,6 +941,74 @@ def test_phase2_lp_dual_extraction_weights_and_smoke_wiring(tmp_path: Path):
     assert len(front) >= 1
     checked, mismatches = verify_front_exact(problem, front)
     assert checked == len(front) and mismatches == 0
+
+
+def test_phase2_campaign_routing_lpt_and_guards(tmp_path: Path):
+    """Verify strict Leave-Family-Out routing, weights manifest guard, forbidden paths, and LPT."""
+    import hashlib
+    import json
+
+    from research.npgls.phase2_campaign import (
+        DEV30_CASES,
+        OOD24_CASES,
+        assign_lpt_slots,
+        resolve_weights_for_unit,
+    )
+
+    assert len(DEV30_CASES) == 30
+    assert len(OOD24_CASES) == 24
+
+    wdir = tmp_path / "weights"
+    wdir.mkdir()
+    manifest_files: dict[str, str] = {}
+    for idx in range(5):
+        lw = LearnedWeights.zeros(hidden=8)
+        name = f"fold_{idx}_weights.json"
+        raw = json.dumps(lw.to_dict(), sort_keys=True).encode("utf-8")
+        (wdir / name).write_bytes(raw)
+        manifest_files[name] = hashlib.sha256(raw).hexdigest()
+    full_raw = json.dumps(LearnedWeights.zeros(hidden=8).to_dict(), sort_keys=True).encode("utf-8")
+    (wdir / "dev30_full_weights.json").write_bytes(full_raw)
+    manifest_files["dev30_full_weights.json"] = hashlib.sha256(full_raw).hexdigest()
+
+    # Non-learned arms must never load weights
+    for arm in ("GS4_I05_shadow_lp", "NPGLS_B01_GAP_LP", "NPGLS_B11_PHYS_LP"):
+        assert resolve_weights_for_unit("dev30_oof", "F01_50", arm, wdir, manifest_files) == (
+            None,
+            None,
+            None,
+        )
+
+    # Strict Leave-Family-Out routing on dev30_oof and zero-shot full weights on ood24
+    _, wf0, sha0 = resolve_weights_for_unit(
+        "dev30_oof", "F01_50", "NPGLS_B11_LEARNED_LP", wdir, manifest_files
+    )
+    assert wf0 == "fold_0_weights.json" and sha0 == manifest_files["fold_0_weights.json"]
+    _, wf4, sha4 = resolve_weights_for_unit(
+        "dev30_oof", "F10_200", "NPGLS_B11_LEARNED_DUAL_LP", wdir, manifest_files
+    )
+    assert wf4 == "fold_4_weights.json" and sha4 == manifest_files["fold_4_weights.json"]
+    _, wfull, shaf = resolve_weights_for_unit(
+        "ood24", "mx_n200_f02_r01", "NPGLS_B11_SHUF_LP", wdir, manifest_files
+    )
+    assert wfull == "dev30_full_weights.json" and shaf == manifest_files["dev30_full_weights.json"]
+
+    # Tampered SHA256 and frozen/blind paths must raise
+    bad_manifest = dict(manifest_files)
+    bad_manifest["fold_0_weights.json"] = "0" * 64
+    with pytest.raises(ValueError, match="SHA256"):
+        resolve_weights_for_unit("dev30_oof", "F02_100", "NPGLS_B11_LEARNED_LP", wdir, bad_manifest)
+    frozen_dir = tmp_path / "stress_bench_v2_frozen_test"
+    frozen_dir.mkdir()
+    with pytest.raises(ValueError, match="forbidden"):
+        resolve_weights_for_unit("ood24", "mx_n050_f02_r01", "NPGLS_B11_LEARNED_LP", frozen_dir)
+
+    # Exact 504-run LPT balance check on 38 workers (18,000..18,600 s per core)
+    synthetic = [{"budget": b} for b in ([2400.0] * 168 + [1200.0] * 168 + [600.0] * 168)]
+    slots, loads = assign_lpt_slots(synthetic, 38)
+    assert len(slots) == 504
+    assert min(loads) == 18000.0 and max(loads) == 18600.0
+
 
 
 
