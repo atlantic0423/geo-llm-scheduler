@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from time import perf_counter
-from typing import Callable
 
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.default_algorithm import DEFAULT_ALGORITHM as GS4
@@ -51,6 +51,29 @@ class ActiveClock:
         finally:
             self.excluded += self.wall() - self.paused
             self.paused = None
+
+
+class PhaseGuard:
+    """Single-read phase deadline guard reusing the passing check timestamp."""
+
+    def __init__(
+        self, limit: float, start: float, clock: Callable[[], float] = perf_counter
+    ) -> None:
+        """Bind a relative cutoff ``limit`` against run origin ``start``."""
+        if limit <= 0:
+            raise ValueError("Positive phase cutoff required")
+        self.limit = limit
+        self.start = start
+        self.clock = clock
+        self.passed_s: float | None = None
+
+    def __call__(self) -> bool:
+        """Record elapsed time and admit only strictly before ``limit``."""
+        elapsed = self.clock() - self.start
+        if elapsed >= self.limit:
+            return False
+        self.passed_s = elapsed
+        return True
 
 
 @dataclass(slots=True)
@@ -236,10 +259,64 @@ def _seed_archive(values: list[Candidate]) -> Archive:
     return archive
 
 
+def extract_new_members(
+    current: Sequence[Candidate], baseline: Sequence[Candidate]
+) -> list[Candidate]:
+    """Return members in ``current`` that are absent from ``baseline`` in linear time."""
+    baseline_ids = {id(candidate) for candidate in baseline}
+    novel = [candidate for candidate in current if id(candidate) not in baseline_ids]
+    if not novel:
+        return []
+    by_objectives: dict[tuple[float, float], list[Candidate]] = {}
+    for candidate in baseline:
+        by_objectives.setdefault(candidate.evaluation.objectives, []).append(candidate)
+    return [
+        candidate
+        for candidate in novel
+        if candidate not in by_objectives.get(candidate.evaluation.objectives, ())
+    ]
+
+
+def merge_archive(certified: Sequence[Candidate], additions: Sequence[Candidate]) -> Archive:
+    """Extend an already-certified nondominated snapshot with new candidates."""
+    archive = _seed_archive(list(certified))
+    for candidate in additions:
+        archive.consider(candidate)
+    return archive
+
+
 def run_combined(
     problem: ProblemInstance, arm: str, seed: int, budget: float, calibration: dict
 ) -> tuple[dict, list[Candidate], list[Candidate], list[Candidate], list[Candidate]]:
     """Execute one budgeted comparison arm and return separate exact witness sets."""
+    ledger, raw, p1, lp, tail, _ = _run_combined(problem, arm, seed, budget, calibration)
+    return ledger, raw, p1, lp, tail
+
+
+def run_combined_with_front(
+    problem: ProblemInstance, arm: str, seed: int, budget: float, calibration: dict
+) -> tuple[
+    dict,
+    list[Candidate],
+    list[Candidate],
+    list[Candidate],
+    list[Candidate],
+    list[Candidate],
+]:
+    """Execute one budgeted arm and return separate buckets plus the merged final front."""
+    return _run_combined(problem, arm, seed, budget, calibration)
+
+
+def _run_combined(
+    problem: ProblemInstance, arm: str, seed: int, budget: float, calibration: dict
+) -> tuple[
+    dict,
+    list[Candidate],
+    list[Candidate],
+    list[Candidate],
+    list[Candidate],
+    list[Candidate],
+]:
     if arm not in ARMS:
         raise ValueError(f"Unknown bridge arm: {arm}")
     wall = perf_counter
@@ -248,7 +325,10 @@ def run_combined(
     shadow_enabled = arm.endswith("_lp")
     raw_budget, p1_budget, lp_budget = tail_budgets(budget, shadow_enabled)
     timing_end = min(end, start + raw_budget + p1_budget)
+    p1_cutoff = timing_end - start
     raw_end = start + raw_budget
+    raw_guard = PhaseGuard(raw_budget, start, wall)
+    p1_guard = PhaseGuard(p1_cutoff, start, wall)
     active = ActiveClock(wall)
     config = arm_config(GS4, seed, raw_budget)
     search = make_search(GS4, config, calibration)
@@ -281,12 +361,14 @@ def run_combined(
 
     def setup(gateway: EvaluationGateway) -> None:
         references["gateway"] = gateway
-        gateway.commit_guard = lambda: wall() < raw_end
+        gateway.commit_guard = raw_guard
 
     def observer(event: str, data: dict) -> None:
         nonlocal processed
         if event == "candidate":
-            last_commit["raw"] = float(data["elapsed"])
+            if raw_guard.passed_s is None:
+                raise AssertionError("Raw candidate committed without passing deadline guard")
+            last_commit["raw"] = raw_guard.passed_s
         if event == "initialization":
             references.update(population=data["population"], streams=data["streams"])
             if pulse is not None:
@@ -347,9 +429,15 @@ def run_combined(
 
     timing_gateway = EvaluationGateway(problem, _seed_archive(raw))
     timing_gateway.ideal = raw_ideal
-    timing_gateway.commit_guard = lambda: wall() < timing_end
-    timing_gateway.candidate_sink = lambda _: last_commit.update(p1=wall() - start)
-    search.engine_config = arm_config(GS4, seed, timing_end - start)
+    timing_gateway.commit_guard = p1_guard
+
+    def record_p1(_candidate: Candidate) -> None:
+        if p1_guard.passed_s is None:
+            raise AssertionError("P1 candidate committed without passing deadline guard")
+        last_commit["p1"] = p1_guard.passed_s
+
+    timing_gateway.candidate_sink = record_p1
+    search.engine_config = arm_config(GS4, seed, p1_cutoff)
     search.timer = wall
     tick = wall()
     try:
@@ -360,11 +448,9 @@ def run_combined(
         pass
     p1_seconds = wall() - tick
     search.active_elapsed = None
-    p1 = [x for x in timing_gateway.archive.members if x not in raw_fingerprint]
+    p1 = extract_new_members(timing_gateway.archive.members, raw_fingerprint)
     lp = list(pulse.lp_archive.members) if pulse is not None else []
-    pre_lp = Archive()
-    for c in raw + p1 + lp:
-        pre_lp.consider(c)
+    pre_lp = merge_archive(timing_gateway.archive.members, lp)
     slots: list[dict] = []
     tail: list[Candidate] = []
     tail_tick = wall()
@@ -387,9 +473,10 @@ def run_combined(
             )
             witness, note = oneb(problem, anchor, cap, deadline=hard, clock=wall, diagnostics=False)
             commit = wall()
-            if witness is not None and commit < hard:
+            commit_elapsed = commit - start
+            if witness is not None and commit < hard and commit_elapsed < budget:
                 tail.append(witness)
-                last_commit["terminal_lp"] = commit - start
+                last_commit["terminal_lp"] = commit_elapsed
             else:
                 witness = None
             slots.append(
@@ -397,7 +484,7 @@ def run_combined(
                     cap=cap,
                     success=witness is not None,
                     outcome=note["outcome"],
-                    elapsed_s=commit - start if witness is not None else None,
+                    elapsed_s=commit_elapsed if witness is not None else None,
                 )
             )
     tail_seconds = wall() - tail_tick
@@ -416,7 +503,7 @@ def run_combined(
         last_commit.get(key, 0.0) >= threshold
         for key, threshold in (
             ("raw", raw_budget),
-            ("p1", timing_end - start),
+            ("p1", p1_cutoff),
             ("terminal_lp", budget),
         )
     )
@@ -432,7 +519,7 @@ def run_combined(
         budget_s=budget,
         elapsed_s=end_stamp - start,
         raw_cutoff_s=raw_budget,
-        p1_cutoff_s=timing_end - start,
+        p1_cutoff_s=p1_cutoff,
         p1_reserve_s=p1_budget,
         terminal_lp_reserve_s=lp_budget,
         raw_stop=stop_reason,
@@ -472,4 +559,5 @@ def run_combined(
         if router is not None
         else None,
     )
-    return ledger, raw, p1, lp, tail
+    front = merge_archive(pre_lp.members, tail).members
+    return ledger, raw, p1, lp, tail, front

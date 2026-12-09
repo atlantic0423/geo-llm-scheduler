@@ -10,11 +10,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import PowerModel
 from geo_llm_scheduler.experiments.trans_runner import digest, write_json
 from geo_llm_scheduler.io.loaders import load_instance
-from research.i05.bridge import ARMS, run_combined
+from research.i05.bridge import ARMS, run_combined_with_front
 from research.i05.resources import bind_worker, check_workers, output_lock
 from research.i05.stage1 import (
     BUDGET,
@@ -97,10 +96,9 @@ def _run(spec: tuple) -> dict:
                 _candidate(problem, row, structural=bucket == "raw")
         return dict(stored["ledger"], resume=True)
     with output_lock(lock):
-        ledger, raw, p1, pulse, tail = run_combined(problem, arm, seed, budget, calibration)
-        archive = Archive()
-        for c in raw + p1 + pulse + tail:
-            archive.consider(c)
+        ledger, raw, p1, pulse, tail, front = run_combined_with_front(
+            problem, arm, seed, budget, calibration
+        )
         payload = dict(
             settings=settings,
             config_sha256=_sha_json(settings),
@@ -109,7 +107,7 @@ def _run(spec: tuple) -> dict:
             p1=[_row(c) for c in p1],
             pulse=[_row(c) for c in pulse],
             tail=[_row(c) for c in tail],
-            front=[_row(c) for c in archive.members],
+            front=[_row(c) for c in front],
         )
         exact_checks = 0
         for bucket in ("raw", "p1", "pulse", "tail", "front"):

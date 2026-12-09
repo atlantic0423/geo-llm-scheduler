@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -14,6 +15,7 @@ import geo_llm_scheduler.lsv2.residual_circuit as circuit
 from geo_llm_scheduler.archive.pareto import Archive
 from geo_llm_scheduler.domain.models import (
     Candidate,
+    EvaluationResult,
     Genotype,
     Job,
     PowerModel,
@@ -50,8 +52,18 @@ from geo_llm_scheduler.lsv2.residual_circuit import (
 )
 from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
 from geo_llm_scheduler.scheduling.ssgs import decode
+from geo_llm_scheduler.utils.numeric import identity
 from geo_llm_scheduler.utils.rng import RNGManager
-from research.i05.bridge import ActiveClock, Pending, ProposalRouter, RootIndexCache, tail_budgets
+from research.i05.bridge import (
+    ActiveClock,
+    Pending,
+    PhaseGuard,
+    ProposalRouter,
+    RootIndexCache,
+    extract_new_members,
+    merge_archive,
+    tail_budgets,
+)
 from research.i05.end_to_end import _lpt_assignments, _ood_entry
 from research.pdcs.v2py.shadow_pulse import ShadowPulse
 
@@ -625,3 +637,139 @@ def test_end_to_end_ood_lpt_and_manifest_guard(tmp_path: Path) -> None:
     frozen_dir.mkdir()
     with pytest.raises(ValueError, match="Frozen"):
         _ood_entry(frozen_dir, "mx_n050_f02_r01")
+
+
+def test_phase_guard_single_clock_prevents_post_guard_race_and_blocks_overrun() -> None:
+    with pytest.raises(ValueError):
+        PhaseGuard(0.0, 0.0)
+    with pytest.raises(ValueError):
+        PhaseGuard(-1.0, 0.0)
+
+    p = tiny()
+    gateway = EvaluationGateway(p, Archive())
+    readings = iter((100.9998, 100.9999, 100.9999, 100.99992, 100.99995, 101.0))
+    now = [0.0]
+
+    def stepped_clock() -> float:
+        now[0] = next(readings)
+        return now[0]
+
+    guard = PhaseGuard(1.0, 100.0, clock=stepped_clock)
+    gateway.commit_guard = guard
+    recorded: list[float] = []
+
+    def sink(_candidate: Candidate) -> None:
+        # Simulate the post-swap wall clock stepping past cutoff after guard passed.
+        now[0] = 101.0005
+        assert guard.passed_s is not None
+        recorded.append(guard.passed_s)
+
+    gateway.candidate_sink = sink
+
+    g1 = Genotype((0, 0, 0, 0, 0, 0), (0, 0, 1, 1, 2, 2))
+    gateway.evaluate(g1)
+    assert len(gateway.archive.members) == 1
+    assert recorded == [pytest.approx(0.9999)]
+    assert recorded[0] < 1.0 and now[0] > 101.0
+
+    # A candidate whose second guard check crosses the cutoff must still be rejected.
+    g2 = Genotype((1, 1, 0, 0, 0, 0), (0, 0, 1, 1, 2, 2))
+    with pytest.raises(CommitDeadlineReached):
+        gateway.evaluate(g2)
+    assert gateway.counts["late_uncommitted"] == 1
+    assert len(gateway.archive.members) == 1
+    assert len(recorded) == 1
+    assert guard.passed_s == pytest.approx(0.99995)
+
+    large_ticks = iter((1e7 + 0.29999, 1e7 + 0.300001))
+    large_guard = PhaseGuard(0.3, 1e7, clock=lambda: next(large_ticks))
+    assert large_guard()
+    assert large_guard.passed_s is not None and large_guard.passed_s < 0.3
+    assert not large_guard()
+
+
+def test_extract_new_members_and_merge_archive_match_full_archive() -> None:
+    cheap_late = (Tariff(0, 900, 10), Tariff(900, 920, 5), Tariff(920, 3600, 0))
+    p = tiny()
+    p = replace(p, regions=(Region("a", cheap_late, 0.0), Region("b", cheap_late, 0.0)))
+    keep_a = cand(p, (0, 0, 0, 0, 2, 2), (900.0, 910.0, 0.0, 10.0, 900.0, 910.0))
+    tie_os = Genotype(keep_a.genotype.ms, (0, 1, 0, 1, 2, 2))
+    tie_eval = evaluate(p, tie_os, keep_a.schedule)
+    assert tie_eval.feasible
+    keep_tie = Candidate(tie_os, keep_a.schedule, tie_eval, "tie")
+    # Non-overlapping jobs on m0 stay in the high-tariff early window with higher flow than (0, 10).
+    keep_faster_costly = cand(p, (0, 0, 0, 0, 2, 2), (20.0, 30.0, 0.0, 10.0, 900.0, 910.0))
+
+    raw_archive = Archive()
+    for item in (keep_a, keep_tie, keep_faster_costly):
+        assert raw_archive.consider(item)
+    raw = list(raw_archive.members)
+    raw_fingerprint = tuple(raw)
+
+    # Concurrent early execution halves active floor energy vs keep_faster_costly and evicts it.
+    p1_dominating = cand(p, (0, 0, 0, 0, 2, 2), (0.0, 10.0, 0.0, 10.0, 900.0, 910.0))
+    p1_extra = cand(p, (0, 0, 0, 0, 2, 2), (900.0, 910.0, 900.0, 910.0, 900.0, 910.0))
+    timing_archive = Archive()
+    for item in raw:
+        timing_archive.consider(item)
+    for item in (p1_dominating, p1_extra):
+        assert timing_archive.consider(item)
+    assert keep_faster_costly not in timing_archive.members
+
+    reconstructed = replace(keep_a)
+    assert reconstructed == keep_a and reconstructed is not keep_a
+    assert extract_new_members([reconstructed, *timing_archive.members], raw_fingerprint) == [
+        x for x in timing_archive.members if x not in raw_fingerprint
+    ]
+    p1 = extract_new_members(timing_archive.members, raw_fingerprint)
+    assert p1 == [x for x in timing_archive.members if x not in raw_fingerprint]
+
+    lp_point = cand(p, (0, 0, 0, 0, 2, 2), (920.0, 930.0, 920.0, 930.0, 940.0, 950.0))
+    tail_point = cand(p, (0, 0, 0, 0, 2, 2), (920.0, 930.0, 920.0, 930.0, 920.0, 930.0))
+
+    empty_add = merge_archive(timing_archive.members, ())
+    assert (
+        empty_add.members == timing_archive.members
+        and empty_add.members is not timing_archive.members
+    )
+
+    pre_lp_new = merge_archive(timing_archive.members, [lp_point])
+    pre_lp_ref = Archive()
+    for item in raw + p1 + [lp_point]:
+        pre_lp_ref.consider(item)
+    assert pre_lp_new.members == pre_lp_ref.members
+
+    front_new = merge_archive(pre_lp_new.members, [tail_point])
+    front_ref = Archive()
+    for item in raw + p1 + [lp_point, tail_point]:
+        front_ref.consider(item)
+    assert front_new.members == front_ref.members
+
+
+def test_merge_archive_and_extract_new_members_scale_on_ten_thousand_front() -> None:
+    def synth(idx: float, tag: str) -> Candidate:
+        return Candidate(
+            Genotype((0, 0), (0, 0)),
+            Schedule((idx, idx + 1.0)),
+            EvaluationResult(True, 100.0 + 0.01 * idx, 1000.0 - 0.01 * idx, (0.0,), ((0.0,),)),
+            tag,
+        )
+
+    raw_members = [synth(float(i), "raw") for i in range(10_000)]
+    p1_new = [synth(200.0 * k + 0.5, "p1") for k in range(50)]
+    timing_members = sorted([*raw_members, *p1_new], key=identity)
+    lp_points = [synth(600.0 * k + 0.25, "lp") for k in range(15)]
+    tail_points = [synth(1200.0 * k + 0.75, "tail") for k in range(8)]
+
+    t0 = time.perf_counter()
+    extracted = extract_new_members(timing_members, tuple(raw_members))
+    pre_lp = merge_archive(timing_members, lp_points)
+    front = merge_archive(pre_lp.members, tail_points)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 3.0
+    assert extracted == p1_new
+    assert len(pre_lp.members) == 10_065
+    assert len(front.members) == 10_073
+    keys = [identity(member) for member in front.members]
+    assert keys == sorted(keys)
