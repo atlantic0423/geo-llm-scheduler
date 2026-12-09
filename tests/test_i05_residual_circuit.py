@@ -939,3 +939,148 @@ def test_tight_b_skips_open_on_out_of_cap_root() -> None:
     batch = generate(idx, frame, RNGManager(5), mode="AB_tightB")
     assert "closed_states" in batch.counts
     assert "open_states" not in batch.counts
+
+
+def test_linear_fit_matches_bruteforce_reference() -> None:
+    from geo_llm_scheduler.lsv2.residual_circuit import _fit
+    from geo_llm_scheduler.utils.numeric import TOL, less
+
+    def fit_ref(idx, o, m, start, excluded, extras, latest):
+        duration = idx.duration[o]
+        rows = [r for r in idx.rows[m] if r[0] not in excluded and r[2] > start]
+        rows.extend(extras)
+        for _ in range(len(rows) + 1):
+            if start > latest:
+                return None
+            end = start + duration
+            overlaps = [(x, a, b) for x, a, b in rows if a < end and b > start]
+            if not overlaps:
+                return start
+            points = sorted({start, *(a for _, a, _ in overlaps if a > start)})
+            stop = None
+            for t in points:
+                active = [(x, b) for x, a, b in overlaps if a <= t < b]
+                if less(
+                    1.0, idx.compute[o] + sum(idx.compute[x] for x, _ in active), TOL.compute
+                ) or less(
+                    idx.problem.instances[m].vram,
+                    idx.vram[o] + sum(idx.vram[x] for x, _ in active),
+                    TOL.vram,
+                ):
+                    stop = min(b for _, b in active)
+                    break
+            if stop is None:
+                return start
+            start = stop
+        return None
+
+    rng = RNGManager(1234).stream("fit")
+    base_p = tiny()
+    # Build varied compute/vram jobs including exact tolerance boundary values and zero duration.
+    profiles = (
+        Profile(10.0, 0.6, 0.3),
+        Profile(10.0, 0.4 + 5e-10, 0.3),
+        Profile(10.0, 0.4 + 2e-9, 0.3),
+        Profile(0.0, 0.8, 0.2),
+        Profile(7.5, 0.5, 0.7),
+        Profile(12.0, 0.3, 0.5),
+    )
+    jobs = tuple(
+        Job(
+            f"j{i}", float(i * 3), profiles[i % len(profiles)], profiles[(i + 1) % len(profiles)], 0
+        )
+        for i in range(8)
+    )
+    p = ProblemInstance(
+        jobs,
+        base_p.regions,
+        (
+            ServingInstance("a0", 0, 1.0, 0.2, 1.2),
+            ServingInstance("a1", 0, 1.0, 0.1, 1.1),
+            ServingInstance("b0", 1, 1.0, 0.4, 1.4),
+        ),
+        base_p.power_model,
+    )
+    ms = (0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 0, 0, 1, 1, 2, 2)
+    os_seq = tuple(i // 2 for i in range(16))
+    gen = Genotype(ms, os_seq)
+    sched = decode(p, gen)
+    ev = evaluate(p, gen, sched)
+    assert ev.feasible, ev.violations
+    idx = RootIndex(p, Candidate(gen, sched, ev, "fit-ref"))
+    for _ in range(300):
+        o = rng.randrange(len(ms))
+        m = rng.randrange(3)
+        start = float(rng.choice((0.0, 2.0, 5.0, 10.0, 15.0, 25.0, 40.0)))
+        latest = float(rng.choice((start + 5.0, start + 30.0, idx.limit)))
+        ex_count = rng.randrange(5)
+        excluded = {rng.randrange(len(ms)) for _ in range(ex_count)}
+        extra_ops = (
+            rng.sample(list(excluded), min(len(excluded), rng.randrange(4))) if excluded else []
+        )
+        extras = [
+            (
+                op,
+                s := float(rng.choice((0.0, 2.0, 7.0, 10.0, 15.0))),
+                s + float(rng.choice((0.0, 5.0, 10.0))),
+            )
+            for op in extra_ops
+        ]
+        assert _fit(idx, o, m, start, excluded, extras, latest) == fit_ref(
+            idx, o, m, start, excluded, extras, latest
+        )
+
+
+def test_lazy_build_and_root_index_caches_match_eager_build() -> None:
+    src_tariffs = (Tariff(0, 900, 10), Tariff(900, 3600, 10))
+    dst_tariffs = (Tariff(0, 3600, 1),)
+    heavy = Profile(10.0, 0.8, 0.2)
+    p_b = replace(
+        tiny(),
+        jobs=tuple(replace(job, prefill=heavy, decode=heavy) for job in tiny().jobs),
+        regions=(Region("a", src_tariffs, 0.0), Region("b", dst_tariffs, 0.0)),
+    )
+    root_b = cand(p_b, (0, 0, 0, 0, 2, 2), (0.0, 10.0, 20.0, 30.0, 0.0, 10.0))
+    idx_b = RootIndex(p_b, root_b)
+    g1 = _build(idx_b, RNGManager(7), float("inf"), lambda: 0.0, build_b=True)
+    g2 = _build(idx_b, RNGManager(7), float("inf"), lambda: 0.0, build_b=True)
+    assert g1 == g2
+    assert idx_b._offer_cache and idx_b._by_machine is not None
+
+    idx_lazy_b = RootIndex(p_b, root_b)
+    batch_b = generate(
+        idx_lazy_b,
+        Frame((0.0, 1.0), (0.0, 0.0), root_b.evaluation.objectives),
+        RNGManager(7),
+        mode="AB",
+    )
+    assert any(g.mode == "B" and g.track == "direct" for g in batch_b.groups)
+    assert idx_lazy_b._offer_cache and idx_lazy_b._by_machine is None
+
+    p_a = replace(
+        tiny(),
+        jobs=(
+            Job("j0", 0.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+            Job("j1", 0.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+            Job("j2", 0.0, Profile(10.0, 1.0, 0.2), Profile(10.0, 1.0, 0.2), 0),
+        ),
+        instances=(
+            ServingInstance("a0", 0, 1.0, 0.2, 1.2),
+            ServingInstance("a1", 0, 1.0, 0.1, 2.5),
+            ServingInstance("b0", 1, 1.0, 0.4, 1.4),
+        ),
+    )
+    root_a = cand(p_a, (0, 0, 1, 1, 2, 2), (30.0, 40.0, 0.0, 10.0, 0.0, 10.0))
+    idx_a = RootIndex(p_a, root_a)
+    rng_a = RNGManager(11)
+    while True:
+        snap = rng_a.stream("I05:route").getstate()
+        if rng_a.stream("I05:route").random() >= 0.9:
+            break
+    rng_check = RNGManager(11)
+    rng_check.stream("I05:route").setstate(snap)
+    batch_a = generate(
+        idx_a, Frame((0.6, 0.4), (0.0, 0.0), root_a.evaluation.objectives), rng_check, mode="AB"
+    )
+    assert any(g.mode == "A" and g.track == "direct" for g in batch_a.groups)
+    assert not idx_a._offer_cache and idx_a._by_machine is not None

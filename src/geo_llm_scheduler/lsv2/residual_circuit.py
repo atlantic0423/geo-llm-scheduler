@@ -220,6 +220,12 @@ class RootIndex:
         self.baseline_idle_tou = sum(
             idle * self.integral(r, 0.0, self.horizon) / 3600 for r, idle in enumerate(self.idle)
         )
+        self.machine_vram = tuple(m.vram for m in problem.instances)
+        self._regions_sorted: tuple[int, ...] | None = None
+        self._machine_order: tuple[tuple[int, ...], ...] | None = None
+        self._offer_cache: dict[int, tuple[tuple[tuple[int, _Offer], ...], int]] = {}
+        self._by_machine: tuple[list[tuple[float, int]], ...] | None = None
+        self._peak_support: dict[int, float] = {}
 
     def _load(self, machine: int, op: int) -> float:
         return self.load_scale[machine][op % 2] * self.compute[op]
@@ -263,27 +269,58 @@ class RootIndex:
         pending: int = -1,
     ) -> _MachineDelta | None:
         # Unchanged machines never enter this method in the prefix path.
-        # The root's original events are presorted and tie-break as before.
+        # Source machines with empty `adds` stream directly over presorted events.
+        base_events = self.events[m]
+        if not base_events and not adds:
+            return _MachineDelta(0.0, {})
+        windows: dict[int, float] = {}
+        region = self.region[m]
+        floor = self.floor[m]
+        memory = self.machine_vram[m]
+        comp_arr = self.compute
+        vram_arr = self.vram
+        ls0, ls1 = self.load_scale[m]
+        old = new = 0
+        compute = vram = load_delta = tou = 0.0
+        if not adds:
+            last = base_events[0][0]
+            for at, sign, o in base_events:
+                if at > last:
+                    if (compute > 1.0 and compute - 1.0 > 1e-9 * compute) or (
+                        vram > memory and vram - memory > (1e-9 * vram if vram > 1.0 else 1e-9)
+                    ):
+                        return None
+                    kw = floor * ((new > 0) - (old > 0)) + load_delta
+                    if kw:
+                        self._add_window(windows, last, at, kw)
+                        tou += kw * self.integral(region, last, at) / 3600
+                    last = at
+                job_id = o // 2
+                now = 0 if (job_id == pending or job_id in jobs) else 1
+                old += sign
+                if now:
+                    new += sign
+                    compute += sign * comp_arr[o]
+                    vram += sign * vram_arr[o]
+                else:
+                    load_delta -= sign * (ls1 if (o & 1) else ls0) * comp_arr[o]
+                if new == old == 0:
+                    load_delta = compute = vram = 0.0
+            return _MachineDelta(tou, windows)
         events = [
-            (t, sign, o, 1, int(o // 2 != pending and o // 2 not in jobs))
-            for t, sign, o in self.events[m]
+            (t, sign, o, 1, 0 if (o // 2 == pending or o // 2 in jobs) else 1)
+            for t, sign, o in base_events
         ]
         for o, a, b in adds:
             events.append((a, 1, o, 0, 1))
             events.append((b, -1, o, 0, 1))
         events.sort()
-        if not events:
-            return _MachineDelta(0.0, {})
-        windows: dict[int, float] = {}
-        region = self.region[m]
-        floor = self.floor[m]
-        memory = self.problem.instances[m].vram
-        old = new = 0
-        compute = vram = load_delta = tou = 0.0
         last = events[0][0]
         for at, sign, o, was, now in events:
             if at > last:
-                if less(1.0, compute, TOL.compute) or less(memory, vram, TOL.vram):
+                if (compute > 1.0 and compute - 1.0 > 1e-9 * compute) or (
+                    vram > memory and vram - memory > (1e-9 * vram if vram > 1.0 else 1e-9)
+                ):
                     return None
                 kw = floor * ((new > 0) - (old > 0)) + load_delta
                 if kw:
@@ -293,10 +330,10 @@ class RootIndex:
             old += sign * was
             new += sign * now
             if now:
-                compute += sign * self.compute[o]
-                vram += sign * self.vram[o]
+                compute += sign * comp_arr[o]
+                vram += sign * vram_arr[o]
             if now != was:
-                load_delta += sign * (now - was) * self._load(m, o)
+                load_delta += sign * (now - was) * (ls1 if (o & 1) else ls0) * comp_arr[o]
             if new == old == 0:
                 load_delta = compute = vram = 0.0
         return _MachineDelta(tou, windows)
@@ -477,34 +514,123 @@ def _fit(
     extras: list[Span],
     latest: float,
 ) -> float | None:
-    """First fit among exact occupancy event ends, with an explicit query horizon."""
+    """First fit among exact occupancy event ends, in a single linear event sweep."""
+    if start > latest:
+        return None
+    base = idx.events[m]
+    if not base and not extras:
+        return start
     duration = idx.duration[o]
-    rows = [r for r in idx.rows[m] if r[0] not in excluded and r[2] > start]
-    rows.extend(extras)
-    for _ in range(len(rows) + 1):
-        if start > latest:
-            return None
-        end = start + duration
-        overlaps = [(x, a, b) for x, a, b in rows if a < end and b > start]
-        if not overlaps:
-            return start
-        points = sorted({start, *(a for _, a, _ in overlaps if a > start)})
-        stop = None
-        for t in points:
-            active = [(x, b) for x, a, b in overlaps if a <= t < b]
-            if less(
-                1.0, idx.compute[o] + sum(idx.compute[x] for x, _ in active), TOL.compute
-            ) or less(
-                idx.problem.instances[m].vram,
-                idx.vram[o] + sum(idx.vram[x] for x, _ in active),
-                TOL.vram,
+    comp = idx.compute
+    vram = idx.vram
+    c_req = comp[o]
+    v_req = vram[o]
+    mem = idx.machine_vram[m]
+    if duration <= 0.0:
+        rows = [r for r in idx.rows[m] if r[0] not in excluded and r[2] > start]
+        rows.extend(extras)
+        for _ in range(len(rows) + 1):
+            if start > latest:
+                return None
+            overlaps = [(x, b) for x, a, b in rows if a < start < b]
+            if not overlaps:
+                return start
+            tc = c_req + sum(comp[x] for x, _ in overlaps)
+            tv = v_req + sum(vram[x] for x, _ in overlaps)
+            if not (
+                (tc > 1.0 and tc - 1.0 > 1e-9 * tc)
+                or (tv > mem and tv - mem > (1e-9 * tv if tv > 1.0 else 1e-9))
             ):
-                stop = min(b for _, b in active)
-                break
-        if stop is None:
-            return start
-        start = stop
-    return None
+                return start
+            start = min(b for _, b in overlaps)
+        return None
+    ex: list[tuple[float, int, int]] = []
+    if extras:
+        for op, a, b in extras:
+            if b > a:
+                ex.append((a, 1, op))
+                ex.append((b, -1, op))
+        if ex:
+            ex.sort()
+    cand = start
+    active = 0
+    cur_c = 0.0
+    cur_v = 0.0
+    prev_t = -inf
+    i = 0
+    n_base = len(base)
+    if not ex:
+        while i < n_base:
+            t = base[i][0]
+            if t > cand:
+                if active > 0:
+                    tc = c_req + cur_c
+                    tv = v_req + cur_v
+                    if (tc > 1.0 and tc - 1.0 > 1e-9 * tc) or (
+                        tv > mem and tv - mem > (1e-9 * tv if tv > 1.0 else 1e-9)
+                    ):
+                        if prev_t >= cand + duration:
+                            return cand
+                        cand = t
+                        if cand > latest:
+                            return None
+                    elif t >= cand + duration:
+                        return cand
+                elif t >= cand + duration:
+                    return cand
+            while i < n_base and base[i][0] == t:
+                _, sign, op = base[i]
+                i += 1
+                if op not in excluded:
+                    active += sign
+                    cur_c += sign * comp[op]
+                    cur_v += sign * vram[op]
+            if active == 0:
+                cur_c = 0.0
+                cur_v = 0.0
+            prev_t = t
+        return cand if cand <= latest else None
+    j = 0
+    n_ex = len(ex)
+    while i < n_base or j < n_ex:
+        if i < n_base and (j >= n_ex or base[i][0] <= ex[j][0]):
+            t = base[i][0]
+        else:
+            t = ex[j][0]
+        if t > cand:
+            if active > 0:
+                tc = c_req + cur_c
+                tv = v_req + cur_v
+                if (tc > 1.0 and tc - 1.0 > 1e-9 * tc) or (
+                    tv > mem and tv - mem > (1e-9 * tv if tv > 1.0 else 1e-9)
+                ):
+                    if prev_t >= cand + duration:
+                        return cand
+                    cand = t
+                    if cand > latest:
+                        return None
+                elif t >= cand + duration:
+                    return cand
+            elif t >= cand + duration:
+                return cand
+        while i < n_base and base[i][0] == t:
+            _, sign, op = base[i]
+            i += 1
+            if op not in excluded:
+                active += sign
+                cur_c += sign * comp[op]
+                cur_v += sign * vram[op]
+        while j < n_ex and ex[j][0] == t:
+            _, sign, op = ex[j]
+            j += 1
+            active += sign
+            cur_c += sign * comp[op]
+            cur_v += sign * vram[op]
+        if active == 0:
+            cur_c = 0.0
+            cur_v = 0.0
+        prev_t = t
+    return cand if cand <= latest else None
 
 
 def _place(
@@ -679,14 +805,7 @@ def _physical_neighbors(
     return sorted(found, key=lambda other: (-found[other], other))[:4]
 
 
-def _build(
-    idx: RootIndex,
-    streams: RNGManager,
-    deadline: float,
-    clock: Callable[[], float],
-    *,
-    build_b: bool = True,
-) -> _Graph:
+def _select_seeds(idx: RootIndex, streams: RNGManager) -> list[int]:
     problem = idx.problem
     n = len(problem.jobs)
     size = 32 if n <= 50 else 48 if n <= 100 else 64
@@ -695,87 +814,154 @@ def _build(
     rng.shuffle(jobs)
     wait_order = sorted(jobs, key=lambda j: -(idx.ends[2 * j + 1] - problem.jobs[j].release))
     bill_order = sorted(jobs, key=lambda j: -idx.old_job_cost[j])
-    selected = list(
-        dict.fromkeys(j for triple in zip(wait_order, bill_order, jobs) for j in triple)
-    )[:size]
+    return list(dict.fromkeys(j for triple in zip(wait_order, bill_order, jobs) for j in triple))[
+        :size
+    ]
+
+
+def _build_arcs(
+    idx: RootIndex,
+    selected: list[int],
+    per_job: int,
+    deadline: float,
+    clock: Callable[[], float],
+) -> tuple[dict[int, list[Move]], int]:
     sample = set(selected)
     arcs: dict[int, list[Move]] = defaultdict(list)
-    sinks: dict[int, list[_Offer]] = defaultdict(list)
     templates = 0
-    regions = sorted(
-        range(len(problem.regions)),
-        key=lambda r: (idx.tariff_floor[r], problem.regions[r].demand_rate, r),
-    )
-    machine_order = [
-        tuple(sorted(machines, key=lambda m: (idx._load(m, 0) + idx.floor[m], len(idx.rows[m]), m)))
-        for machines in idx.machine_ids
-    ]
+    if idx._by_machine is None:
+        idx._by_machine = tuple([(a, o) for o, a, _ in row] for row in idx.rows)
+    by_machine = idx._by_machine
     by_phase = (
         sorted((idx.starts[2 * j], 2 * j) for j in selected),
         sorted((idx.starts[2 * j + 1], 2 * j + 1) for j in selected),
     )
-    by_machine = tuple([(a, o) for o, a, _ in row] for row in idx.rows)
+    peak_cache = idx._peak_support
     peak_scores = [0.0] * len(idx.ms)
     for j in selected:
         for o in (2 * j, 2 * j + 1):
-            peak_scores[o] = _peak_slot_score(idx, idx.ms[o], idx.starts[o], idx.ends[o])
+            val = peak_cache.get(o)
+            if val is None:
+                val = _peak_slot_score(idx, idx.ms[o], idx.starts[o], idx.ends[o])
+                peak_cache[o] = val
+            peak_scores[o] = val
     peak_support = tuple(peak_scores)
     for j in selected:
         if clock() >= deadline:
             break
-        o = 2 * j
-        release = problem.jobs[j].release
         neighbors = _physical_neighbors(idx, j, by_phase, by_machine, sample, peak_support)
-        for i in neighbors[:2] if build_b else neighbors[:4]:
+        for i in neighbors[:per_job]:
             templates += 1
             arc = _arc(idx, j, i)
             if arc is not None:
                 arcs[j].append(arc)
-        if not build_b:
-            continue
-        # Leave at most six B templates per Job after two A attempts. Keep
-        # up to three cheapest eligible regions (two paths each, or three paths
-        # with fewer sinks) so foreign regions are not crowded out by home.
-        sinks_for_job: list[tuple[int, tuple[tuple[int, int], ...]]] = []
-        for r in regions:
-            if len(sinks_for_job) == 3:
-                break
-            pairs = _eligible_pairs(idx, j, r, machine_order[r])
-            if pairs:
-                sinks_for_job.append((r, pairs))
-        width = 2 if len(sinks_for_job) == 3 else 3
-        for r, pairs in sinks_for_job:
-            paths = []
-            prices: dict[tuple[float, float], tuple[float, float]] = {}
-            starts = tuple(
-                dict.fromkeys((release, max(release, idx.cheapest_start[r]), idx.starts[o]))
+    return {j: a for j, a in arcs.items() if a}, templates
+
+
+def _build_sinks(
+    idx: RootIndex,
+    selected: list[int],
+    deadline: float,
+    clock: Callable[[], float],
+) -> tuple[dict[int, list[_Offer]], int]:
+    problem = idx.problem
+    if idx._regions_sorted is None:
+        idx._regions_sorted = tuple(
+            sorted(
+                range(len(problem.regions)),
+                key=lambda r: (idx.tariff_floor[r], problem.regions[r].demand_rate, r),
             )
-            for pm, dm in pairs[:width]:
-                templates += 1
-                kv = problem.jobs[j].kv_delay * (pm != dm)
-                best: Move | None = None
-                p_kw = idx._load(pm, o) + idx.floor[pm]
-                d_kw = idx._load(dm, o + 1) + idx.floor[dm]
-                for sp in starts:
-                    sd = sp + idx.duration[o] + kv
-                    ed = sd + idx.duration[o + 1]
-                    if ed > idx.limit:
-                        continue
-                    slot = (sp, sd)
-                    if slot not in prices:
-                        prices[slot] = (
-                            idx.integral(r, sp, sp + idx.duration[o]),
-                            idx.integral(r, sd, ed),
-                        )
-                    p_price, d_price = prices[slot]
-                    hint = idx.old_job_cost[j] - (p_kw * p_price + d_kw * d_price) / 3600
-                    if best is None or (hint, -sp) > (best.hint, -best.sp):
-                        best = Move(j, pm, dm, sp, sd, r, hint)
-                if best is not None:
-                    paths.append(best)
-            if paths:
-                sinks[r].append(_Offer(j, tuple(sorted(paths, key=lambda m: (-m.hint, m.sd)))))
-    return _Graph({j: a for j, a in arcs.items() if a}, dict(sinks), templates)
+        )
+    if idx._machine_order is None:
+        idx._machine_order = tuple(
+            tuple(
+                sorted(
+                    machines, key=lambda m: (idx._load(m, 0) + idx.floor[m], len(idx.rows[m]), m)
+                )
+            )
+            for machines in idx.machine_ids
+        )
+    regions = idx._regions_sorted
+    machine_order = idx._machine_order
+    offer_cache = idx._offer_cache
+    sinks: dict[int, list[_Offer]] = defaultdict(list)
+    templates = 0
+    for j in selected:
+        if clock() >= deadline:
+            break
+        cached = offer_cache.get(j)
+        if cached is None:
+            o = 2 * j
+            release = problem.jobs[j].release
+            sinks_for_job: list[tuple[int, tuple[tuple[int, int], ...]]] = []
+            for r in regions:
+                if len(sinks_for_job) == 3:
+                    break
+                pairs = _eligible_pairs(idx, j, r, machine_order[r])
+                if pairs:
+                    sinks_for_job.append((r, pairs))
+            width = 2 if len(sinks_for_job) == 3 else 3
+            job_offers: list[tuple[int, _Offer]] = []
+            job_templates = 0
+            for r, pairs in sinks_for_job:
+                paths = []
+                prices: dict[tuple[float, float], tuple[float, float]] = {}
+                starts = tuple(
+                    dict.fromkeys((release, max(release, idx.cheapest_start[r]), idx.starts[o]))
+                )
+                for pm, dm in pairs[:width]:
+                    job_templates += 1
+                    kv = problem.jobs[j].kv_delay * (pm != dm)
+                    best: Move | None = None
+                    p_kw = idx._load(pm, o) + idx.floor[pm]
+                    d_kw = idx._load(dm, o + 1) + idx.floor[dm]
+                    for sp in starts:
+                        sd = sp + idx.duration[o] + kv
+                        ed = sd + idx.duration[o + 1]
+                        if ed > idx.limit:
+                            continue
+                        slot = (sp, sd)
+                        if slot not in prices:
+                            prices[slot] = (
+                                idx.integral(r, sp, sp + idx.duration[o]),
+                                idx.integral(r, sd, ed),
+                            )
+                        p_price, d_price = prices[slot]
+                        hint = idx.old_job_cost[j] - (p_kw * p_price + d_kw * d_price) / 3600
+                        if best is None or (hint, -sp) > (best.hint, -best.sp):
+                            best = Move(j, pm, dm, sp, sd, r, hint)
+                    if best is not None:
+                        paths.append(best)
+                if paths:
+                    job_offers.append(
+                        (r, _Offer(j, tuple(sorted(paths, key=lambda m: (-m.hint, m.sd)))))
+                    )
+            cached = (tuple(job_offers), job_templates)
+            offer_cache[j] = cached
+        job_offers_t, job_templates = cached
+        templates += job_templates
+        for r, offer in job_offers_t:
+            sinks[r].append(offer)
+    return dict(sinks), templates
+
+
+def _build(
+    idx: RootIndex,
+    streams: RNGManager,
+    deadline: float,
+    clock: Callable[[], float],
+    *,
+    build_b: bool = True,
+) -> _Graph:
+    selected = _select_seeds(idx, streams)
+    arcs, arc_templates = _build_arcs(idx, selected, 2 if build_b else 4, deadline, clock)
+    if not build_b:
+        return _Graph(arcs, {}, arc_templates)
+    # Leave at most six B templates per Job after two A attempts. Keep
+    # up to three cheapest eligible regions (two paths each, or three paths
+    # with fewer sinks) so foreign regions are not crowded out by home.
+    sinks, sink_templates = _build_sinks(idx, selected, deadline, clock)
+    return _Graph(arcs, sinks, arc_templates + sink_templates)
 
 
 def _score(idx: RootIndex, delta: Delta, frame: Frame) -> float:
@@ -1349,39 +1535,82 @@ def generate(
         and not less(frame.cap, index.root.evaluation.flow, TOL.time)
     )
     bill_route = (mode in ("AB", "AB_tightB") and not frame.tight and u < 0.8) or tight_b
-    graph = _build(index, streams, deadline, clock, build_b=bill_route)
-    batch.times["build"] = clock() - start
-    batch.counts["templates"] = graph.templates
-    batch.counts["edges"] = sum(map(len, graph.arcs.values())) + sum(map(len, graph.sinks.values()))
-    a_hint = max((e.hint for row in graph.arcs.values() for e in row), default=0.0)
-    b_hint = max((e.primary.hint for row in graph.sinks.values() for e in row), default=0.0)
+    selected = _select_seeds(index, streams)
+    arcs: dict[int, list[Move]] | None = None
+    sinks: dict[int, list[_Offer]] | None = None
+    templates = 0
+    per_job = 2 if bill_route else 4
+    build_s = clock() - start
+
+    def ensure_arcs() -> dict[int, list[Move]]:
+        nonlocal arcs, templates, build_s
+        if arcs is None:
+            t0 = clock()
+            arcs, count = _build_arcs(index, selected, per_job, deadline, clock)
+            build_s += clock() - t0
+            templates += count
+        return arcs
+
+    def ensure_sinks() -> dict[int, list[_Offer]]:
+        nonlocal sinks, templates, build_s
+        if sinks is None:
+            t0 = clock()
+            sinks, count = _build_sinks(index, selected, deadline, clock)
+            build_s += clock() - t0
+            templates += count
+        return sinks
+
+    b_hint = 0.0
     b_scale = max(0.05, 0.1 * max(frame.top[1] - frame.ideal[1], 0.01))
-    signal = max(-12.0, min(12.0, 4 * (0.5 - u) + (b_hint - a_hint) / b_scale))
-    probability = 1.0 if not graph.arcs else max(0.1, min(0.9, 1 / (1 + exp(-signal))))
-    order = (
-        ("B", "A")
-        if bill_route and not tight_b and streams.stream("I05:route").random() < probability
-        else ("A", "B")
-    )
+    if not bill_route:
+        order: tuple[str, ...] = ("A",)
+    elif tight_b:
+        order = ("A", "B")
+    elif u < 0.4:
+        b_hint = max((e.primary.hint for row in ensure_sinks().values() for e in row), default=0.0)
+        signal = max(-12.0, min(12.0, 4 * (0.5 - u) + b_hint / b_scale))
+        probability = max(0.1, min(0.9, 1 / (1 + exp(-signal))))
+        order = ("B", "A") if streams.stream("I05:route").random() < probability else ("A", "B")
+    else:
+        a_arcs = ensure_arcs()
+        a_hint = max((e.hint for row in a_arcs.values() for e in row), default=0.0)
+        signal = max(-12.0, min(12.0, 4 * (0.5 - u) - a_hint / b_scale))
+        probability = 1.0 if not a_arcs else max(0.1, min(0.9, 1 / (1 + exp(-signal))))
+        order = ("B", "A") if streams.stream("I05:route").random() < probability else ("A", "B")
     for shape in order:
-        if shape == "B" and not bill_route:
-            continue
         started = clock()
         groups = (
-            _closed(index, graph, frame, batch, deadline, clock)
+            _closed(index, _Graph(ensure_arcs(), {}, templates), frame, batch, deadline, clock)
             if shape == "A"
-            else _open(index, graph, frame, batch, deadline, clock, tight=tight_b)
+            else _open(
+                index,
+                _Graph({}, ensure_sinks(), templates),
+                frame,
+                batch,
+                deadline,
+                clock,
+                tight=tight_b,
+            )
         )
         batch.times["closed" if shape == "A" else "open"] = clock() - started
         batch.groups.extend(groups)
         if not tight_b:
             direct = [g for g in groups if g.track == "direct"]
-            if direct and (
-                shape == "B"
-                or u >= 0.4
-                or max(-g.delta.bill for g in direct) >= max(0.01, 0.25 * b_hint)
-            ):
-                break
+            if direct:
+                if shape == "B" or u >= 0.4:
+                    break
+                if b_hint == 0.0:
+                    b_hint = max(
+                        (e.primary.hint for row in ensure_sinks().values() for e in row),
+                        default=0.0,
+                    )
+                if max(-g.delta.bill for g in direct) >= max(0.01, 0.25 * b_hint):
+                    break
+    batch.times["build"] = build_s
+    batch.counts["templates"] = templates
+    batch.counts["edges"] = (sum(map(len, arcs.values())) if arcs is not None else 0) + (
+        sum(map(len, sinks.values())) if sinks is not None else 0
+    )
     seen = set()
     unique = []
     for g in sorted(
