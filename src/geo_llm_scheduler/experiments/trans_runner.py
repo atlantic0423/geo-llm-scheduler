@@ -17,7 +17,10 @@ from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.experiments import ext_hybrid, s4_ablation, s4_c4, s4_decouple, s4_moead
 from geo_llm_scheduler.experiments.gs4_i05_shadow_lp import (
     DEFAULT_V2_ARM,
+    DEFAULT_V3_ARM,
     GS4_BASE_ARM,
+    NPGLS_DEFAULT_LSV2_CONFIG,
+    NPGLS_DEFAULT_MOEAD_OPTIONS,
     run_combined_with_front,
     tail_budgets,
 )
@@ -99,7 +102,11 @@ def run_case(
         **{a: s4_decouple for a in s4_decouple.EXTRA_ARMS},
         **{a: s4_moead for a in s4_moead.EXTRA_ARMS},
     }
-    if algorithm not in ALGORITHMS and algorithm not in extra and algorithm != DEFAULT_V2_ARM:
+    if (
+        algorithm not in ALGORITHMS
+        and algorithm not in extra
+        and algorithm not in (DEFAULT_V2_ARM, DEFAULT_V3_ARM)
+    ):
         raise ValueError("Unknown algorithm")
     s4_study = extra.get(algorithm, s4_ablation)
     problem = load_instance(instance)
@@ -126,7 +133,7 @@ def run_case(
         "instance_sha256": digest(instance),
         "jobs": len(problem.jobs),
         "seconds_including_initialization": budget,
-        "calibration": calibration,
+        "calibration": None if algorithm == DEFAULT_V3_ARM else calibration,
         "population": population_size or (1000 if algorithm == "PSLGP_H_PD" else 100),
         "max_generations": max_generations,
         "engineering_override": population_size is not None or max_generations is not None,
@@ -136,6 +143,8 @@ def run_case(
         if algorithm in NATIVE
         else "enhanced_hybrid_MS_OS"
         if algorithm in ext_hybrid.ARMS
+        else "GS4_I05_npgls_shadow_lp_MS_OS_timing"
+        if algorithm == DEFAULT_V3_ARM
         else "GS4_I05_shadow_lp_MS_OS_timing"
         if algorithm == DEFAULT_V2_ARM
         else "S4_MS_OS_timing",
@@ -181,18 +190,60 @@ def run_case(
     try:
         evidence: dict = {}
         extra_audit: list = []
-        if algorithm == DEFAULT_V2_ARM:
+        if algorithm in (DEFAULT_V2_ARM, DEFAULT_V3_ARM):
             raw_budget, p1_budget, lp_budget = tail_budgets(budget, True)
             cfg = s4_moead.arm_config(GS4_BASE_ARM, seed, raw_budget)
             if max_generations is not None:
                 cfg = replace(cfg, generations=max_generations)
-            assert calibration is not None
-            algo_cfg = s4_moead.configuration_record(GS4_BASE_ARM, cfg, calibration)
+            if algorithm == DEFAULT_V3_ARM:
+                guided_opt = s4_moead.guided_options(GS4_BASE_ARM)
+                assert guided_opt is not None
+                algo_cfg = {
+                    "protocol": "gs4-i05-npgls-shadow-lp/v1",
+                    "arm": DEFAULT_V3_ARM,
+                    "engine": asdict(cfg),
+                    "initialization": "bill4",
+                    "guided": guided_opt.record(),
+                    "local_search": {
+                        "engine": "npgls",
+                        "seed_mode": NPGLS_DEFAULT_MOEAD_OPTIONS.seed_mode,
+                        "mode": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_mode,
+                        "q_learning": False,
+                        "destroy_repair_in_ls": False,
+                        "offline_weights": False,
+                        "calibration_required": False,
+                        "use_gls": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_use_gls,
+                        "steps": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_steps,
+                        "focus_jobs": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_focus_jobs,
+                        "eval_budget": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_eval_budget,
+                        "skip_cached": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_skip_cached,
+                        "focus_temperature": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_focus_temperature,
+                        "move_temperature": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_move_temperature,
+                        "stratified_eval": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_stratified_eval,
+                        "max_consec_plateau": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_max_consec_plateau,
+                        "lp_dual_gain": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_lp_dual_gain,
+                        "online_adapt": NPGLS_DEFAULT_MOEAD_OPTIONS.npgls_online_adapt,
+                        "isolate_i05_bucket": NPGLS_DEFAULT_MOEAD_OPTIONS.isolate_i05_bucket,
+                        "share_mode": NPGLS_DEFAULT_MOEAD_OPTIONS.share_mode,
+                        "share_bounds": list(NPGLS_DEFAULT_MOEAD_OPTIONS.share_bounds),
+                        "share_exponent": NPGLS_DEFAULT_MOEAD_OPTIONS.share_exponent,
+                        "tau_seconds": NPGLS_DEFAULT_MOEAD_OPTIONS.tau_seconds,
+                        "terminal_ops": list(NPGLS_DEFAULT_MOEAD_OPTIONS.terminal_ops),
+                        "lsv2_terminal": asdict(NPGLS_DEFAULT_LSV2_CONFIG),
+                    },
+                }
+            else:
+                assert calibration is not None
+                algo_cfg = s4_moead.configuration_record(GS4_BASE_ARM, cfg, calibration)
+                algo_cfg.update(
+                    {
+                        "protocol": "gs4-i05-shadow-lp/v1",
+                        "arm": DEFAULT_V2_ARM,
+                        "base_arm": GS4_BASE_ARM,
+                    }
+                )
             algo_cfg.update(
                 {
-                    "protocol": "gs4-i05-shadow-lp/v1",
-                    "arm": DEFAULT_V2_ARM,
-                    "base_arm": GS4_BASE_ARM,
                     "budgets": {
                         "inclusive_seconds": budget,
                         "raw_seconds": raw_budget,
@@ -218,17 +269,18 @@ def run_case(
             capture: dict = {}
             ledger, raw, p1, lp, tail, front = run_combined_with_front(
                 problem,
-                DEFAULT_V2_ARM,
+                algorithm,
                 seed,
                 budget,
-                calibration,
+                None if algorithm == DEFAULT_V3_ARM else calibration,
                 max_generations=max_generations,
                 progress_sink=report if campaign_output else None,
                 capture=capture,
             )
             evidence = capture["initialization"]
             write_json(output / "initialization.json", evidence)
-            write_json(output / "q_table.json", capture["q_table"])
+            if algorithm == DEFAULT_V2_ARM:
+                write_json(output / "q_table.json", capture["q_table"])
             artifact("local_search", capture["local_search"])
             artifact(
                 "shadow_lp",
@@ -389,7 +441,9 @@ def run_case(
 def main() -> None:
     """Parse one experiment task; never launch an implicit matrix or server workload."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--algorithm", required=True, choices=(*ALGORITHMS, DEFAULT_V2_ARM))
+    parser.add_argument(
+        "--algorithm", required=True, choices=(*ALGORITHMS, DEFAULT_V2_ARM, DEFAULT_V3_ARM)
+    )
     parser.add_argument("--instance", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--seed", type=int, default=16901)

@@ -10,6 +10,8 @@ repeatedly unproductive seeds are discounted.
 from __future__ import annotations
 
 import random
+from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 from geo_llm_scheduler.domain.models import Candidate
@@ -62,6 +64,73 @@ class FrozenFrame:
         """Tchebycheff weight whose ray passes through p (lambda_F z_F = lambda_B z_B)."""
         zf, zb = (max(v, 1e-6) for v in self.normalize(p))
         return zb / (zf + zb), zf / (zf + zb)
+
+
+class IncrementalFrontHV:
+    """Exact ``O(log A)`` 2D hypervolume tracker for incremental insertions in a ``FrozenFrame``.
+
+    Maintains the unique strictly-nondominated normalized points inside ``(-inf, REF)^2``
+    sorted by strictly increasing ``x`` (and strictly decreasing ``y``). Every insertion
+    computes the exact hypervolume increment as a sum of strictly non-negative strips
+    (avoiding floating-point cancellation) and matches :meth:`FrozenFrame.hv` to machine
+    precision without re-sorting the full archive on every evaluation.
+    """
+
+    __slots__ = ("area", "frame", "xs", "ys")
+
+    def __init__(self, frame: FrozenFrame, xs: list[float], ys: list[float], area: float) -> None:
+        self.frame = frame
+        self.xs = xs
+        self.ys = ys
+        self.area = area
+
+    @classmethod
+    def from_points(
+        cls, frame: FrozenFrame, points: Iterable[tuple[float, float]]
+    ) -> IncrementalFrontHV:
+        """Build an incremental tracker once from raw objective points in ``O(A log A)``."""
+        norm = [frame.normalize(p) for p in points]
+        xs: list[float] = []
+        ys: list[float] = []
+        area = 0.0
+        best = REF
+        for x, y in nondominated(norm):
+            if x < REF and y < REF and y < best:
+                area += (REF - x) * (best - y)
+                xs.append(x)
+                ys.append(y)
+                best = y
+        return cls(frame, xs, ys, area)
+
+    def insert(self, point: tuple[float, float]) -> float:
+        """Insert one raw objective point and return its exact hypervolume increment ``>= 0``."""
+        x, y = self.frame.normalize(point)
+        if x >= REF or y >= REF:
+            return 0.0
+        xs = self.xs
+        ys = self.ys
+        i = bisect_left(xs, x)
+        if i > 0 and ys[i - 1] <= y:
+            return 0.0
+        n = len(xs)
+        if i < n and xs[i] == x and ys[i] <= y:
+            return 0.0
+        y_prev = ys[i - 1] if i > 0 else REF
+        j = i
+        while j < n and ys[j] >= y:
+            j += 1
+        # Exact sum of strictly non-negative strips from y up to y_prev.
+        delta = 0.0
+        y_hi = y_prev
+        for k in range(i, j):
+            delta += (xs[k] - x) * (y_hi - ys[k])
+            y_hi = ys[k]
+        x_next = xs[j] if j < n else REF
+        delta += (x_next - x) * (y_hi - y)
+        xs[i:j] = [x]
+        ys[i:j] = [y]
+        self.area += delta
+        return delta
 
 
 def gap_scores(front_norm: list[tuple[float, float]], end_bonus: float = 1.0) -> list[float]:
@@ -138,4 +207,11 @@ def demand_gate(candidate: Candidate, threshold: float = 0.15) -> bool:
     return bill > 0 and max(e.demand, default=0.0) / bill >= threshold
 
 
-__all__ = ["FrozenFrame", "SeedSampler", "demand_gate", "gap_scores", "nondominated"]
+__all__ = [
+    "FrozenFrame",
+    "IncrementalFrontHV",
+    "SeedSampler",
+    "demand_gate",
+    "gap_scores",
+    "nondominated",
+]

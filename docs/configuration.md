@@ -1,6 +1,6 @@
 # 配置
 
-当前 `configs/default.yaml` 是 `working-default/v2` profile，选择完整 `GS4_I05_shadow_lp`（`B2 + P1 + N7 + GS4` + `I05` 含 `gshare` 护栏 + 双段 `ShadowPulse/1B-LP`；旧默认 `working-default/v1` 仍可在显式配置中使用）；通过主 CLI 或 `experiments.runner.run_config` 加载。它需要显式实例、冻结校准文件和新输出目录，详见 [当前默认算法](default_algorithm.md)。相对路径按工作目录解析。
+当前 `configs/default.yaml` 是 `working-default/v3` profile（暂定），采用完整 `NPGLS_B11_NOVEL_PHYS_LP`（`GS4 + I05` 含 `gshare` 护栏 + `N7` 三桶隔离 `MOEAD-B-DIFF × 无偏纯原子 N-PGLS` + 双段 `ShadowPulse/1B-LP`，已移除默认路径 Q-learning 与 S4 calibration 依赖；旧默认 `working-default/v2` 与 `working-default/v1` 仍可在显式配置中使用）；通过主 CLI 或 `experiments.runner.run_config` 加载。它只需显式实例与新输出目录（`v1/v2` 历史对照仍需 `--calibration`），详见 [当前默认算法](default_algorithm.md)。相对路径按工作目录解析。
 
 下表是历史核心 `Config` 的字段和参数，原 YAML 已保存为 `configs/legacy_core.yaml`；`load_config` 仅加载这种核心配置，未知字段报错。它不负责组装完整工作版。显式 smoke 和旧 experiments 配置继续用于历史复现。
 

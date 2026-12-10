@@ -10,14 +10,17 @@ from time import perf_counter
 from typing import Any
 
 from geo_llm_scheduler.archive.pareto import Archive
+from geo_llm_scheduler.config import Config
 from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance
 from geo_llm_scheduler.engine.evaluation import CommitDeadlineReached, EvaluationGateway
+from geo_llm_scheduler.experiments.lsv2_study import operator_config
 from geo_llm_scheduler.experiments.rl23 import run_policy
 from geo_llm_scheduler.experiments.s4_moead import arm_config, guided_options, make_search
 from geo_llm_scheduler.lsv2.guided_variation import GuidedVariation
-from geo_llm_scheduler.lsv2.moead_search import MoeadMixin
+from geo_llm_scheduler.lsv2.moead_search import MoeadMixin, MoeadOptions, with_moead
 from geo_llm_scheduler.lsv2.qlearning import QLearningSearch
 from geo_llm_scheduler.lsv2.residual_circuit import Frame, Group, RootIndex, generate, materialize
+from geo_llm_scheduler.lsv2.search import LSV2Config, LSV2Search
 from geo_llm_scheduler.lsv2.shadow_lp import ShadowPulse, oneb
 from geo_llm_scheduler.moead.core import maximum
 from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
@@ -25,11 +28,69 @@ from geo_llm_scheduler.utils.rng import RNGManager
 
 GS4_BASE_ARM = "GS4_GUIDED_RAND_SWITCH_D4"
 DEFAULT_V2_ARM = "GS4_I05_shadow_lp"
-ARMS = ("GS4_base", "GS4_shadow_lp", "GS4_I05_raw", DEFAULT_V2_ARM)
+DEFAULT_V3_ARM = "NPGLS_B11_NOVEL_PHYS_LP"
+ARMS = ("GS4_base", "GS4_shadow_lp", "GS4_I05_raw", DEFAULT_V2_ARM, DEFAULT_V3_ARM)
 CAPS = (1.0, 1.02, 1.05, 1.10, 1.25, 1.50, 2.0)
 # Public 30-root calibration put the 100/200-task cold p95 at about
 # 62/74 ms. These per-call ceilings allow headroom; raw commits have their own guard.
 GENERATION_LIMITS = {50: 0.04, 100: 0.08, 200: 0.12}
+NPGLS_DEFAULT_LSV2_CONFIG = LSV2Config(
+    time_share=0.20,
+    seed_rule="gap",
+    seed_discount=0.5,
+    end_bonus=1.0,
+    flow_end_shares=(0.8, 0.15, 0.05),
+    trajectory_steps=3,
+    budget=3,
+    frame_steps=50,
+    operators=("A1", "A2", "A3", "A4", "A5", "P2_FLOW", "P2_MIXED"),
+    polish_region="all",
+    polish_targets="partial",
+    polish_budget=3,
+    polish_selection="fresh_region",
+    polish_diagnostics=True,
+    polish_method="common_fast",
+    polish_pool_directions=False,
+)
+NPGLS_DEFAULT_MOEAD_OPTIONS = MoeadOptions(
+    terminal_ops=("A7", "A8"),
+    seed_mode="b_diff",
+    trace=True,
+    share_mode="equimarginal",
+    ls_engine="npgls",
+    npgls_steps=6,
+    npgls_focus_jobs=6,
+    npgls_eval_budget=2,
+    npgls_use_gls=True,
+    npgls_mode="phys_only",
+    npgls_weights=None,
+    npgls_lp_dual_gain=0.0,
+    npgls_skip_cached=True,
+    npgls_focus_temperature=0.35,
+    npgls_move_temperature=0.20,
+    npgls_stratified_eval=True,
+    npgls_max_consec_plateau=1,
+    npgls_online_adapt=False,
+    isolate_i05_bucket=True,
+)
+
+
+def make_npgls_search(
+    config: Config,
+    options: MoeadOptions = NPGLS_DEFAULT_MOEAD_OPTIONS,
+) -> LSV2Search:
+    """Build a Q-learning-free LSV2Search + MoeadMixin running MOEAD-B-DIFF x N-PGLS."""
+    search = LSV2Search(
+        NPGLS_DEFAULT_LSV2_CONFIG,
+        config,
+        operator_config(config.seed, config.seconds or 1.0),
+        retain_steps=True,
+    )
+    search.polish_reflow = False
+    search.polish_after_episode = False
+    search.terminal_share = None
+    with_moead(search, options)
+    return search
 
 
 @dataclass(slots=True)
@@ -294,7 +355,7 @@ def run_combined(
     arm: str,
     seed: int,
     budget: float,
-    calibration: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], list[Candidate], list[Candidate], list[Candidate], list[Candidate]]:
     """Execute one budgeted comparison arm and return separate exact witness sets."""
     ledger, raw, p1, lp, tail, _ = _run_combined(problem, arm, seed, budget, calibration)
@@ -306,7 +367,7 @@ def run_combined_with_front(
     arm: str,
     seed: int,
     budget: float,
-    calibration: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
     *,
     max_generations: int | None = None,
     progress_sink: Callable[[EvaluationGateway], None] | None = None,
@@ -337,7 +398,7 @@ def _run_combined(
     arm: str,
     seed: int,
     budget: float,
-    calibration: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
     *,
     max_generations: int | None = None,
     progress_sink: Callable[[EvaluationGateway], None] | None = None,
@@ -352,10 +413,16 @@ def _run_combined(
 ]:
     if arm not in ARMS:
         raise ValueError(f"Unknown bridge arm: {arm}")
+    is_npgls = arm == DEFAULT_V3_ARM
+    if not is_npgls and (
+        not isinstance(calibration, dict) or not {"rho", "h", "w_cutoff"} <= calibration.keys()
+    ):
+        raise ValueError("Supply an explicit frozen S4 calibration record")
     wall = perf_counter
     start = wall()
     end = start + budget
-    shadow_enabled = arm.endswith("_lp")
+    shadow_enabled = is_npgls or arm.endswith("_lp")
+    i05_enabled = is_npgls or "_I05_" in arm
     raw_budget, p1_budget, lp_budget = tail_budgets(budget, shadow_enabled)
     timing_end = min(end, start + raw_budget + p1_budget)
     p1_cutoff = timing_end - start
@@ -366,14 +433,18 @@ def _run_combined(
     config = arm_config(GS4_BASE_ARM, seed, raw_budget)
     if max_generations is not None:
         config = replace(config, generations=max_generations)
-    search = make_search(GS4_BASE_ARM, config, calibration)
+    if is_npgls:
+        search = make_npgls_search(config)
+    else:
+        assert calibration is not None
+        search = make_search(GS4_BASE_ARM, config, calibration)
     assert isinstance(search, MoeadMixin)
     search.timer = active.active
     search.active_elapsed = lambda elapsed: elapsed - active.excluded
     search.terminal_share = None
     opt = guided_options(GS4_BASE_ARM)
     assert opt is not None
-    router = ProposalRouter(raw_end, wall) if "_I05_" in arm else None
+    router = ProposalRouter(raw_end, wall) if i05_enabled else None
     guided = GuidedVariation(
         config,
         opt,
@@ -555,6 +626,7 @@ def _run_combined(
         )
     if commit_violations:
         raise AssertionError("A candidate committed after its phase deadline")
+    moead_rec = search.moead_summary()
     ledger: dict[str, Any] = dict(
         arm=arm,
         seed=seed,
@@ -610,6 +682,13 @@ def _run_combined(
         if router is not None
         else None,
     )
+    if is_npgls:
+        ledger.update(
+            npgls=moead_rec.get("npgls", {}),
+            moead_counts=moead_rec.get("counts", {}),
+            lp_dual_updates=0,
+            weights_sha256=None,
+        )
     front = merge_archive(pre_lp.members, tail).members
     if capture is not None:
         search_any: Any = search
@@ -626,7 +705,7 @@ def _run_combined(
             local_search={
                 "steps": search.steps,
                 "polish": search.polish_steps,
-                "moead": search.moead_summary(),
+                "moead": moead_rec,
             },
             config=config,
         )

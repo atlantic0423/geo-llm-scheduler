@@ -91,15 +91,29 @@ of the Archive front). Each option changes one MOEA/D-facing decision:
 from __future__ import annotations
 
 import math
+import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from random import Random
 from typing import Any, cast
 
-from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
+from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
+from geo_llm_scheduler.lsv2.b_diff_selector import (
+    BDiffConfig,
+    BDiffSelector,
+    LSContext,
+    donor_free_context,
+)
 from geo_llm_scheduler.lsv2.decoder_refine import DecoderRefiner, weight_class
-from geo_llm_scheduler.lsv2.frontier import FrozenFrame, gap_scores
+from geo_llm_scheduler.lsv2.frontier import FrozenFrame, gap_scores, nondominated
+from geo_llm_scheduler.lsv2.npgls import (
+    NPGLSConfig,
+    OnlineNPGLSAdapter,
+    run_npgls_trajectory,
+)
+from geo_llm_scheduler.lsv2.npgls_model import MODEL_MODES, LearnedWeights, NPGLSModel
 from geo_llm_scheduler.lsv2.search import Point, _with_diagnostics
 from geo_llm_scheduler.lsv2.terminal_gates import POLICIES, TerminalGate
 from geo_llm_scheduler.macrosearch.search import execute
@@ -118,7 +132,9 @@ SEED_MODES = (
     "gp_field",
     "marginal_segments",
     "gp_marginal",
+    "b_diff",
 )
+LS_ENGINES = ("legacy", "npgls")
 YIELD_MODES = ("region_yield", "region_ratio")
 FIELD_MODES = ("gp_field", "marginal_segments", "gp_marginal")
 HV_MODES = (*YIELD_MODES, "region_bandit", *FIELD_MODES)
@@ -172,8 +188,38 @@ class MoeadOptions:
     continuation: str = "fixed"
     max_steps: int = 10
     terminal_gate: str | None = None
+    ls_engine: str = "legacy"
+    npgls_steps: int = 6
+    npgls_focus_jobs: int = 6
+    npgls_eval_budget: int = 2
+    npgls_use_gls: bool = True
+    npgls_mode: str = "phys_only"
+    npgls_weights: LearnedWeights | None = None
+    npgls_lp_dual_gain: float = 0.0
+    npgls_skip_cached: bool = True
+    npgls_focus_temperature: float = 0.0
+    npgls_move_temperature: float = 0.0
+    npgls_stratified_eval: bool = False
+    npgls_max_consec_plateau: int | None = None
+    npgls_online_adapt: bool = False
+    npgls_online_lr: float = 0.06
+    npgls_online_l2_decay: float = 0.02
+    npgls_online_log_clip: float = 0.60
+    npgls_online_pair_balance: float = 0.85
+    b_diff_shuffle_donor: bool = False
+    isolate_i05_bucket: bool = False
 
     def __post_init__(self) -> None:
+        if self.ls_engine not in LS_ENGINES:
+            raise ValueError("Unknown local search engine")
+        if self.npgls_mode not in MODEL_MODES:
+            raise ValueError("Unknown N-PGLS model mode")
+        if self.npgls_mode == "learned" and self.npgls_weights is None:
+            raise ValueError("npgls_mode='learned' requires npgls_weights")
+        if self.npgls_steps < 1 or self.npgls_focus_jobs < 1 or self.npgls_eval_budget < 1:
+            raise ValueError("N-PGLS steps, focus_jobs, and eval_budget must be >= 1")
+        if self.npgls_lp_dual_gain < 0.0:
+            raise ValueError("N-PGLS LP dual gain must be non-negative")
         if self.terminal_gate is not None and self.terminal_gate not in POLICIES:
             raise ValueError("Unknown terminal gate")
         if self.continuation not in CONTINUATIONS:
@@ -280,6 +326,54 @@ class MoeadMixin:
         self._last_gain = 0.0
         self.guided: Any = None
         self.terminal_gate = TerminalGate(options.terminal_gate) if options.terminal_gate else None
+        self._b_diff_selector: BDiffSelector | None = (
+            BDiffSelector(BDiffConfig(shuffle_donor=options.b_diff_shuffle_donor))
+            if options.seed_mode == "b_diff"
+            else None
+        )
+        self._npgls_model: NPGLSModel | None = (
+            NPGLSModel(
+                mode=options.npgls_mode,
+                learned=options.npgls_weights,
+                use_gls=options.npgls_use_gls,
+                lp_dual_gain=options.npgls_lp_dual_gain,
+            )
+            if options.ls_engine == "npgls"
+            else None
+        )
+        self.lp_duals_provider: Callable[[], tuple[tuple[float, ...], ...] | None] | None = None
+        self._npgls_config = NPGLSConfig(
+            steps=options.npgls_steps,
+            focus_jobs=options.npgls_focus_jobs,
+            eval_budget=options.npgls_eval_budget,
+            skip_cached_genotypes=options.npgls_skip_cached,
+            focus_temperature=options.npgls_focus_temperature,
+            move_temperature=options.npgls_move_temperature,
+            stratified_eval=options.npgls_stratified_eval,
+            max_consec_plateau_steps=options.npgls_max_consec_plateau,
+        )
+        self._npgls_visited: OrderedDict[Genotype, None] = OrderedDict()
+        self._npgls_adapter: OnlineNPGLSAdapter | None = (
+            OnlineNPGLSAdapter(
+                lr=options.npgls_online_lr,
+                l2_decay=options.npgls_online_l2_decay,
+                log_clip=options.npgls_online_log_clip,
+                pair_balance_prob=options.npgls_online_pair_balance,
+            )
+            if (options.ls_engine == "npgls" and options.npgls_online_adapt)
+            else None
+        )
+        self._pending_ls_context: LSContext | None = None
+        self._active_gateway: EvaluationGateway | None = None
+        self._i05_gain = 0.0
+        self._npgls_timing: dict[str, float] = {
+            "b_diff_s": 0.0,
+            "model_s": 0.0,
+            "gen_s": 0.0,
+            "screen_s": 0.0,
+            "exact_s": 0.0,
+        }
+        self._npgls_accepted: dict[str, int] = {}
 
     def in_terminal(self) -> bool:
         """Whether the terminal (last-5%) sweep has started; its gains are not evolution's."""
@@ -310,6 +404,8 @@ class MoeadMixin:
             gateway.refine_class = 0
         if (
             self.moead.seed_mode in HV_MODES
+            or self.moead.seed_mode == "b_diff"
+            or self.moead.isolate_i05_bucket
             or self.moead.trace
             or self.moead.share_mode == "equimarginal"
         ):
@@ -456,11 +552,172 @@ class MoeadMixin:
         ]
         return allowed[self._rng.choices(range(len(allowed)), weights=weights)[0]]
 
+    def _trajectory(
+        self,
+        population: list[Candidate],
+        gateway: EvaluationGateway,
+        streams: RNGManager,
+        budget_elapsed: Callable[[], float],
+    ) -> None:
+        """Run either legacy S4-B2 trajectory or opt-in MOEAD-B-DIFF / N-PGLS trajectory."""
+        if self.moead.ls_engine == "legacy" and self.moead.seed_mode != "b_diff":
+            super()._trajectory(population, gateway, streams, budget_elapsed)  # type: ignore[misc]
+            return
+        if self.moead.ls_engine == "legacy":
+            self._active_gateway = gateway
+            try:
+                super()._trajectory(population, gateway, streams, budget_elapsed)  # type: ignore[misc]
+            finally:
+                self._active_gateway = None
+            return
+        self._run_npgls_episode(population, gateway, streams, budget_elapsed)
+
+    def _run_npgls_episode(
+        self,
+        population: list[Candidate],
+        gateway: EvaluationGateway,
+        streams: RNGManager,
+        budget_elapsed: Callable[[], float],
+    ) -> None:
+        """Execute one pure-atomic N-PGLS trajectory and reflow Archive entrants."""
+        base = cast(Any, self)
+        assert base.sampler is not None and self._npgls_model is not None
+        problem = gateway.problem
+        by_objective: dict[Point, Candidate] = {}
+        for member in gateway.archive.members:
+            by_objective.setdefault(member.evaluation.objectives, member)
+        front = nondominated(list(by_objective))
+        if not front:
+            return
+        if base.frame is None or base.steps_since_frame >= base.config.frame_steps:
+            base.frame = FrozenFrame.of(front)
+            base.frame_id += 1
+            base.steps_since_frame = 0
+        frame = base.frame
+        self._active_gateway = gateway
+        try:
+            if self.moead.seed_mode == "b_diff":
+                assert self._b_diff_selector is not None and self._rng is not None
+                t_sel = time.perf_counter()
+                ctx = self._b_diff_selector.select(
+                    problem,
+                    frame,
+                    front,
+                    by_objective,
+                    population,
+                    self._rng,
+                    failures=base.sampler.failures,
+                    discount=base.sampler.discount,
+                    end_bonus=base.config.end_bonus,
+                )
+                self._npgls_timing["b_diff_s"] += time.perf_counter() - t_sel
+                self._pending_ls_context = ctx
+                self._mcount("b_diff_seeds")
+                self._mcount("b_diff_regime:" + ctx.regime)
+                if self.moead.trace:
+                    self._trace_seed(frame, ctx.seed_point)
+            else:
+                index = self._pick_index(frame, front, population)
+                ctx = donor_free_context(problem, frame, front, index, by_objective[front[index]])
+                self._pending_ls_context = ctx
+        finally:
+            self._active_gateway = None
+
+        trajectory = base.trajectories
+        base.trajectories += 1
+        current = _with_diagnostics(problem, ctx.seed_candidate)
+        self._before_execute(current, frame, gateway)
+        lp_duals = (
+            self.lp_duals_provider()
+            if (self.lp_duals_provider is not None and self.moead.npgls_lp_dual_gain > 0.0)
+            else None
+        )
+        if lp_duals is not None:
+            self._mcount("npgls_lp_dual_calibrated")
+        res = run_npgls_trajectory(
+            problem,
+            current,
+            frame,
+            ctx,
+            self._npgls_model,
+            gateway,
+            streams.stream("lsv2:npgls"),
+            self._npgls_config,
+            deadline=lambda: bool(base._deadline(budget_elapsed())),
+            progress=self._budget_fraction(),
+            lp_window_duals=lp_duals,
+            visited=self._npgls_visited,
+            online_adapter=self._npgls_adapter,
+        )
+        replaced = base.reflow(population, gateway, list(res.entrants))
+        base.sampler.report(ctx.seed_point, res.hv_gain > 0.0 or bool(res.entrants))
+        if self._b_diff_selector is not None:
+            self._b_diff_selector.record_root_visit(
+                ctx.seed_point,
+                produced_entrants=bool(res.entrants),
+                exhausted=res.novelty_exhausted,
+            )
+        base.steps_since_frame += max(1, res.steps_executed)
+        base._finish_episode()
+
+        base._count("steps", res.steps_executed)
+        base._count("steps:NPGLS", res.steps_executed)
+        base._count("reflow_replaced", replaced)
+        self._mcount("npgls_trajectories")
+        self._mcount("npgls_exact_evals", res.exact_evals)
+        self._mcount("npgls_accepted", res.accepted_moves)
+        self._mcount("npgls_entrants", len(res.entrants))
+        self._mcount("npgls_gls_updates", res.gls_updates)
+        self._mcount("npgls_plateau_steps", res.plateau_steps)
+        self._mcount("npgls_plateau_escapes", res.plateau_escapes)
+        self._mcount("npgls_skipped_cached", res.skipped_cached)
+        for kind, cnt in res.accepted_by_kind.items():
+            self._npgls_accepted[kind] = self._npgls_accepted.get(kind, 0) + cnt
+        self._npgls_timing["model_s"] += res.model_s
+        self._npgls_timing["gen_s"] += res.gen_s
+        self._npgls_timing["screen_s"] += res.screen_s
+        self._npgls_timing["exact_s"] += res.exact_s
+
+        if base.config.polish_region != "off" and res.steps_executed and base.polish_after_episode:
+            base._polish(
+                res.final_candidate,
+                frame,
+                trajectory,
+                population,
+                gateway,
+                streams,
+                budget_elapsed,
+            )
+
     def _pick_index(self, frame: FrozenFrame, front: list[Point], population: list[Candidate]):
         self._target_weight = None
         self._last_wide = False
         mode = self.moead.seed_mode
-        if mode == "duplicate":
+        if mode == "b_diff":
+            assert self._b_diff_selector is not None and self._rng is not None
+            assert self._active_gateway is not None
+            base = cast(Any, self)
+            by_obj: dict[Point, Candidate] = {}
+            for member in self._active_gateway.archive.members:
+                by_obj.setdefault(member.evaluation.objectives, member)
+            t_sel = time.perf_counter()
+            ctx = self._b_diff_selector.select(
+                self._active_gateway.problem,
+                frame,
+                front,
+                by_obj,
+                population,
+                self._rng,
+                failures=base.sampler.failures if base.sampler is not None else None,
+                discount=base.sampler.discount if base.sampler is not None else 0.5,
+                end_bonus=base.config.end_bonus,
+            )
+            self._npgls_timing["b_diff_s"] += time.perf_counter() - t_sel
+            self._pending_ls_context = ctx
+            self._mcount("b_diff_seeds")
+            self._mcount("b_diff_regime:" + ctx.regime)
+            index = ctx.seed_index
+        elif mode == "duplicate":
             index = self._pick_duplicate(frame, front, population)
         elif mode == "random_point":
             assert self._rng is not None
@@ -548,12 +805,29 @@ class MoeadMixin:
         inserted = insertions > self._last_insertions
         self._last_insertions = insertions
         frame = self.frame  # type: ignore[attr-defined]
+        origin = candidate.origin
+        is_i05 = (
+            origin.startswith("I05")
+            or origin.startswith("i05")
+            or "RESIDUAL" in origin.upper()
+            or (
+                origin == "structural"
+                and self.guided is not None
+                and bool(getattr(self.guided, "last_used_group", False))
+            )
+        )
+        if is_i05 and self._b_diff_selector is not None and frame is not None:
+            self._b_diff_selector.record_i05_outcome(
+                frame.weight_for(candidate.evaluation.objectives)[0], inserted
+            )
         if not inserted or frame is None:
             return
         terminal = self.terminal_started is not None  # type: ignore[attr-defined]
-        origin = candidate.origin
         source: str | None
-        if origin == "structural":
+        if is_i05 and self.moead.isolate_i05_bucket:
+            source = "i05"
+            self._mcount("i05_insertions")
+        elif origin == "structural":
             source = "evo"
         elif origin.startswith("LSV2:") and "RIGHTSHIFT" not in origin:
             source = "ls"
@@ -565,16 +839,25 @@ class MoeadMixin:
         marginal = self.moead.share_mode == "equimarginal"
         gain = (
             self._insertion_gain(frame, candidate, gateway)
-            if self.moead.trace or hv_yield or marginal
+            if self.moead.trace or hv_yield or marginal or source == "i05"
             else 0.0
         )
         self._last_gain = gain
         if self.moead.trace:
-            label = "terminal" if terminal else (source or "other")
+            label = (
+                "terminal" if terminal else ("other" if source == "i05" else (source or "other"))
+            )
             self._trace_insertion(frame, candidate, label, gain)
         if marginal and not terminal and source is not None:
             self._share_accrue(self.timer())  # type: ignore[attr-defined]
-            self._mgain[source] += gain
+            if source == "i05":
+                self._i05_gain += gain
+            else:
+                self._mgain[source] += gain
+        elif source == "i05" and not terminal:
+            self._i05_gain += gain
+        if source == "i05":
+            return
         if self.moead.seed_mode in FIELD_MODES:
             if not terminal and source == "ls" and self._traj is not None:
                 self._traj["gain"] += gain
@@ -1060,6 +1343,38 @@ class MoeadMixin:
             out["terminal_gate"] = dict(
                 policy=self.moead.terminal_gate, counts=dict(self.terminal_gate.counts)
             )
+        if self.moead.ls_engine != "legacy" or self.moead.seed_mode == "b_diff":
+            options.update(
+                ls_engine=self.moead.ls_engine,
+                npgls_steps=self.moead.npgls_steps,
+                npgls_focus_jobs=self.moead.npgls_focus_jobs,
+                npgls_eval_budget=self.moead.npgls_eval_budget,
+                npgls_use_gls=self.moead.npgls_use_gls,
+                npgls_mode=self.moead.npgls_mode,
+                npgls_lp_dual_gain=self.moead.npgls_lp_dual_gain,
+                npgls_skip_cached=self.moead.npgls_skip_cached,
+                npgls_focus_temperature=self.moead.npgls_focus_temperature,
+                npgls_move_temperature=self.moead.npgls_move_temperature,
+                npgls_stratified_eval=self.moead.npgls_stratified_eval,
+                npgls_max_consec_plateau=self.moead.npgls_max_consec_plateau,
+                npgls_online_adapt=self.moead.npgls_online_adapt,
+                npgls_online_lr=self.moead.npgls_online_lr,
+                npgls_online_pair_balance=self.moead.npgls_online_pair_balance,
+                npgls_online_log_clip=self.moead.npgls_online_log_clip,
+                b_diff_shuffle_donor=self.moead.b_diff_shuffle_donor,
+                isolate_i05_bucket=self.moead.isolate_i05_bucket,
+            )
+            out["npgls"] = dict(
+                timing=dict(self._npgls_timing),
+                accepted_by_kind=dict(self._npgls_accepted),
+                i05_gain=self._i05_gain,
+                b_diff_counts=(
+                    dict(self._b_diff_selector.counts) if self._b_diff_selector is not None else {}
+                ),
+                online_adapter=(
+                    self._npgls_adapter.summary() if self._npgls_adapter is not None else None
+                ),
+            )
         return out
 
 
@@ -1077,6 +1392,7 @@ __all__ = [
     "CONTINUATIONS",
     "GAIN_TOLERANCE",
     "HV_MODES",
+    "LS_ENGINES",
     "REGION_MODES",
     "FIELD_MODES",
     "SEED_MODES",
