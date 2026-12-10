@@ -80,6 +80,10 @@ class EvaluationGateway:
             self.counts["refine"] += 1
         return schedule
 
+    def has_cached(self, genotype: Genotype) -> bool:
+        """Return True if ``genotype`` is already in the structural decode cache (read-only)."""
+        return bool(self.decode_cache_size) and self._key(genotype) in self._decoded
+
     def _cached(self, genotype: Genotype) -> tuple[Schedule, EvaluationResult] | None:
         """Return and refresh a structural cache entry, auditing it when requested."""
         if not self.decode_cache_size:

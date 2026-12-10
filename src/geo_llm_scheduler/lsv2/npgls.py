@@ -27,10 +27,12 @@ Performance design (semantics-preserving pure Python):
 
 from __future__ import annotations
 
+import math
 import time
 from bisect import bisect_right
+from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from random import Random
 
 from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance
@@ -68,6 +70,12 @@ class NPGLSConfig:
     soft_peak_threshold: float = 0.85
     gls_peak_threshold: float = 0.90
     aug_tch_rho: float = 0.05
+    skip_cached_genotypes: bool = True
+    focus_temperature: float = 0.0
+    move_temperature: float = 0.0
+    stratified_eval: bool = False
+    max_consec_plateau_steps: int | None = None
+    max_plateau_tch_regression: float = 0.04
 
     def __post_init__(self) -> None:
         if self.steps < 1 or self.focus_jobs < 1 or self.eval_budget < 1:
@@ -80,6 +88,12 @@ class NPGLSConfig:
             raise ValueError("soft_peak_threshold must lie in [0, 1)")
         if not 0.0 <= self.gls_peak_threshold <= 1.0:
             raise ValueError("gls_peak_threshold must lie in [0, 1]")
+        if self.focus_temperature < 0.0 or self.move_temperature < 0.0:
+            raise ValueError("focus_temperature and move_temperature must be non-negative")
+        if self.max_consec_plateau_steps is not None and self.max_consec_plateau_steps < 0:
+            raise ValueError("max_consec_plateau_steps must be non-negative or None")
+        if self.max_plateau_tch_regression < 0.0:
+            raise ValueError("max_plateau_tch_regression must be non-negative")
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +181,179 @@ class NPGLSTrajectoryResult:
     screen_s: float
     exact_s: float
     step_logs: tuple[NPGLSStepTelemetry, ...]
+    skipped_cached: int = 0
+    novelty_exhausted: bool = False
+
+
+class OnlineNPGLSAdapter:
+    """Sign-preserving multiplicative online potential learner & HV-rate OS/MS allocator.
+
+    Adapts in real time from exact ``EvaluationGateway`` outcomes (zero extra
+    evaluations) without ever injecting additive constant biases that corrupt
+    first-order physics:
+    1. Cone-conditioned discounted linear ``delta_hv / eval`` rate allocator over
+       ``OS`` (``M1_OS``) vs ``MS`` (``M2_INTRA / M3_DONOR / M3_REGION``) with an
+       anti-starvation 1:1 balance floor.
+    2. Multiplicative log-weight adaptation ``w_k(t) = w_k^(0) * exp(theta_k(t))``
+       over the 5 physical potential terms ``(w_peak, w_tou, w_kv, w_floor, w_donor)``,
+       updated via bounded advantage-weighted policy gradient on exact ``delta_hv``
+       (clamped to ``theta_k in [-0.6, +0.6]``, i.e. multipliers in ``[0.55, 1.82]``).
+    """
+
+    def __init__(
+        self,
+        *,
+        lr: float = 0.06,
+        l2_decay: float = 0.02,
+        log_clip: float = 0.60,
+        bandit_decay: float = 0.992,
+        pair_balance_prob: float = 0.85,
+    ) -> None:
+        if lr <= 0.0 or log_clip <= 0.0 or not 0.0 < bandit_decay <= 1.0:
+            raise ValueError("Invalid OnlineNPGLSAdapter hyperparameters")
+        if not 0.0 <= pair_balance_prob <= 1.0:
+            raise ValueError("pair_balance_prob must lie in [0, 1]")
+        self.lr = lr
+        self.l2_decay = l2_decay
+        self.log_clip = log_clip
+        self.bandit_decay = bandit_decay
+        self.pair_balance_prob = pair_balance_prob
+        # Log-multipliers for (w_peak, w_tou, w_kv, w_floor, w_donor): 0.0 == exact NOVEL_PHYS!
+        self.log_mult: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
+        # Cone 0: flow-oriented (lam_f >= 0.5), Cone 1: bill-oriented (lam_f < 0.5)
+        # Class 0: OS (M1_OS), Class 1: MS (M2_INTRA / M3_DONOR / M3_REGION)
+        self._hv_sum: list[list[float]] = [[0.0, 0.0], [0.0, 0.0]]
+        self._ev_cnt: list[list[float]] = [[1.0, 1.0], [1.0, 1.0]]
+        self._hv_ema: float = 0.0
+        self._adv_ema: float = 0.0
+        self.observations: int = 0
+        self.os_slots_allocated: int = 0
+        self.ms_slots_allocated: int = 0
+
+    def adapt_field(self, field: PotentialField) -> PotentialField:
+        """Apply bounded positive multipliers to ``field.weights`` (exact identity at t=0)."""
+        lm = self.log_mult
+        if not any(lm):
+            return field
+        w = field.weights
+        new_w = replace(
+            w,
+            w_peak=w.w_peak * math.exp(lm[0]),
+            w_tou=w.w_tou * math.exp(lm[1]),
+            w_kv=w.w_kv * math.exp(lm[2]),
+            w_floor=w.w_floor * math.exp(lm[3]),
+            w_donor=w.w_donor * math.exp(lm[4]),
+        )
+        return replace(field, weights=new_w)
+
+    def _hv_rate(self, cone: int, cls: int) -> float:
+        return self._hv_sum[cone][cls] / max(self._ev_cnt[cone][cls], 1e-9)
+
+    def allocate_slots(self, lam_flow: float, eval_budget: int, rng: Random) -> tuple[int, int]:
+        """Allocate ``eval_budget`` between ``OS`` and ``MS`` using linear HV/eval rates."""
+        if eval_budget <= 0:
+            return 0, 0
+        cone = 0 if lam_flow >= 0.5 else 1
+        r0 = self._hv_rate(cone, 0)
+        r1 = self._hv_rate(cone, 1)
+        tot = r0 + r1
+        p_os = ((r0 + 0.05 * tot) / (1.10 * tot)) if tot > 1e-12 else 0.5
+        if eval_budget == 1:
+            n_os = 1 if rng.random() < p_os else 0
+            n_ms = 1 - n_os
+        elif eval_budget == 2:
+            if rng.random() < self.pair_balance_prob:
+                n_os, n_ms = 1, 1
+            elif rng.random() < p_os:
+                n_os, n_ms = 2, 0
+            else:
+                n_os, n_ms = 0, 2
+        else:
+            n_os = 1
+            n_ms = 1
+            for _ in range(eval_budget - 2):
+                if rng.random() < p_os:
+                    n_os += 1
+                else:
+                    n_ms += 1
+        self.os_slots_allocated += n_os
+        self.ms_slots_allocated += n_ms
+        return n_os, n_ms
+
+    def observe(
+        self,
+        snap: _StepSnapshot,
+        move: AtomicMove,
+        *,
+        reward: float,
+        entered_archive: bool,
+        hv_delta: float = 0.0,
+    ) -> None:
+        """Update linear HV-rate allocator and multiplicative physical potential weights."""
+        cone = 0 if snap.context.weight[0] >= 0.5 else 1
+        cls = 0 if move.kind == "M1_OS" else 1
+        dec = self.bandit_decay
+        self._hv_sum[cone][cls] *= dec
+        self._ev_cnt[cone][cls] = 1.0 + (self._ev_cnt[cone][cls] - 1.0) * dec
+        self._ev_cnt[cone][cls] += 1.0
+
+        if hv_delta > 1e-12:
+            self._hv_sum[cone][cls] += hv_delta
+            if self._hv_ema <= 1e-12:
+                self._hv_ema = hv_delta
+            else:
+                self._hv_ema = 0.96 * self._hv_ema + 0.04 * hv_delta
+            score = min(1.0, hv_delta / (hv_delta + self._hv_ema))
+        elif entered_archive:
+            self._hv_sum[cone][cls] += 0.05 * self._hv_ema
+            score = 0.25
+        else:
+            score = 0.15 if reward > 0.0 else 0.0
+
+        # Zero-mean advantage relative to running EMA score baseline
+        self._adv_ema = 0.97 * self._adv_ema + 0.03 * score
+        adv = score - self._adv_ema
+
+        # Only adapt the 5 physical potential terms (soft_peak, tou, kv, floor, donor):
+        # indices (3, 4, 6, 7, 8) in extract_move_delta_features.
+        # A negative physical delta (-d_k > 0) means the move IMPROVED term k; if adv > 0,
+        # boost w_k; if adv < 0 (the proxy term led to a dead move), gently damp w_k!
+        raw_feats = extract_move_delta_features(snap, move)
+        term_deltas = (raw_feats[3], raw_feats[4], raw_feats[6], raw_feats[7], raw_feats[8])
+        lr = self.lr
+        keep = 1.0 - lr * self.l2_decay
+        clip = self.log_clip
+        lm = self.log_mult
+        for idx_k, d_val in enumerate(term_deltas):
+            if d_val == 0.0:
+                lm[idx_k] *= keep
+                continue
+            # Positive signal when move reduced term k (d_val < 0).
+            imp = (-d_val) / (1.0 + (d_val if d_val >= 0.0 else -d_val))
+            val = lm[idx_k] * keep + lr * adv * imp
+            if val > clip:
+                val = clip
+            elif val < -clip:
+                val = -clip
+            lm[idx_k] = val
+        self.observations += 1
+
+    def summary(self) -> dict[str, object]:
+        """Return compact JSON-serializable summary of learned online state."""
+        return {
+            "observations": self.observations,
+            "os_slots": self.os_slots_allocated,
+            "ms_slots": self.ms_slots_allocated,
+            "hv_ema": round(self._hv_ema, 6),
+            "os_hv_rate_flow": round(self._hv_rate(0, 0), 6),
+            "ms_hv_rate_flow": round(self._hv_rate(0, 1), 6),
+            "os_hv_rate_bill": round(self._hv_rate(1, 0), 6),
+            "ms_hv_rate_bill": round(self._hv_rate(1, 1), 6),
+            "mults": {
+                k: round(math.exp(v), 4)
+                for k, v in zip(("peak", "tou", "kv", "floor", "donor"), self.log_mult)
+            },
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -583,6 +770,7 @@ def select_focus_jobs(
     *,
     rng: Random | None = None,
     shuffle_scores: bool = False,
+    temperature: float = 0.0,
 ) -> tuple[int, ...]:
     """Rank jobs purely by local augmented-potential stress and return top ``k``."""
     pc = snap.pc
@@ -760,19 +948,33 @@ def select_focus_jobs(
     c_dn = w.w_donor / (max_dn or 1.0)
     c_gls = w.eta_gls / (max_gls or 1.0)
 
-    scores = [
-        (
-            c_pk * raw_pk[u]
-            + c_wt * raw_wt[u]
-            + c_kv * raw_kv[u]
-            + c_fl * raw_fl[u]
-            + c_dn * raw_dn[u]
-            + c_gls * raw_gls[u]
-            + 0.15 * (gammas_f[u] if u < n_gf else 0.5),
-            u,
-        )
+    raw_scores = [
+        c_pk * raw_pk[u]
+        + c_wt * raw_wt[u]
+        + c_kv * raw_kv[u]
+        + c_fl * raw_fl[u]
+        + c_dn * raw_dn[u]
+        + c_gls * raw_gls[u]
+        + 0.15 * (gammas_f[u] if u < n_gf else 0.5)
         for u in range(n_jobs)
     ]
+    if temperature > 0.0 and rng is not None:
+        lo_s = min(raw_scores)
+        span_s = max(raw_scores) - lo_s
+        inv_span = (1.0 / (span_s * temperature)) if span_s > 1e-12 else 0.0
+        g_keys = []
+        for u, s_val in enumerate(raw_scores):
+            u_rand = rng.random()
+            if u_rand < 1e-12:
+                u_rand = 1e-12
+            elif u_rand > 1.0 - 1e-12:
+                u_rand = 1.0 - 1e-12
+            gumbel = -math.log(-math.log(u_rand))
+            g_keys.append(((s_val - lo_s) * inv_span + gumbel, u))
+        g_keys.sort(key=lambda item: (-item[0], item[1]))
+        return tuple(u for _, u in g_keys[:k])
+
+    scores = [(s_val, u) for u, s_val in enumerate(raw_scores)]
     scores.sort(key=lambda item: (-item[0], item[1]))
     return tuple(u for _, u in scores[:k])
 
@@ -1675,6 +1877,37 @@ def update_gls_penalties(snap: _StepSnapshot) -> tuple[str, int, int] | None:
     return best_feat
 
 
+def _rank_screened_moves(
+    entries: list[tuple[float, int, AtomicMove]],
+    *,
+    temperature: float,
+    rng: Random,
+) -> list[tuple[float, int, AtomicMove]]:
+    """Order screened moves deterministically or by scale-invariant Gumbel-Softmax."""
+    if not entries:
+        return entries
+    if temperature <= 0.0 or len(entries) == 1:
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return entries
+    lo = min(item[0] for item in entries)
+    hi = max(item[0] for item in entries)
+    span = hi - lo
+    inv_span = (1.0 / span) if span > 1e-12 else 0.0
+    perturbed: list[tuple[float, int, float, AtomicMove]] = []
+    for est, idx, mv in entries:
+        u_rand = rng.random()
+        if u_rand < 1e-12:
+            u_rand = 1e-12
+        elif u_rand > 1.0 - 1e-12:
+            u_rand = 1.0 - 1e-12
+        gumbel = -math.log(-math.log(u_rand))
+        # Minimizing (norm_score - T * G) samples proportionally to exp(-norm_score / T).
+        key = (est - lo) * inv_span - temperature * gumbel
+        perturbed.append((key, idx, est, mv))
+    perturbed.sort(key=lambda item: (item[0], item[1]))
+    return [(est, idx, mv) for _, idx, est, mv in perturbed]
+
+
 def run_npgls_trajectory(
     problem: ProblemInstance,
     current: Candidate,
@@ -1688,12 +1921,17 @@ def run_npgls_trajectory(
     deadline: Callable[[], bool] | None = None,
     progress: float = 0.5,
     lp_window_duals: tuple[tuple[float, ...], ...] | None = None,
+    visited: OrderedDict[Genotype, None] | None = None,
+    visited_limit: int = 32768,
+    online_adapter: OnlineNPGLSAdapter | None = None,
 ) -> NPGLSTrajectoryResult:
     """Execute one pure-atomic N-PGLS trajectory with exact ground-truth verification."""
     cfg = config or NPGLSConfig()
     timer = time.perf_counter
     t0 = timer()
     field = model.score_root(problem, context, progress=progress, lp_window_duals=lp_window_duals)
+    if online_adapter is not None and model.mode != "shuf_ai":
+        field = online_adapter.adapt_field(field)
     model_s = timer() - t0
 
     ref = _build_trajectory_ref(problem, current, frame, context, field)
@@ -1716,10 +1954,32 @@ def run_npgls_trajectory(
     accepted_by_kind: dict[str, int] = {}
     stalls = 0
     plateau_steps = 0
+    consec_plateau = 0
     had_plateau_step = False
+    skipped_cached = 0
+    novelty_exhausted = False
     step_logs: list[NPGLSStepTelemetry] = []
     stopped_reason = "completed"
     shuf_ai = model.mode == "shuf_ai"
+    skip_cached = cfg.skip_cached_genotypes and not shuf_ai
+
+    def _is_already_seen(g: Genotype) -> bool:
+        if g in seen_genotypes:
+            return True
+        if skip_cached:
+            if gateway.has_cached(g):
+                return True
+            if visited is not None and g in visited:
+                return True
+        return False
+
+    def _remember_visited(g: Genotype) -> None:
+        seen_genotypes.add(g)
+        if visited is not None:
+            visited[g] = None
+            visited.move_to_end(g)
+            if len(visited) > visited_limit:
+                visited.popitem(last=False)
 
     # Cache snapshot across stall steps where `current` did not change (only GLS penalties rose).
     cached_snap: _StepSnapshot | None = None
@@ -1735,7 +1995,13 @@ def run_npgls_trajectory(
             cached_snap = snap
         else:
             snap = cached_snap
-        focus = select_focus_jobs(snap, cfg.focus_jobs, rng=rng, shuffle_scores=shuf_ai)
+        focus = select_focus_jobs(
+            snap,
+            cfg.focus_jobs,
+            rng=rng,
+            shuffle_scores=shuf_ai,
+            temperature=0.0 if shuf_ai else cfg.focus_temperature,
+        )
         candidates = generate_atomic_moves(snap, focus, rng, materialize=False)
         gen_s += timer() - tg0
 
@@ -1779,24 +2045,62 @@ def run_npgls_trajectory(
 
         ts0 = timer()
         scored = [(estimate_move_delta(snap, mv), idx, mv) for idx, mv in enumerate(candidates)]
-        if shuf_ai:
-            rng.shuffle(scored)
-        else:
-            scored.sort(key=lambda item: (item[0], item[1]))
-
-        # Materialize ONLY the top unseen genotypes needed for Level-2 exact verification.
         base_g = current.genotype
         chosen: list[tuple[float, AtomicMove, Genotype]] = []
-        for est_val, _, mv in scored:
-            g = materialize_move(base_g, mv)
-            if g in seen_genotypes:
-                continue
-            chosen.append((est_val, mv, g))
-            if len(chosen) >= cfg.eval_budget:
-                break
+        chosen_genotypes: set[Genotype] = set()
+
+        def _pick_from(
+            pool_entries: list[tuple[float, int, AtomicMove]], limit: int
+        ) -> None:
+            nonlocal skipped_cached
+            picked = 0
+            for est_val, _, mv in pool_entries:
+                if picked >= limit or len(chosen) >= cfg.eval_budget:
+                    break
+                g = materialize_move(base_g, mv)
+                if g in chosen_genotypes:
+                    continue
+                if _is_already_seen(g):
+                    skipped_cached += 1
+                    continue
+                chosen_genotypes.add(g)
+                chosen.append((est_val, mv, g))
+                picked += 1
+
+        if shuf_ai:
+            rng.shuffle(scored)
+            _pick_from(scored, cfg.eval_budget)
+        elif cfg.stratified_eval:
+            os_entries = [item for item in scored if item[2].kind == "M1_OS"]
+            ms_entries = [item for item in scored if item[2].kind != "M1_OS"]
+            os_ranked = _rank_screened_moves(os_entries, temperature=cfg.move_temperature, rng=rng)
+            ms_ranked = _rank_screened_moves(ms_entries, temperature=cfg.move_temperature, rng=rng)
+            if online_adapter is not None:
+                n_os, n_ms = online_adapter.allocate_slots(
+                    context.weight[0], cfg.eval_budget, rng
+                )
+            else:
+                n_os = cfg.eval_budget // 2
+                n_ms = cfg.eval_budget - n_os
+                if cfg.eval_budget >= 2 and n_os == 0:
+                    n_os = 1
+                    n_ms = cfg.eval_budget - 1
+            if n_os > 0:
+                _pick_from(os_ranked, n_os)
+            if n_ms > 0:
+                _pick_from(ms_ranked, n_ms)
+            # Backfill any unused slots if one class was exhausted of unseen moves.
+            if len(chosen) < cfg.eval_budget:
+                _pick_from(os_ranked, cfg.eval_budget - len(chosen))
+            if len(chosen) < cfg.eval_budget:
+                _pick_from(ms_ranked, cfg.eval_budget - len(chosen))
+        else:
+            ranked_all = _rank_screened_moves(scored, temperature=cfg.move_temperature, rng=rng)
+            _pick_from(ranked_all, cfg.eval_budget)
         screen_s += timer() - ts0
 
         if not chosen:
+            novelty_exhausted = True
             bumped = update_gls_penalties(snap)
             stalls += 1
             pot_after = cur_pot + (field.weights.eta_gls if bumped is not None else 0.0)
@@ -1828,12 +2132,21 @@ def run_npgls_trajectory(
         best_kind: str | None = None
         best_pot = cur_pot
         evals_this_step = 0
+        cur_bill = current.evaluation.bill
+        cur_flow = current.evaluation.flow
+        cur_tch = snap.base_tch
+        hv_running = (
+            frame.hv([m.evaluation.objectives for m in archive.members])
+            if (online_adapter is not None and not shuf_ai)
+            else 0.0
+        )
 
         for _, mv, g in chosen:
             if deadline is not None and deadline():
                 stopped_reason = "deadline"
                 break
-            seen_genotypes.add(g)
+            _remember_visited(g)
+            ins_before = archive.insertions
             te0 = timer()
             try:
                 child = gateway.evaluate(g, origin=f"LSV2:NPGLS_{mv.kind}")
@@ -1845,11 +2158,38 @@ def run_npgls_trajectory(
             exact_evals += 1
             evals_this_step += 1
             if not child.evaluation.feasible:
+                if online_adapter is not None and not shuf_ai:
+                    online_adapter.observe(snap, mv, reward=0.0, entered_archive=False, hv_delta=0.0)
                 continue
+
+            entered_archive = archive.insertions > ins_before
+            c_bill = child.evaluation.bill
+            c_flow = child.evaluation.flow
+            c_tch = _aug_tch(c_flow, c_bill, context.weight, ref, cfg.aug_tch_rho)
+            strict_obj_imp = (c_bill < cur_bill - 1e-9) or (c_flow < cur_flow - 1e-9)
+
+            if online_adapter is not None and not shuf_ai:
+                d_hv_eval = 0.0
+                if entered_archive:
+                    hv_now = frame.hv([m.evaluation.objectives for m in archive.members])
+                    d_hv_eval = max(0.0, hv_now - hv_running)
+                    hv_running = hv_now
+                rew = 1.0 if entered_archive else (0.45 if (c_tch < cur_tch - 1e-9 and strict_obj_imp) else 0.0)
+                online_adapter.observe(
+                    snap, mv, reward=rew, entered_archive=entered_archive, hv_delta=d_hv_eval
+                )
+
             child_pot = exact_augmented_potential(
                 problem, child, frame, context, field, penalties, cfg, ref=ref
             )
             if child_pot < best_pot - 1e-12:
+                is_plateau = not strict_obj_imp
+                if is_plateau and cfg.max_consec_plateau_steps is not None:
+                    if (
+                        consec_plateau >= cfg.max_consec_plateau_steps
+                        or (c_tch - cur_tch) > cfg.max_plateau_tch_regression
+                    ):
+                        continue
                 best_pot = child_pot
                 best_child = child
                 best_kind = mv.kind
@@ -1857,11 +2197,14 @@ def run_npgls_trajectory(
         step_entrants = sum(1 for m in archive.members if id(m) not in step_before_ids)
 
         if best_child is not None and best_kind is not None:
-            bill_delta = best_child.evaluation.bill - current.evaluation.bill
-            flow_delta = best_child.evaluation.flow - current.evaluation.flow
+            bill_delta = best_child.evaluation.bill - cur_bill
+            flow_delta = best_child.evaluation.flow - cur_flow
             if bill_delta >= -1e-9 and flow_delta >= -1e-9:
                 plateau_steps += 1
+                consec_plateau += 1
                 had_plateau_step = True
+            else:
+                consec_plateau = 0
             current = best_child
             cached_snap = None
             accepted_moves += 1
@@ -1942,6 +2285,8 @@ def run_npgls_trajectory(
         screen_s=screen_s,
         exact_s=exact_s,
         step_logs=tuple(step_logs),
+        skipped_cached=skipped_cached,
+        novelty_exhausted=novelty_exhausted and exact_evals == 0,
     )
 
 
@@ -1952,6 +2297,7 @@ __all__ = [
     "NPGLSConfig",
     "NPGLSStepTelemetry",
     "NPGLSTrajectoryResult",
+    "OnlineNPGLSAdapter",
     "WINDOW_SECONDS",
     "estimate_move_delta",
     "exact_augmented_potential",

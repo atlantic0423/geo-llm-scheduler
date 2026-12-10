@@ -66,6 +66,16 @@ WEIGHT_ARMS: frozenset[str] = frozenset(
         "NPGLS_B11_LEARNED_LP",
         "NPGLS_B11_LEARNED_DUAL_LP",
         "NPGLS_B11_SHUF_LP",
+        "NPGLS_B11_ONLINE_DUAL_LP",
+    }
+)
+
+LP_DUAL_ARMS: frozenset[str] = frozenset(
+    {
+        "NPGLS_B11_LEARNED_DUAL_LP",
+        "NPGLS_B11_NOVEL_DUAL_LP",
+        "NPGLS_B11_ONLINE_PHYS_LP",
+        "NPGLS_B11_ONLINE_DUAL_LP",
     }
 )
 
@@ -319,7 +329,7 @@ def _run_unit(spec: tuple[Any, ...]) -> dict[str, Any]:
         calibration_sha256=digest(calfile),
         weight_file=weight_file,
         weight_sha256=weight_sha,
-        lp_dual_gain=float(lp_dual_gain if arm == "NPGLS_B11_LEARNED_DUAL_LP" else 0.0),
+        lp_dual_gain=float(lp_dual_gain if arm in LP_DUAL_ARMS else 0.0),
         source=source,
     )
     if suite == "ood24":

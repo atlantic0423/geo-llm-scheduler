@@ -62,6 +62,8 @@ class BDiffConfig:
     cache_limit: int = 4096
     shuffle_donor: bool = False
     protect_endpoints: bool = True
+    visit_decay: float = 0.35
+    exhaust_penalty: float = 2.0
 
     def __post_init__(self) -> None:
         if self.neighborhood_size < 1 or self.pool_size < 2:
@@ -76,6 +78,8 @@ class BDiffConfig:
             raise ValueError("gap_floor must lie in [0, 1]")
         if self.cliff_boost < 0.0 or self.lock_boost < 0.0 or self.gap_bridge_bonus < 1.0:
             raise ValueError("Invalid boost parameters")
+        if self.visit_decay < 0.0 or self.exhaust_penalty < 0.0:
+            raise ValueError("visit_decay and exhaust_penalty must be non-negative")
 
 
 def assignment_signature(genotype: Genotype) -> AssignSig:
@@ -180,10 +184,28 @@ class BDiffSelector:
         self.config = config or BDiffConfig()
         self._tie_cache: OrderedDict[tuple[tuple[float, ...], ...], float] = OrderedDict()
         self._kv_cache: OrderedDict[tuple[int, tuple[int, ...], float], float] = OrderedDict()
+        self._root_visits: OrderedDict[Point, float] = OrderedDict()
         bins = self.config.i05_bins
         self._i05_hits = [0.0] * bins
         self._i05_calls = [0.0] * bins
         self.counts: dict[str, int] = {}
+
+    def record_root_visit(
+        self, point: Point, *, produced_entrants: bool, exhausted: bool = False
+    ) -> None:
+        """Update per-root saturation counter so repeatedly visited roots cool down."""
+        prev = self._root_visits.get(point, 0.0)
+        if exhausted:
+            inc = 1.0 + self.config.exhaust_penalty
+            self._inc("root_exhausted")
+        elif produced_entrants:
+            inc = 0.35
+        else:
+            inc = 1.0
+        self._root_visits[point] = prev + inc
+        self._root_visits.move_to_end(point)
+        if len(self._root_visits) > self.config.cache_limit:
+            self._root_visits.popitem(last=False)
 
     def _inc(self, name: str, delta: int = 1) -> None:
         self.counts[name] = self.counts.get(name, 0) + delta
@@ -427,7 +449,9 @@ class BDiffSelector:
             lock = (min_dms_obj_jump / (cfg.eps + min_dms)) * (1.0 + sat_i) * backoff
 
             fail_count = failures.get(pt, 0) if failures is not None else 0
-            decay = discount**fail_count
+            visits = self._root_visits.get(pt, 0.0)
+            visit_factor = 1.0 / (1.0 + cfg.visit_decay * visits) if visits > 0.0 else 1.0
+            decay = (discount**fail_count) * visit_factor
             cliff_scores.append(best_cliff)
             lock_scores.append(lock)
             gap_vals.append(gaps[idx])

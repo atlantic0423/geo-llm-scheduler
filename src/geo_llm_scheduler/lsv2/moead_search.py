@@ -92,12 +92,13 @@ from __future__ import annotations
 
 import math
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from random import Random
 from typing import Any, cast
 
-from geo_llm_scheduler.domain.models import Candidate, ProblemInstance
+from geo_llm_scheduler.domain.models import Candidate, Genotype, ProblemInstance
 from geo_llm_scheduler.engine.evaluation import EvaluationGateway
 from geo_llm_scheduler.lsv2.b_diff_selector import (
     BDiffConfig,
@@ -107,7 +108,11 @@ from geo_llm_scheduler.lsv2.b_diff_selector import (
 )
 from geo_llm_scheduler.lsv2.decoder_refine import DecoderRefiner, weight_class
 from geo_llm_scheduler.lsv2.frontier import FrozenFrame, gap_scores, nondominated
-from geo_llm_scheduler.lsv2.npgls import NPGLSConfig, run_npgls_trajectory
+from geo_llm_scheduler.lsv2.npgls import (
+    NPGLSConfig,
+    OnlineNPGLSAdapter,
+    run_npgls_trajectory,
+)
 from geo_llm_scheduler.lsv2.npgls_model import MODEL_MODES, LearnedWeights, NPGLSModel
 from geo_llm_scheduler.lsv2.search import Point, _with_diagnostics
 from geo_llm_scheduler.lsv2.terminal_gates import POLICIES, TerminalGate
@@ -191,6 +196,12 @@ class MoeadOptions:
     npgls_mode: str = "phys_only"
     npgls_weights: LearnedWeights | None = None
     npgls_lp_dual_gain: float = 0.0
+    npgls_skip_cached: bool = True
+    npgls_focus_temperature: float = 0.0
+    npgls_move_temperature: float = 0.0
+    npgls_stratified_eval: bool = False
+    npgls_max_consec_plateau: int | None = None
+    npgls_online_adapt: bool = False
     b_diff_shuffle_donor: bool = False
     isolate_i05_bucket: bool = False
 
@@ -331,6 +342,17 @@ class MoeadMixin:
             steps=options.npgls_steps,
             focus_jobs=options.npgls_focus_jobs,
             eval_budget=options.npgls_eval_budget,
+            skip_cached_genotypes=options.npgls_skip_cached,
+            focus_temperature=options.npgls_focus_temperature,
+            move_temperature=options.npgls_move_temperature,
+            stratified_eval=options.npgls_stratified_eval,
+            max_consec_plateau_steps=options.npgls_max_consec_plateau,
+        )
+        self._npgls_visited: OrderedDict[Genotype, None] = OrderedDict()
+        self._npgls_adapter: OnlineNPGLSAdapter | None = (
+            OnlineNPGLSAdapter()
+            if (options.ls_engine == "npgls" and options.npgls_online_adapt)
+            else None
         )
         self._pending_ls_context: LSContext | None = None
         self._active_gateway: EvaluationGateway | None = None
@@ -615,9 +637,17 @@ class MoeadMixin:
             deadline=lambda: bool(base._deadline(budget_elapsed())),
             progress=self._budget_fraction(),
             lp_window_duals=lp_duals,
+            visited=self._npgls_visited,
+            online_adapter=self._npgls_adapter,
         )
         replaced = base.reflow(population, gateway, list(res.entrants))
         base.sampler.report(ctx.seed_point, res.hv_gain > 0.0 or bool(res.entrants))
+        if self._b_diff_selector is not None:
+            self._b_diff_selector.record_root_visit(
+                ctx.seed_point,
+                produced_entrants=bool(res.entrants),
+                exhausted=res.novelty_exhausted,
+            )
         base.steps_since_frame += max(1, res.steps_executed)
         base._finish_episode()
 
@@ -631,6 +661,7 @@ class MoeadMixin:
         self._mcount("npgls_gls_updates", res.gls_updates)
         self._mcount("npgls_plateau_steps", res.plateau_steps)
         self._mcount("npgls_plateau_escapes", res.plateau_escapes)
+        self._mcount("npgls_skipped_cached", res.skipped_cached)
         for kind, cnt in res.accepted_by_kind.items():
             self._npgls_accepted[kind] = self._npgls_accepted.get(kind, 0) + cnt
         self._npgls_timing["model_s"] += res.model_s
@@ -1310,6 +1341,12 @@ class MoeadMixin:
                 npgls_use_gls=self.moead.npgls_use_gls,
                 npgls_mode=self.moead.npgls_mode,
                 npgls_lp_dual_gain=self.moead.npgls_lp_dual_gain,
+                npgls_skip_cached=self.moead.npgls_skip_cached,
+                npgls_focus_temperature=self.moead.npgls_focus_temperature,
+                npgls_move_temperature=self.moead.npgls_move_temperature,
+                npgls_stratified_eval=self.moead.npgls_stratified_eval,
+                npgls_max_consec_plateau=self.moead.npgls_max_consec_plateau,
+                npgls_online_adapt=self.moead.npgls_online_adapt,
                 b_diff_shuffle_donor=self.moead.b_diff_shuffle_donor,
                 isolate_i05_bucket=self.moead.isolate_i05_bucket,
             )
@@ -1319,6 +1356,9 @@ class MoeadMixin:
                 i05_gain=self._i05_gain,
                 b_diff_counts=(
                     dict(self._b_diff_selector.counts) if self._b_diff_selector is not None else {}
+                ),
+                online_adapter=(
+                    self._npgls_adapter.summary() if self._npgls_adapter is not None else None
                 ),
             )
         return out

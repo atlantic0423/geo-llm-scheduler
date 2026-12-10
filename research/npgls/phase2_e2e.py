@@ -56,6 +56,18 @@ PHASE2_ARMS: tuple[str, ...] = (
     "NPGLS_B11_LEARNED_LP",
     "NPGLS_B11_LEARNED_DUAL_LP",
     "NPGLS_B11_SHUF_LP",
+    "NPGLS_B11_NOVEL_PHYS_LP",
+    "NPGLS_B11_NOVEL_DUAL_LP",
+    "NPGLS_B11_ONLINE_PHYS_LP",
+    "NPGLS_B11_ONLINE_DUAL_LP",
+)
+
+PHASE2B_ARMS: tuple[str, ...] = (
+    DEFAULT_V2_ARM,
+    "NPGLS_B11_SHUF_LP",
+    "NPGLS_B11_NOVEL_PHYS_LP",
+    "NPGLS_B11_NOVEL_DUAL_LP",
+    "NPGLS_B11_ONLINE_PHYS_LP",
 )
 
 
@@ -245,6 +257,84 @@ def _arm_moead_overrides(
             npgls_mode="shuf_ai",
             npgls_weights=weights,
             npgls_lp_dual_gain=0.0,
+            isolate_i05_bucket=True,
+        )
+    if arm == "NPGLS_B11_NOVEL_PHYS_LP":
+        return dict(
+            seed_mode="b_diff",
+            ls_engine="npgls",
+            npgls_steps=npgls_steps,
+            npgls_focus_jobs=npgls_focus_jobs,
+            npgls_eval_budget=npgls_eval_budget,
+            npgls_use_gls=True,
+            npgls_mode="phys_only",
+            npgls_weights=None,
+            npgls_lp_dual_gain=0.0,
+            npgls_skip_cached=True,
+            npgls_focus_temperature=0.35,
+            npgls_move_temperature=0.20,
+            npgls_stratified_eval=True,
+            npgls_max_consec_plateau=1,
+            npgls_online_adapt=False,
+            isolate_i05_bucket=True,
+        )
+    if arm == "NPGLS_B11_NOVEL_DUAL_LP":
+        return dict(
+            seed_mode="b_diff",
+            ls_engine="npgls",
+            npgls_steps=npgls_steps,
+            npgls_focus_jobs=npgls_focus_jobs,
+            npgls_eval_budget=npgls_eval_budget,
+            npgls_use_gls=True,
+            npgls_mode="phys_only",
+            npgls_weights=None,
+            npgls_lp_dual_gain=0.25,
+            npgls_skip_cached=True,
+            npgls_focus_temperature=0.35,
+            npgls_move_temperature=0.20,
+            npgls_stratified_eval=True,
+            npgls_max_consec_plateau=1,
+            npgls_online_adapt=False,
+            isolate_i05_bucket=True,
+        )
+    if arm == "NPGLS_B11_ONLINE_PHYS_LP":
+        return dict(
+            seed_mode="b_diff",
+            ls_engine="npgls",
+            npgls_steps=npgls_steps,
+            npgls_focus_jobs=npgls_focus_jobs,
+            npgls_eval_budget=npgls_eval_budget,
+            npgls_use_gls=True,
+            npgls_mode="phys_only",
+            npgls_weights=None,
+            npgls_lp_dual_gain=0.25,
+            npgls_skip_cached=True,
+            npgls_focus_temperature=0.35,
+            npgls_move_temperature=0.20,
+            npgls_stratified_eval=True,
+            npgls_max_consec_plateau=1,
+            npgls_online_adapt=True,
+            isolate_i05_bucket=True,
+        )
+    if arm == "NPGLS_B11_ONLINE_DUAL_LP":
+        if weights is None:
+            raise ValueError(f"{arm} requires frozen Phase 1 LearnedWeights prior")
+        return dict(
+            seed_mode="b_diff",
+            ls_engine="npgls",
+            npgls_steps=npgls_steps,
+            npgls_focus_jobs=npgls_focus_jobs,
+            npgls_eval_budget=npgls_eval_budget,
+            npgls_use_gls=True,
+            npgls_mode="learned",
+            npgls_weights=weights,
+            npgls_lp_dual_gain=0.20,
+            npgls_skip_cached=True,
+            npgls_focus_temperature=0.35,
+            npgls_move_temperature=0.20,
+            npgls_stratified_eval=True,
+            npgls_max_consec_plateau=1,
+            npgls_online_adapt=True,
             isolate_i05_bucket=True,
         )
     raise ValueError(f"Unknown Phase 2 arm: {arm}")

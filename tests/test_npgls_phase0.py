@@ -1010,6 +1010,161 @@ def test_phase2_campaign_routing_lpt_and_guards(tmp_path: Path):
     assert min(loads) == 18000.0 and max(loads) == 18600.0
 
 
+def test_phase2b_cross_trajectory_dedup_and_root_cooldown():
+    """Cross-trajectory dedup must eliminate duplicate cache hits; exhausted roots must cool down."""
+    from collections import OrderedDict
+
+    problem = _heavy_kv_region_problem()
+    g0 = Genotype((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 2, 3, 0, 1, 2, 3))
+    archive = Archive()
+    gateway = EvaluationGateway(problem, archive, decode_cache_size=64)
+    assert gateway.has_cached(g0) is False
+    c0 = gateway.evaluate(g0, origin="seed")
+    assert gateway.has_cached(g0) is True
+
+    front = [c0.evaluation.objectives]
+    frame = FrozenFrame.of(front)
+    ctx = donor_free_context(problem, frame, front, 0, c0)
+    model = NPGLSModel.default_physical(use_gls=True)
+    cfg = NPGLSConfig(
+        steps=2,
+        focus_jobs=2,
+        eval_budget=2,
+        skip_cached_genotypes=True,
+        focus_temperature=0.35,
+        move_temperature=0.20,
+        stratified_eval=True,
+        max_consec_plateau_steps=1,
+    )
+    visited: OrderedDict[Genotype, None] = OrderedDict()
+    rng = Random(123)
+    total_skipped = 0
+    for _ in range(4):
+        res = run_npgls_trajectory(
+            problem, c0, frame, ctx, model, gateway, rng, cfg, visited=visited
+        )
+        total_skipped += res.skipped_cached
+    assert gateway.counts.get("ssgs_cache_hits", 0) == 0
+    assert total_skipped > 0
+    assert len(visited) > 0
+
+    # Root cooldown must sharply suppress an exhausted root relative to a fresh peer
+    c1 = _eval_candidate(problem, Genotype((3, 3, 4, 4, 3, 3, 4, 4), (0, 0, 1, 1, 2, 2, 3, 3)))
+    by_obj = {(100.0, 20.0): c0, (200.0, 10.0): c1}
+    front2 = [(100.0, 20.0), (200.0, 10.0)]
+    frame2 = FrozenFrame.of(front2)
+    sel = BDiffSelector(BDiffConfig(visit_decay=1.0, exhaust_penalty=4.0))
+    for _ in range(5):
+        sel.record_root_visit((100.0, 20.0), produced_entrants=False, exhausted=True)
+    picks = [sel.select(problem, frame2, front2, by_obj, [], Random(k)).seed_index for k in range(50)]
+    assert picks.count(1) > picks.count(0)
+
+
+def test_phase2b_online_adapter_stratified_and_plateau_guard():
+    """Verify OnlineNPGLSAdapter gradient sign, OS/MS bandit shift, plateau escape, and Phase 2B arm."""
+    from geo_llm_scheduler.lsv2.npgls import OnlineNPGLSAdapter
+    from research.npgls.phase2_e2e import run_phase2_arm, verify_front_exact
+
+    # 1. Online adapter bandit must adapt toward higher-yielding class (OS vs MS)
+    adapter = OnlineNPGLSAdapter()
+    problem = _heavy_kv_region_problem()
+    g0 = Genotype((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 2, 3, 0, 1, 2, 3))
+    c0 = _eval_candidate(problem, g0)
+    front = [c0.evaluation.objectives]
+    frame = FrozenFrame.of(front)
+    ctx = donor_free_context(problem, frame, front, 0, c0)
+    field = NPGLSModel.default_physical().score_root(problem, ctx)
+    cfg = NPGLSConfig(focus_jobs=4, os_shift_radius=2)
+    ref = _build_trajectory_ref(problem, c0, frame, ctx, field)
+    snap = _build_step_snapshot(problem, c0, ctx, field, GLSPenalties(), ref, cfg)
+    moves = generate_atomic_moves(snap, (0, 1), Random(7), materialize=False)
+    m1 = next(m for m in moves if m.kind == "M1_OS")
+    m2 = next(m for m in moves if m.kind == "M2_INTRA")
+
+    for _ in range(30):
+        adapter.observe(snap, m1, reward=1.0, entered_archive=True, hv_delta=0.05)
+        adapter.observe(snap, m2, reward=0.0, entered_archive=False, hv_delta=0.0)
+    # All multiplicative log-weights remain strictly bounded and preserve positive physical signs
+    assert all(abs(v) <= adapter.log_clip + 1e-12 for v in adapter.log_mult)
+    adapted_field = adapter.adapt_field(field)
+    assert adapted_field.weights.w_peak >= 0.0 and adapted_field.weights.w_kv >= 0.0
+
+    rng_b = Random(17)
+    os_tot = 0
+    ms_tot = 0
+    for _ in range(100):
+        n_os, n_ms = adapter.allocate_slots(ctx.weight[0], 2, rng_b)
+        assert n_os + n_ms == 2
+        os_tot += n_os
+        ms_tot += n_ms
+    # Bounded anti-starvation: winning class gets >50%, losing class never starves (>=75/200)
+    assert os_tot > ms_tot and ms_tot >= 75
+
+    # Verify linear HV/eval rate beats high-frequency micro-entries (count hacking protection)
+    ad_hv = OnlineNPGLSAdapter()
+    for _ in range(40):
+        ad_hv.observe(snap, m1, reward=1.0, entered_archive=True, hv_delta=0.0001)
+        ad_hv.observe(snap, m2, reward=1.0, entered_archive=True, hv_delta=0.05)
+    assert ad_hv._hv_rate(0, 1) > ad_hv._hv_rate(0, 0) * 100.0
+
+    # 2. Tightened plateau guard (max_consec_plateau_steps=1) must STILL escape 2-window tie-peak
+    p_tie = _tie_peak_plateau_problem()
+    g_root = Genotype((0, 0, 0, 0), (0, 0, 1, 1))
+    arch = Archive()
+    gw = EvaluationGateway(p_tie, arch)
+    root = gw.evaluate(g_root, origin="seed")
+    f_tie = [root.evaluation.objectives]
+    fr_tie = FrozenFrame.of(f_tie)
+    ctx_tie = replace(donor_free_context(p_tie, fr_tie, f_tie, 0, root), weight=(0.1, 0.9))
+    cfg_tie = NPGLSConfig(
+        steps=4,
+        focus_jobs=2,
+        cross_region_jobs=2,
+        eval_budget=2,
+        stratified_eval=True,
+        max_consec_plateau_steps=1,
+    )
+    res_tie = run_npgls_trajectory(
+        p_tie, root, fr_tie, ctx_tie, NPGLSModel.default_physical(use_gls=True), gw, Random(11), cfg_tie
+    )
+    assert res_tie.plateau_escapes == 1 and res_tie.bill_gain > 900.0
+
+    # 3. End-to-end NPGLS_B11_ONLINE_DUAL_LP wiring + exact verification
+    cal = {"rho": 0.001, "h": 0.01, "w_cutoff": 1.5}
+    lw = LearnedWeights.zeros(hidden=8)
+    tariffs = (Tariff(0.0, 1800.0, 0.4), Tariff(1800.0, 86400.0, 1.2))
+    prob_e2e = ProblemInstance(
+        jobs=tuple(
+            Job(f"j{u}", 0.0, Profile(30.0 + u, 0.3, 3.0), Profile(50.0 + u, 0.3, 3.0), 40.0)
+            for u in range(16)
+        ),
+        regions=(Region("r0", tariffs, demand_rate=20.0), Region("r1", tariffs, demand_rate=15.0)),
+        instances=(
+            ServingInstance("r0_m0", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
+            ServingInstance("r0_m1", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
+            ServingInstance("r1_m0", 1, 16.0, idle_kw=1.0, active_kw=9.0, phases=(0, 1)),
+            ServingInstance("r1_m1", 1, 16.0, idle_kw=1.0, active_kw=9.0, phases=(0, 1)),
+        ),
+        power_model=PowerModel(beta=0.35, kappa_prefill=0.8, kappa_decode=0.5),
+    )
+    ledger, _raw, _p1, _lp, _tail, front_out = run_phase2_arm(
+        prob_e2e,
+        "NPGLS_B11_ONLINE_DUAL_LP",
+        seed=29102,
+        budget=4.0,
+        calibration=cal,
+        weights=lw,
+        weights_sha256="0" * 64,
+        lp_dual_gain=0.35,
+    )
+    assert ledger["commits_after_deadline"] == 0
+    assert len(ledger["slots"]) == 8
+    assert ledger["npgls"]["online_adapter"]["observations"] > 0
+    checked, mismatches = verify_front_exact(prob_e2e, front_out)
+    assert checked == len(front_out) >= 1 and mismatches == 0
+
+
+
 
 
 
