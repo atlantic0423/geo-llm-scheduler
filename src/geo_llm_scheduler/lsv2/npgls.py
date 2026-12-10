@@ -42,7 +42,7 @@ from geo_llm_scheduler.engine.evaluation import (
     EvaluationGateway,
 )
 from geo_llm_scheduler.lsv2.b_diff_selector import LSContext
-from geo_llm_scheduler.lsv2.frontier import FrozenFrame
+from geo_llm_scheduler.lsv2.frontier import FrozenFrame, IncrementalFrontHV
 from geo_llm_scheduler.lsv2.npgls_model import (
     NPGLSModel,
     PotentialField,
@@ -208,6 +208,8 @@ class OnlineNPGLSAdapter:
         log_clip: float = 0.60,
         bandit_decay: float = 0.992,
         pair_balance_prob: float = 0.85,
+        cone_conditioned_weights: bool = True,
+        scale_normalize: bool = True,
     ) -> None:
         if lr <= 0.0 or log_clip <= 0.0 or not 0.0 < bandit_decay <= 1.0:
             raise ValueError("Invalid OnlineNPGLSAdapter hyperparameters")
@@ -218,9 +220,13 @@ class OnlineNPGLSAdapter:
         self.log_clip = log_clip
         self.bandit_decay = bandit_decay
         self.pair_balance_prob = pair_balance_prob
-        # Log-multipliers for (w_peak, w_tou, w_kv, w_floor, w_donor): 0.0 == exact NOVEL_PHYS!
-        self.log_mult: list[float] = [0.0, 0.0, 0.0, 0.0, 0.0]
-        # Cone 0: flow-oriented (lam_f >= 0.5), Cone 1: bill-oriented (lam_f < 0.5)
+        self.cone_conditioned_weights = cone_conditioned_weights
+        self.scale_normalize = scale_normalize
+        # Cone-conditioned log-multipliers for (w_peak, w_tou, w_kv, w_floor, w_donor):
+        # Cone 0: flow-oriented (lam_f >= 0.5), Cone 1: bill-oriented (lam_f < 0.5).
+        # At t=0 all zeros == exact NOVEL_PHYS identity.
+        self.log_mult_cones: list[list[float]] = [[0.0] * 5, [0.0] * 5]
+        self._scale_ema: list[float] = [0.0] * 5
         # Class 0: OS (M1_OS), Class 1: MS (M2_INTRA / M3_DONOR / M3_REGION)
         self._hv_sum: list[list[float]] = [[0.0, 0.0], [0.0, 0.0]]
         self._ev_cnt: list[list[float]] = [[1.0, 1.0], [1.0, 1.0]]
@@ -230,9 +236,16 @@ class OnlineNPGLSAdapter:
         self.os_slots_allocated: int = 0
         self.ms_slots_allocated: int = 0
 
-    def adapt_field(self, field: PotentialField) -> PotentialField:
+    @property
+    def log_mult(self) -> tuple[float, ...]:
+        """Mean log-multipliers across cones for backward-compatible inspection."""
+        c0, c1 = self.log_mult_cones
+        return tuple(0.5 * (c0[k] + c1[k]) for k in range(5))
+
+    def adapt_field(self, field: PotentialField, lam_flow: float = 0.5) -> PotentialField:
         """Apply bounded positive multipliers to ``field.weights`` (exact identity at t=0)."""
-        lm = self.log_mult
+        cone = (0 if lam_flow >= 0.5 else 1) if self.cone_conditioned_weights else 0
+        lm = self.log_mult_cones[cone]
         if not any(lm):
             return field
         w = field.weights
@@ -323,13 +336,23 @@ class OnlineNPGLSAdapter:
         lr = self.lr
         keep = 1.0 - lr * self.l2_decay
         clip = self.log_clip
-        lm = self.log_mult
+        w_cone = cone if self.cone_conditioned_weights else 0
+        lm = self.log_mult_cones[w_cone]
+        scale_ema = self._scale_ema
+        use_sn = self.scale_normalize
         for idx_k, d_val in enumerate(term_deltas):
             if d_val == 0.0:
-                lm[idx_k] *= keep
+                if not use_sn:
+                    lm[idx_k] *= keep
                 continue
-            # Positive signal when move reduced term k (d_val < 0).
-            imp = (-d_val) / (1.0 + (d_val if d_val >= 0.0 else -d_val))
+            ad = d_val if d_val >= 0.0 else -d_val
+            if use_sn:
+                prev_s = scale_ema[idx_k]
+                cur_s = ad if prev_s <= 1e-12 else (0.98 * prev_s + 0.02 * ad)
+                scale_ema[idx_k] = cur_s
+                imp = (-d_val) / (ad + cur_s)
+            else:
+                imp = (-d_val) / (1.0 + ad)
             val = lm[idx_k] * keep + lr * adv * imp
             if val > clip:
                 val = clip
@@ -340,6 +363,7 @@ class OnlineNPGLSAdapter:
 
     def summary(self) -> dict[str, object]:
         """Return compact JSON-serializable summary of learned online state."""
+        names = ("peak", "tou", "kv", "floor", "donor")
         return {
             "observations": self.observations,
             "os_slots": self.os_slots_allocated,
@@ -349,9 +373,12 @@ class OnlineNPGLSAdapter:
             "ms_hv_rate_flow": round(self._hv_rate(0, 1), 6),
             "os_hv_rate_bill": round(self._hv_rate(1, 0), 6),
             "ms_hv_rate_bill": round(self._hv_rate(1, 1), 6),
-            "mults": {
-                k: round(math.exp(v), 4)
-                for k, v in zip(("peak", "tou", "kv", "floor", "donor"), self.log_mult)
+            "mults": {k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult)},
+            "mults_flow": {
+                k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult_cones[0])
+            },
+            "mults_bill": {
+                k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult_cones[1])
             },
         }
 
@@ -1931,7 +1958,7 @@ def run_npgls_trajectory(
     t0 = timer()
     field = model.score_root(problem, context, progress=progress, lp_window_duals=lp_window_duals)
     if online_adapter is not None and model.mode != "shuf_ai":
-        field = online_adapter.adapt_field(field)
+        field = online_adapter.adapt_field(field, context.weight[0])
     model_s = timer() - t0
 
     ref = _build_trajectory_ref(problem, current, frame, context, field)
@@ -1942,7 +1969,10 @@ def run_npgls_trajectory(
     # the memory address of an evicted member onto a new entrant before entrants are built.
     before_members = list(archive.members)
     before_ids = {id(m) for m in before_members}
-    hv_before = frame.hv([m.evaluation.objectives for m in archive.members])
+    front_hv = IncrementalFrontHV.from_points(
+        frame, (m.evaluation.objectives for m in archive.members)
+    )
+    hv_before = front_hv.area
     root_bill = current.evaluation.bill
     root_flow = current.evaluation.flow
 
@@ -2135,11 +2165,6 @@ def run_npgls_trajectory(
         cur_bill = current.evaluation.bill
         cur_flow = current.evaluation.flow
         cur_tch = snap.base_tch
-        hv_running = (
-            frame.hv([m.evaluation.objectives for m in archive.members])
-            if (online_adapter is not None and not shuf_ai)
-            else 0.0
-        )
 
         for _, mv, g in chosen:
             if deadline is not None and deadline():
@@ -2163,18 +2188,18 @@ def run_npgls_trajectory(
                 continue
 
             entered_archive = archive.insertions > ins_before
+            d_hv_eval = front_hv.insert(child.evaluation.objectives) if entered_archive else 0.0
             c_bill = child.evaluation.bill
             c_flow = child.evaluation.flow
             c_tch = _aug_tch(c_flow, c_bill, context.weight, ref, cfg.aug_tch_rho)
             strict_obj_imp = (c_bill < cur_bill - 1e-9) or (c_flow < cur_flow - 1e-9)
 
             if online_adapter is not None and not shuf_ai:
-                d_hv_eval = 0.0
-                if entered_archive:
-                    hv_now = frame.hv([m.evaluation.objectives for m in archive.members])
-                    d_hv_eval = max(0.0, hv_now - hv_running)
-                    hv_running = hv_now
-                rew = 1.0 if entered_archive else (0.45 if (c_tch < cur_tch - 1e-9 and strict_obj_imp) else 0.0)
+                rew = (
+                    1.0
+                    if entered_archive
+                    else (0.45 if (c_tch < cur_tch - 1e-9 and strict_obj_imp) else 0.0)
+                )
                 online_adapter.observe(
                     snap, mv, reward=rew, entered_archive=entered_archive, hv_delta=d_hv_eval
                 )
@@ -2257,7 +2282,7 @@ def run_npgls_trajectory(
 
     entrants = tuple(m for m in archive.members if id(m) not in before_ids)
     del before_members
-    hv_after = frame.hv([m.evaluation.objectives for m in archive.members])
+    hv_after = front_hv.area
     hv_gain = max(0.0, hv_after - hv_before)
     bill_gain = root_bill - current.evaluation.bill
     flow_gain = root_flow - current.evaluation.flow

@@ -202,6 +202,10 @@ class MoeadOptions:
     npgls_stratified_eval: bool = False
     npgls_max_consec_plateau: int | None = None
     npgls_online_adapt: bool = False
+    npgls_online_lr: float = 0.06
+    npgls_online_l2_decay: float = 0.02
+    npgls_online_log_clip: float = 0.60
+    npgls_online_pair_balance: float = 0.85
     b_diff_shuffle_donor: bool = False
     isolate_i05_bucket: bool = False
 
@@ -350,7 +354,12 @@ class MoeadMixin:
         )
         self._npgls_visited: OrderedDict[Genotype, None] = OrderedDict()
         self._npgls_adapter: OnlineNPGLSAdapter | None = (
-            OnlineNPGLSAdapter()
+            OnlineNPGLSAdapter(
+                lr=options.npgls_online_lr,
+                l2_decay=options.npgls_online_l2_decay,
+                log_clip=options.npgls_online_log_clip,
+                pair_balance_prob=options.npgls_online_pair_balance,
+            )
             if (options.ls_engine == "npgls" and options.npgls_online_adapt)
             else None
         )
@@ -1347,6 +1356,9 @@ class MoeadMixin:
                 npgls_stratified_eval=self.moead.npgls_stratified_eval,
                 npgls_max_consec_plateau=self.moead.npgls_max_consec_plateau,
                 npgls_online_adapt=self.moead.npgls_online_adapt,
+                npgls_online_lr=self.moead.npgls_online_lr,
+                npgls_online_pair_balance=self.moead.npgls_online_pair_balance,
+                npgls_online_log_clip=self.moead.npgls_online_log_clip,
                 b_diff_shuffle_donor=self.moead.b_diff_shuffle_donor,
                 isolate_i05_bucket=self.moead.isolate_i05_bucket,
             )

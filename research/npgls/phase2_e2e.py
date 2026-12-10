@@ -60,6 +60,7 @@ PHASE2_ARMS: tuple[str, ...] = (
     "NPGLS_B11_NOVEL_DUAL_LP",
     "NPGLS_B11_ONLINE_PHYS_LP",
     "NPGLS_B11_ONLINE_DUAL_LP",
+    "NPGLS_B11_ONLINE_FAST_LP",
 )
 
 PHASE2B_ARMS: tuple[str, ...] = (
@@ -68,6 +69,12 @@ PHASE2B_ARMS: tuple[str, ...] = (
     "NPGLS_B11_NOVEL_PHYS_LP",
     "NPGLS_B11_NOVEL_DUAL_LP",
     "NPGLS_B11_ONLINE_PHYS_LP",
+)
+
+PHASE2C_ARMS: tuple[str, ...] = (
+    DEFAULT_V2_ARM,
+    "NPGLS_B11_NOVEL_PHYS_LP",
+    "NPGLS_B11_ONLINE_FAST_LP",
 )
 
 
@@ -314,6 +321,29 @@ def _arm_moead_overrides(
             npgls_stratified_eval=True,
             npgls_max_consec_plateau=1,
             npgls_online_adapt=True,
+            isolate_i05_bucket=True,
+        )
+    if arm == "NPGLS_B11_ONLINE_FAST_LP":
+        return dict(
+            seed_mode="b_diff",
+            ls_engine="npgls",
+            npgls_steps=npgls_steps,
+            npgls_focus_jobs=npgls_focus_jobs,
+            npgls_eval_budget=npgls_eval_budget,
+            npgls_use_gls=True,
+            npgls_mode="phys_only",
+            npgls_weights=None,
+            npgls_lp_dual_gain=0.0,
+            npgls_skip_cached=True,
+            npgls_focus_temperature=0.35,
+            npgls_move_temperature=0.20,
+            npgls_stratified_eval=True,
+            npgls_max_consec_plateau=1,
+            npgls_online_adapt=True,
+            npgls_online_lr=0.08,
+            npgls_online_l2_decay=0.015,
+            npgls_online_log_clip=0.75,
+            npgls_online_pair_balance=0.65,
             isolate_i05_bucket=True,
         )
     if arm == "NPGLS_B11_ONLINE_DUAL_LP":

@@ -1164,6 +1164,161 @@ def test_phase2b_online_adapter_stratified_and_plateau_guard():
     assert checked == len(front_out) >= 1 and mismatches == 0
 
 
+def test_incremental_front_hv_exact_equivalence_and_speed() -> None:
+    """IncrementalFrontHV must match FrozenFrame.hv to <1e-12 across adversarial insertions."""
+    from time import perf_counter
+
+    from geo_llm_scheduler.lsv2.frontier import IncrementalFrontHV
+
+    frame = FrozenFrame(ideal=(100.0, 10.0), nadir=(200.0, 30.0))
+    rng = Random(20261210)
+
+    # Empty front + boundary & adversarial insertions
+    pts: list[tuple[float, float]] = []
+    tracker = IncrementalFrontHV.from_points(frame, pts)
+    assert tracker.area == 0.0
+
+    adversarial = [
+        (210.0, 15.0),  # x == REF (1.1) -> zero contribution
+        (150.0, 32.0),  # y == REF (1.1) -> zero contribution
+        (250.0, 40.0),  # outside REF -> zero contribution
+        (150.0, 20.0),  # first interior point
+        (150.0, 20.0),  # exact duplicate
+        (150.0, 22.0),  # equal x, worse y (dominated)
+        (150.0, 18.0),  # equal x, better y (evicts previous)
+        (170.0, 18.0),  # equal y, worse x (dominated)
+        (130.0, 18.0),  # equal y, better x (evicts previous)
+        (190.0, 12.0),  # right tail
+        (110.0, 28.0),  # left tail
+    ]
+    for _ in range(250):
+        adversarial.append((rng.uniform(90.0, 220.0), rng.uniform(8.0, 34.0)))
+    # Super-dominating point evicting dozens at once
+    adversarial.append((95.0, 9.0))
+
+    max_err = 0.0
+    for pt in adversarial:
+        hv_before = frame.hv(pts)
+        d_inc = tracker.insert(pt)
+        pts.append(pt)
+        hv_after = frame.hv(pts)
+        d_ref = hv_after - hv_before
+        assert d_inc >= -1e-15
+        max_err = max(max_err, abs(d_inc - d_ref), abs(tracker.area - hv_after))
+    assert max_err < 1e-12, f"IncrementalFrontHV max error {max_err}"
+
+    # Verify O(log A) speedup on a 2,000-point front
+    large_front = [(100.0 + 0.05 * i, 30.0 - 0.01 * i) for i in range(2000)]
+    tr_large = IncrementalFrontHV.from_points(frame, large_front)
+    assert abs(tr_large.area - frame.hv(large_front)) < 1e-11
+    probe_pts = [(100.0 + rng.uniform(0.0, 100.0), 10.0 + rng.uniform(0.0, 20.0)) for _ in range(80)]
+
+    t0 = perf_counter()
+    for pt in probe_pts:
+        tr_large.insert(pt)
+    t_inc = perf_counter() - t0
+
+    t1 = perf_counter()
+    cur = list(large_front)
+    for pt in probe_pts:
+        cur.append(pt)
+        _ = frame.hv(cur)
+    t_full = perf_counter() - t1
+    assert t_inc * 10.0 < t_full, f"Expected >=10x speedup, got inc={t_inc:.4f}s vs full={t_full:.4f}s"
+
+
+def test_online_fast_cone_separation_scale_norm_and_e2e() -> None:
+    """Verify cone-conditioned weights, active-only decay, incremental HV, and ONLINE_FAST_LP."""
+    from geo_llm_scheduler.lsv2.npgls import OnlineNPGLSAdapter
+    from research.npgls.phase2_e2e import run_phase2_arm, verify_front_exact
+
+    problem = _heavy_kv_region_problem()
+    g0 = Genotype((0, 1, 0, 1, 0, 1, 0, 1), (0, 1, 2, 3, 0, 1, 2, 3))
+    c0 = _eval_candidate(problem, g0)
+    front = [c0.evaluation.objectives]
+    frame = FrozenFrame.of(front)
+    ctx_flow = replace(donor_free_context(problem, frame, front, 0, c0), weight=(0.8, 0.2))
+    ctx_bill = replace(donor_free_context(problem, frame, front, 0, c0), weight=(0.2, 0.8))
+    field = NPGLSModel.default_physical().score_root(problem, ctx_flow)
+    cfg = NPGLSConfig(focus_jobs=4, os_shift_radius=2)
+
+    ref_f = _build_trajectory_ref(problem, c0, frame, ctx_flow, field)
+    snap_f = _build_step_snapshot(problem, c0, ctx_flow, field, GLSPenalties(), ref_f, cfg)
+    ref_b = _build_trajectory_ref(problem, c0, frame, ctx_bill, field)
+    snap_b = _build_step_snapshot(problem, c0, ctx_bill, field, GLSPenalties(), ref_b, cfg)
+    moves = generate_atomic_moves(snap_f, (0, 1), Random(7), materialize=False)
+    m1 = next(m for m in moves if m.kind == "M1_OS")
+
+    adapter = OnlineNPGLSAdapter(lr=0.08, l2_decay=0.015, log_clip=0.75, pair_balance_prob=0.65)
+    # Exact identity at t=0 on both cones
+    assert adapter.adapt_field(field, 0.8) == field
+    assert adapter.adapt_field(field, 0.2) == field
+
+    # Updates in flow cone must NOT mutate bill cone weights
+    for _ in range(15):
+        adapter.observe(snap_f, m1, reward=1.0, entered_archive=True, hv_delta=0.05)
+    assert all(v == 0.0 for v in adapter.log_mult_cones[1])
+
+    # Active-only decay: pre-set bill cone kv weight; M1_OS (d_kv == 0) must not erase it
+    adapter.log_mult_cones[1][2] = 0.40
+    for _ in range(25):
+        adapter.observe(snap_b, m1, reward=0.0, entered_archive=False, hv_delta=0.0)
+    assert adapter.log_mult_cones[1][2] == pytest.approx(0.40, abs=1e-12)
+
+    # Trajectory incremental HV must match full FrozenFrame.hv to <1e-11
+    arch = Archive()
+    gw = EvaluationGateway(problem, arch)
+    root = gw.evaluate(g0, origin="seed")
+    hv_before_full = frame.hv([m.evaluation.objectives for m in arch.members])
+    res_tr = run_npgls_trajectory(
+        problem,
+        root,
+        frame,
+        ctx_flow,
+        NPGLSModel.default_physical(),
+        gw,
+        Random(13),
+        NPGLSConfig(steps=4, focus_jobs=4, eval_budget=2, stratified_eval=True),
+        online_adapter=adapter,
+    )
+    hv_after_full = frame.hv([m.evaluation.objectives for m in arch.members])
+    assert abs(res_tr.hv_gain - max(0.0, hv_after_full - hv_before_full)) < 1e-11
+
+    # End-to-end NPGLS_B11_ONLINE_FAST_LP: lp_dual_gain == 0.0, zero mismatches, online mults active
+    cal = {"rho": 0.001, "h": 0.01, "w_cutoff": 1.5}
+    tariffs = (Tariff(0.0, 1800.0, 0.4), Tariff(1800.0, 86400.0, 1.2))
+    prob_e2e = ProblemInstance(
+        jobs=tuple(
+            Job(f"j{u}", 0.0, Profile(30.0 + u, 0.3, 3.0), Profile(50.0 + u, 0.3, 3.0), 40.0)
+            for u in range(16)
+        ),
+        regions=(Region("r0", tariffs, demand_rate=20.0), Region("r1", tariffs, demand_rate=15.0)),
+        instances=(
+            ServingInstance("r0_m0", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
+            ServingInstance("r0_m1", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
+            ServingInstance("r1_m0", 1, 16.0, idle_kw=1.0, active_kw=9.0, phases=(0, 1)),
+            ServingInstance("r1_m1", 1, 16.0, idle_kw=1.0, active_kw=9.0, phases=(0, 1)),
+        ),
+        power_model=PowerModel(beta=0.35, kappa_prefill=0.8, kappa_decode=0.5),
+    )
+    ledger, _raw, _p1, _lp, _tail, front_out = run_phase2_arm(
+        prob_e2e,
+        "NPGLS_B11_ONLINE_FAST_LP",
+        seed=29102,
+        budget=4.0,
+        calibration=cal,
+        weights=None,
+        weights_sha256=None,
+    )
+    assert ledger["commits_after_deadline"] == 0
+    assert ledger["lp_dual_updates"] == 0
+    assert len(ledger["slots"]) == 8
+    oa = ledger["npgls"]["online_adapter"]
+    assert oa["observations"] > 0 and "mults_flow" in oa and "mults_bill" in oa
+    checked, mismatches = verify_front_exact(prob_e2e, front_out)
+    assert checked == len(front_out) >= 1 and mismatches == 0
+
+
 
 
 
