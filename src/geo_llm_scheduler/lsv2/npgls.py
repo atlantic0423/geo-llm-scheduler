@@ -1953,7 +1953,7 @@ def run_npgls_trajectory(
     timer = time.perf_counter
     t0 = timer()
     field = model.score_root(problem, context, progress=progress, lp_window_duals=lp_window_duals)
-    if online_adapter is not None and model.mode != "shuf_ai":
+    if online_adapter is not None and model.mode not in ("shuf_ai", "tch_random"):
         field = online_adapter.adapt_field(field, context.weight[0])
     model_s = timer() - t0
 
@@ -1987,6 +1987,7 @@ def run_npgls_trajectory(
     step_logs: list[NPGLSStepTelemetry] = []
     stopped_reason = "completed"
     shuf_ai = model.mode == "shuf_ai"
+    tch_random = model.mode == "tch_random"
     skip_cached = cfg.skip_cached_genotypes and not shuf_ai
 
     def _is_already_seen(g: Genotype) -> bool:
@@ -2025,8 +2026,8 @@ def run_npgls_trajectory(
             snap,
             cfg.focus_jobs,
             rng=rng,
-            shuffle_scores=shuf_ai,
-            temperature=0.0 if shuf_ai else cfg.focus_temperature,
+            shuffle_scores=shuf_ai or tch_random,
+            temperature=0.0 if (shuf_ai or tch_random) else cfg.focus_temperature,
         )
         candidates = generate_atomic_moves(snap, focus, rng, materialize=False)
         gen_s += timer() - tg0
@@ -2070,7 +2071,10 @@ def run_npgls_trajectory(
             continue
 
         ts0 = timer()
-        scored = [(estimate_move_delta(snap, mv), idx, mv) for idx, mv in enumerate(candidates)]
+        if tch_random:
+            scored = [(0.0, idx, mv) for idx, mv in enumerate(candidates)]
+        else:
+            scored = [(estimate_move_delta(snap, mv), idx, mv) for idx, mv in enumerate(candidates)]
         base_g = current.genotype
         chosen: list[tuple[float, AtomicMove, Genotype]] = []
         chosen_genotypes: set[Genotype] = set()
@@ -2091,15 +2095,25 @@ def run_npgls_trajectory(
                 chosen.append((est_val, mv, g))
                 picked += 1
 
-        if shuf_ai:
+        if shuf_ai or (tch_random and not cfg.stratified_eval):
             rng.shuffle(scored)
             _pick_from(scored, cfg.eval_budget)
         elif cfg.stratified_eval:
             os_entries = [item for item in scored if item[2].kind == "M1_OS"]
             ms_entries = [item for item in scored if item[2].kind != "M1_OS"]
-            os_ranked = _rank_screened_moves(os_entries, temperature=cfg.move_temperature, rng=rng)
-            ms_ranked = _rank_screened_moves(ms_entries, temperature=cfg.move_temperature, rng=rng)
-            if online_adapter is not None:
+            if tch_random:
+                rng.shuffle(os_entries)
+                rng.shuffle(ms_entries)
+                os_ranked = os_entries
+                ms_ranked = ms_entries
+            else:
+                os_ranked = _rank_screened_moves(
+                    os_entries, temperature=cfg.move_temperature, rng=rng
+                )
+                ms_ranked = _rank_screened_moves(
+                    ms_entries, temperature=cfg.move_temperature, rng=rng
+                )
+            if online_adapter is not None and not tch_random:
                 n_os, n_ms = online_adapter.allocate_slots(context.weight[0], cfg.eval_budget, rng)
             else:
                 n_os = cfg.eval_budget // 2
@@ -2175,7 +2189,7 @@ def run_npgls_trajectory(
             exact_evals += 1
             evals_this_step += 1
             if not child.evaluation.feasible:
-                if online_adapter is not None and not shuf_ai:
+                if online_adapter is not None and not (shuf_ai or tch_random):
                     online_adapter.observe(
                         snap, mv, reward=0.0, entered_archive=False, hv_delta=0.0
                     )
@@ -2188,7 +2202,7 @@ def run_npgls_trajectory(
             c_tch = _aug_tch(c_flow, c_bill, context.weight, ref, cfg.aug_tch_rho)
             strict_obj_imp = (c_bill < cur_bill - 1e-9) or (c_flow < cur_flow - 1e-9)
 
-            if online_adapter is not None and not shuf_ai:
+            if online_adapter is not None and not (shuf_ai or tch_random):
                 rew = (
                     1.0
                     if entered_archive

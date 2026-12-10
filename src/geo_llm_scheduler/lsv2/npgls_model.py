@@ -19,7 +19,7 @@ from typing import Any
 from geo_llm_scheduler.domain.models import ProblemInstance
 from geo_llm_scheduler.lsv2.b_diff_selector import LSContext
 
-MODEL_MODES = ("phys_only", "learned", "shuf_ai")
+MODEL_MODES = ("phys_only", "learned", "shuf_ai", "tch_random")
 CTX_DIM = 10
 MOVE_FEAT_DIM = 16
 SCREEN_PHYS_DIM = 12
@@ -483,9 +483,11 @@ class NPGLSModel:
 
     @classmethod
     def default_physical(cls, *, use_gls: bool = True, mode: str = "phys_only") -> NPGLSModel:
-        """Construct the zero-learning Phase 0 physical baseline (or shuf_ai control)."""
-        if mode not in ("phys_only", "shuf_ai"):
-            raise ValueError("default_physical only supports 'phys_only' or 'shuf_ai'")
+        """Construct the zero-learning Phase 0 physical baseline or random control."""
+        if mode not in ("phys_only", "shuf_ai", "tch_random"):
+            raise ValueError(
+                "default_physical only supports 'phys_only', 'shuf_ai', or 'tch_random'"
+            )
         return cls(mode=mode, learned=None, use_gls=use_gls)
 
     def score_root(
@@ -498,6 +500,23 @@ class NPGLSModel:
         """Compute trajectory-level augmented potential weights and local saliences."""
         pc = get_problem_cache(problem)
         windows = context.seed_candidate.evaluation.windows
+        if self.mode == "tch_random":
+            zero_weights = PotentialWeights(
+                w_peak=0.0,
+                w_tou=0.0,
+                w_kv=0.0,
+                w_floor=0.0,
+                w_donor=0.0,
+                eta_gls=0.0,
+            )
+            alpha_zero = tuple(tuple(0.0 for _ in row) for row in windows)
+            gamma_zero = (0.0,) * pc.n_jobs
+            return PotentialField(
+                weights=zero_weights,
+                alpha_windows=alpha_zero,
+                gamma_jobs=gamma_zero,
+                screen_weights=(),
+            )
         lam_f, lam_b = context.weight
 
         screen_weights: tuple[float, ...] = ()
