@@ -358,11 +358,11 @@ def _extract_context_vector(
             kv_total += kv
     kv_share = (kv_total / flow) if (math.isfinite(flow) and flow > 0.0) else 0.0
     bill = cand.evaluation.bill
-    dem_share = (sum(cand.evaluation.demand) / bill) if (math.isfinite(bill) and bill > 0.0) else 0.0
-    waits = cand.schedule.resource_wait
-    wait_ratio = (
-        (sum(waits) / flow) if (waits and math.isfinite(flow) and flow > 0.0) else 0.0
+    dem_share = (
+        (sum(cand.evaluation.demand) / bill) if (math.isfinite(bill) and bill > 0.0) else 0.0
     )
+    waits = cand.schedule.resource_wait
+    wait_ratio = (sum(waits) / flow) if (waits and math.isfinite(flow) and flow > 0.0) else 0.0
     return (
         lam_f,
         lam_b,
@@ -377,9 +377,7 @@ def _extract_context_vector(
     )
 
 
-def _extract_job_features(
-    pc: ProblemCache, context: LSContext
-) -> list[tuple[float, ...]]:
+def _extract_job_features(pc: ProblemCache, context: LSContext) -> list[tuple[float, ...]]:
     """Build 8-dim dimensionless per-job feature vectors using flattened ``ProblemCache``."""
     cand = context.seed_candidate
     ms = cand.genotype.ms
@@ -506,9 +504,7 @@ class NPGLSModel:
         if (self.mode == "learned" or (self.mode == "shuf_ai" and self.learned is not None)) and (
             self.learned is not None
         ):
-            phys_w, phys_a, phys_g = self._forward_physical(
-                pc, context, windows, lam_f, lam_b
-            )
+            phys_w, phys_a, phys_g = self._forward_physical(pc, context, windows, lam_f, lam_b)
             z_ctx = _extract_context_vector(pc, context, progress)
             weights, alpha_wins, gamma_jobs, screen_weights = self._forward_learned(
                 pc, windows, z_ctx, context, lam_b, phys_w, phys_a, phys_g
@@ -674,14 +670,8 @@ class NPGLSModel:
         """Pure-Python inference through serialized Traj-BOPO weights."""
         lw = self.learned
         assert lw is not None
-        hidden = [
-            _silu(sum(w * x for w, x in zip(row, z_ctx)) + b)
-            for row, b in zip(lw.w1, lw.b1)
-        ]
-        raw_w = [
-            sum(w * h for w, h in zip(row, hidden)) + b
-            for row, b in zip(lw.w2, lw.b2)
-        ]
+        hidden = [_silu(sum(w * x for w, x in zip(row, z_ctx)) + b) for row, b in zip(lw.w1, lw.b1)]
+        raw_w = [sum(w * h for w, h in zip(row, hidden)) + b for row, b in zip(lw.w2, lw.b2)]
 
         if lw.residual_mode:
             mults = [math.exp(WEIGHT_LOG_BOUND * math.tanh(v)) for v in raw_w]
@@ -747,7 +737,9 @@ class NPGLSModel:
                 )
 
         v0, v1, v2, v3 = lw.v_win
-        has_win_delta = (v0 != 0.0) or (v1 != 0.0) or (v2 != 0.0) or (v3 != 0.0) or (lw.b_win != 0.0)
+        has_win_delta = (
+            (v0 != 0.0) or (v1 != 0.0) or (v2 != 0.0) or (v3 != 0.0) or (lw.b_win != 0.0)
+        )
         if lw.residual_mode and not has_win_delta:
             alpha_wins = phys_a
         else:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
@@ -78,7 +79,21 @@ from geo_llm_scheduler.lsv2.npgls_train import (
 from geo_llm_scheduler.scheduling.ssgs import decode
 from geo_llm_scheduler.utils.rng import RNGManager
 
-CONTRACT_28_DIR = Path(r"E:\LLM调度\outputs\stress_bench_v2_dev_20261129\contract_28")
+
+def _public_dev_dir() -> Path:
+    """Resolve optional local public dev_30/contract_28 directory without machine-specific paths."""
+    override = os.environ.get("GEO_LLM_PUBLIC_DEV_DIR")
+    if override:
+        return Path(override)
+    for parent in Path(__file__).resolve().parents[1:4]:
+        candidate = parent / "outputs" / "stress_bench_v2_dev_20261129"
+        if candidate.exists():
+            return candidate
+    return Path(__file__).resolve().parents[1] / "outputs" / "stress_bench_v2_dev_20261129"
+
+
+PUBLIC_DEV_DIR = _public_dev_dir()
+CONTRACT_28_DIR = PUBLIC_DEV_DIR / "contract_28"
 
 
 def _tie_peak_plateau_problem() -> ProblemInstance:
@@ -139,7 +154,9 @@ def _heavy_kv_region_problem() -> ProblemInstance:
     )
 
 
-def _eval_candidate(problem: ProblemInstance, genotype: Genotype, origin: str = "test") -> Candidate:
+def _eval_candidate(
+    problem: ProblemInstance, genotype: Genotype, origin: str = "test"
+) -> Candidate:
     sched = decode(problem, genotype)
     ev = evaluate(problem, genotype, sched)
     assert ev.feasible
@@ -258,9 +275,7 @@ def test_m2_intra_unbiased_completeness_and_m1_precedence():
 
     # M2_INTRA must cover EVERY eligible same-region server for both P and D of every focused job
     m2_pairs = {
-        (mv.job, mv.ms_changes[0][0], mv.ms_changes[0][2])
-        for mv in moves
-        if mv.kind == "M2_INTRA"
+        (mv.job, mv.ms_changes[0][0], mv.ms_changes[0][2]) for mv in moves if mv.kind == "M2_INTRA"
     }
     for u in focus:
         reg = problem.instances[g0.ms[2 * u]].region
@@ -291,7 +306,11 @@ def test_tie_peak_plateau_escape_counterexample():
 
     # Confirm 1-step greedy exact bill CANNOT improve from g_root
     for single_move_ms in ((1, 1, 0, 0), (0, 0, 1, 1)):
-        one_step = evaluate(problem, Genotype(single_move_ms, g_root.os), decode(problem, Genotype(single_move_ms, g_root.os)))
+        one_step = evaluate(
+            problem,
+            Genotype(single_move_ms, g_root.os),
+            decode(problem, Genotype(single_move_ms, g_root.os)),
+        )
         assert one_step.feasible
         assert one_step.bill > root.evaluation.bill
 
@@ -392,7 +411,9 @@ def test_contract_28_zero_illegal_atomic_moves():
         ctx = sel.select(problem, frame, front, by_obj, cands, Random(idx))
         field = model.score_root(problem, ctx)
         ref = _build_trajectory_ref(problem, ctx.seed_candidate, frame, ctx, field)
-        snap = _build_step_snapshot(problem, ctx.seed_candidate, ctx, field, GLSPenalties(), ref, cfg)
+        snap = _build_step_snapshot(
+            problem, ctx.seed_candidate, ctx, field, GLSPenalties(), ref, cfg
+        )
         focus = select_focus_jobs(snap, cfg.focus_jobs)
         moves = generate_atomic_moves(snap, focus, Random(idx))
         total_moves += len(moves)
@@ -491,7 +512,9 @@ def test_moead_seam_modes_determinism_and_i05_bucket_isolation():
     for ctrl in (
         MoeadOptions(seed_mode="b_diff", ls_engine="npgls", npgls_steps=2, npgls_use_gls=False),
         MoeadOptions(seed_mode="b_diff", ls_engine="npgls", npgls_steps=2, npgls_mode="shuf_ai"),
-        MoeadOptions(seed_mode="b_diff", ls_engine="npgls", npgls_steps=2, b_diff_shuffle_donor=True),
+        MoeadOptions(
+            seed_mode="b_diff", ls_engine="npgls", npgls_steps=2, b_diff_shuffle_donor=True
+        ),
     ):
         res_c, _ = _run_opt(ctrl, seed=7)
         assert all(m.evaluation.feasible for m in res_c.archive.members)
@@ -521,9 +544,12 @@ def test_moead_seam_modes_determinism_and_i05_bucket_isolation():
     assert search_iso._mgain["evo"] == 0.0
     assert search_iso.moead_counts.get("i05_insertions", 0) == 1
     assert search_iso._b_diff_selector is not None
-    assert search_iso._b_diff_selector.i05_rate(
-        search_iso.frame.weight_for(c_i05_ref.evaluation.objectives)[0]
-    ) > 0.0
+    assert (
+        search_iso._b_diff_selector.i05_rate(
+            search_iso.frame.weight_for(c_i05_ref.evaluation.objectives)[0]
+        )
+        > 0.0
+    )
 
 
 def test_lazy_materialization_and_problem_cache_equivalence():
@@ -737,9 +763,7 @@ def test_physics_proxy_coexecutable_floor_os_priority_and_cmax_idle():
             Job("j1", 0.0, Profile(100.0, 0.8, 4.0), Profile(100.0, 0.8, 4.0), kv_delay=0.0),
         ),
         regions=(Region("r0", (Tariff(0.0, 10000.0, 1.0),), demand_rate=1.0),),
-        instances=(
-            ServingInstance("r0_m0", 0, 16.0, idle_kw=0.2, active_kw=1.0, phases=(0, 1)),
-        ),
+        instances=(ServingInstance("r0_m0", 0, 16.0, idle_kw=0.2, active_kw=1.0, phases=(0, 1)),),
         power_model=PowerModel(beta=1.0, kappa_prefill=1.0, kappa_decode=1.0),
     )
     cpc = get_problem_cache(conflict_prob)
@@ -878,11 +902,7 @@ def test_phase2_lp_dual_extraction_weights_and_smoke_wiring(tmp_path: Path):
     pulse.ledger.append(
         {
             "roots": [
-                {
-                    "dual": {
-                        "peak_rows": [[0, 1, -2.0, 0.0], [0, 3, -4.0, 0.0], [1, 2, -0.5, 0.0]]
-                    }
-                }
+                {"dual": {"peak_rows": [[0, 1, -2.0, 0.0], [0, 3, -4.0, 0.0], [1, 2, -0.5, 0.0]]}}
             ]
         }
     )
@@ -903,9 +923,7 @@ def test_phase2_lp_dual_extraction_weights_and_smoke_wiring(tmp_path: Path):
         load_frozen_weights(w_file, expected_sha256="0" * 64)
 
     # 3. End-to-end Phase 2 arm wiring with LP dual provider + independent exact check
-    dev_f02 = Path(
-        r"E:\LLM调度\outputs\stress_bench_v2_dev_20261129\dev_30\F02_50.json"
-    )
+    dev_f02 = PUBLIC_DEV_DIR / "dev_30" / "F02_50.json"
     if dev_f02.exists():
         problem = load_instance(dev_f02)
     else:
@@ -915,7 +933,10 @@ def test_phase2_lp_dual_extraction_weights_and_smoke_wiring(tmp_path: Path):
                 Job(f"j{u}", 0.0, Profile(30.0 + u, 0.3, 3.0), Profile(50.0 + u, 0.3, 3.0), 40.0)
                 for u in range(16)
             ),
-            regions=(Region("r0", tariffs, demand_rate=20.0), Region("r1", tariffs, demand_rate=15.0)),
+            regions=(
+                Region("r0", tariffs, demand_rate=20.0),
+                Region("r1", tariffs, demand_rate=15.0),
+            ),
             instances=(
                 ServingInstance("r0_m0", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
                 ServingInstance("r0_m1", 0, 16.0, idle_kw=1.0, active_kw=10.0, phases=(0, 1)),
@@ -1056,7 +1077,9 @@ def test_phase2b_cross_trajectory_dedup_and_root_cooldown():
     sel = BDiffSelector(BDiffConfig(visit_decay=1.0, exhaust_penalty=4.0))
     for _ in range(5):
         sel.record_root_visit((100.0, 20.0), produced_entrants=False, exhausted=True)
-    picks = [sel.select(problem, frame2, front2, by_obj, [], Random(k)).seed_index for k in range(50)]
+    picks = [
+        sel.select(problem, frame2, front2, by_obj, [], Random(k)).seed_index for k in range(50)
+    ]
     assert picks.count(1) > picks.count(0)
 
 
@@ -1125,7 +1148,14 @@ def test_phase2b_online_adapter_stratified_and_plateau_guard():
         max_consec_plateau_steps=1,
     )
     res_tie = run_npgls_trajectory(
-        p_tie, root, fr_tie, ctx_tie, NPGLSModel.default_physical(use_gls=True), gw, Random(11), cfg_tie
+        p_tie,
+        root,
+        fr_tie,
+        ctx_tie,
+        NPGLSModel.default_physical(use_gls=True),
+        gw,
+        Random(11),
+        cfg_tie,
     )
     assert res_tie.plateau_escapes == 1 and res_tie.bill_gain > 900.0
 
@@ -1211,7 +1241,9 @@ def test_incremental_front_hv_exact_equivalence_and_speed() -> None:
     large_front = [(100.0 + 0.05 * i, 30.0 - 0.01 * i) for i in range(2000)]
     tr_large = IncrementalFrontHV.from_points(frame, large_front)
     assert abs(tr_large.area - frame.hv(large_front)) < 1e-11
-    probe_pts = [(100.0 + rng.uniform(0.0, 100.0), 10.0 + rng.uniform(0.0, 20.0)) for _ in range(80)]
+    probe_pts = [
+        (100.0 + rng.uniform(0.0, 100.0), 10.0 + rng.uniform(0.0, 20.0)) for _ in range(80)
+    ]
 
     t0 = perf_counter()
     for pt in probe_pts:
@@ -1224,7 +1256,9 @@ def test_incremental_front_hv_exact_equivalence_and_speed() -> None:
         cur.append(pt)
         _ = frame.hv(cur)
     t_full = perf_counter() - t1
-    assert t_inc * 10.0 < t_full, f"Expected >=10x speedup, got inc={t_inc:.4f}s vs full={t_full:.4f}s"
+    assert t_inc * 10.0 < t_full, (
+        f"Expected >=10x speedup, got inc={t_inc:.4f}s vs full={t_full:.4f}s"
+    )
 
 
 def test_online_fast_cone_separation_scale_norm_and_e2e() -> None:
@@ -1317,9 +1351,3 @@ def test_online_fast_cone_separation_scale_norm_and_e2e() -> None:
     assert oa["observations"] > 0 and "mults_flow" in oa and "mults_bill" in oa
     checked, mismatches = verify_front_exact(prob_e2e, front_out)
     assert checked == len(front_out) >= 1 and mismatches == 0
-
-
-
-
-
-

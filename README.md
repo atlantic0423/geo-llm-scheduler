@@ -1,14 +1,14 @@
 # Geo-distributed LLM Prefill–Decode Scheduling
 
-## 当前默认算法（2026-12-09）
+## 当前默认算法（2026-12-11，暂定）
 
-当前默认采用 **完整前默认（B2 + P1 + N7 + GS4）+ I05 残量电路（含 `gshare` 防锁死护栏）+ 双段影子 `1B LP`（`early_lp_only` + 8 档末段 LP）**，内部标识 `GS4_I05_shadow_lp`（profile `working-default/v2`）；上一版默认 `B2 + P1 + N7 + GS4`（`GS4_GUIDED_RAND_SWITCH_D4`）已完整保存在 `legacy/default-gs4-20261116` 分支并保留历史调用入口。不指定 `--config` 的主 CLI 直接运行该版本；`configs/default.yaml` 指向同一配置。完整行为、校准要求、默认时间预算和历史复现方式见 [默认算法规格](docs/default_algorithm.md)。
+当前默认暂定采用 **GS4 + I05 残量电路（含 `gshare` 防锁死护栏）+ `N7` 三桶隔离 `MOEAD-B-DIFF × 无偏纯原子 N-PGLS`（已移除 Q-learning、破坏重建与校准依赖）+ 双段影子 `1B LP`（`early_lp_only` + 8 档末段 LP）**，内部标识 `NPGLS_B11_NOVEL_PHYS_LP`（profile `working-default/v3`）；上一版默认 `GS4_I05_shadow_lp`（`working-default/v2`）完整保存在 `legacy/default-gs4-i05-shadow-lp-20261209` 分支，更早默认 `GS4_GUIDED_RAND_SWITCH_D4`（`working-default/v1`）完整保存在 `legacy/default-gs4-20261116` 分支，两者均保留历史复现入口。不指定 `--config` 的主 CLI 直接运行 `working-default/v3`；`configs/default.yaml` 指向同一配置。完整行为、历史校准复现要求和默认时间预算见 [默认算法规格](docs/default_algorithm.md)。
 
 ```powershell
-python -m geo_llm_scheduler.cli.run --instance path/to/instance.json --calibration path/to/frozen_calibration.json --output outputs/new_run --seed 1
+python -m geo_llm_scheduler.cli.run --instance path/to/instance.json --output outputs/new_run --seed 1
 ```
 
-输入与校准必须显式指定；默认 50/100/200 任务分别使用含初始化的 600/1200/2400 秒。输出目录不得已存在。采用默认不等于新增独立确认实验；本次没有启动服务器实验。
+默认 `working-default/v3` 无需 `--calibration`；50/100/200 任务分别使用含初始化的 600/1200/2400 秒，输出目录不得已存在。当前仍待后续组件消融与冻结盲测集确认。
 
 ## 历史核心与实验入口
 

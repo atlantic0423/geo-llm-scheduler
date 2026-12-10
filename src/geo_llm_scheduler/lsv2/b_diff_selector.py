@@ -495,7 +495,9 @@ class BDiffSelector:
             ms_s = seed_cand.genotype.ms
             ms_d = donor.genotype.ms
             diff_jobs = tuple(
-                u for u in range(n_jobs) if ms_s[2 * u] != ms_d[2 * u] or ms_s[2 * u + 1] != ms_d[2 * u + 1]
+                u
+                for u in range(n_jobs)
+                if ms_s[2 * u] != ms_d[2 * u] or ms_s[2 * u + 1] != ms_d[2 * u + 1]
             )
 
         kv_share = self._kv_share(problem, seed_cand)

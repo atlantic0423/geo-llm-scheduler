@@ -1,8 +1,10 @@
-# Adopted working algorithm: B2 + P1 + N7 + GS4 + I05(gshare guarded) + ShadowPulse/1B-LP (2026-12-09).
+# Provisional default algorithm: GS4 + I05(gshare) + N7-isolated MOEAD-B-DIFF x N-PGLS + ShadowPulse/1B-LP (2026-12-11).
+# Q-learning and S4 calibration are removed from working-default/v3.
+# Historical working-default/v2 (GS4_I05_shadow_lp) is preserved on branch legacy/default-gs4-i05-shadow-lp-20261209.
 # Historical working-default/v1 (B2 + P1 + N7 + GS4) is preserved on branch legacy/default-gs4-20261116.
-# Supply frozen instance/calibration paths here or through CLI overrides.
+# Supply an instance path (and optional output/seed/seconds) here or through CLI overrides.
 # Relative paths are resolved from the working directory.
-profile: working-default/v2
+profile: working-default/v3
 instance: null
 calibration: null
 calibration_key: null

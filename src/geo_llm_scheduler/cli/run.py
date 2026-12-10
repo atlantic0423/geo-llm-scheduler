@@ -14,7 +14,10 @@ def main() -> None:
     parser.add_argument("--seed", type=int)
     parser.add_argument("--output")
     parser.add_argument("--instance")
-    parser.add_argument("--calibration", help="Frozen S4 calibration JSON; required for default")
+    parser.add_argument(
+        "--calibration",
+        help="Frozen S4 calibration JSON; optional for v3 default, required for historical v1/v2",
+    )
     parser.add_argument("--calibration-key")
     parser.add_argument("--seconds", type=float, help="Override the inclusive size-based budget")
     args = parser.parse_args()

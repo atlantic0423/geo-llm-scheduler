@@ -374,12 +374,8 @@ class OnlineNPGLSAdapter:
             "os_hv_rate_bill": round(self._hv_rate(1, 0), 6),
             "ms_hv_rate_bill": round(self._hv_rate(1, 1), 6),
             "mults": {k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult)},
-            "mults_flow": {
-                k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult_cones[0])
-            },
-            "mults_bill": {
-                k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult_cones[1])
-            },
+            "mults_flow": {k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult_cones[0])},
+            "mults_bill": {k: round(math.exp(v), 4) for k, v in zip(names, self.log_mult_cones[1])},
         }
 
 
@@ -489,7 +485,9 @@ def _aug_tch(
     return hi + rho * (lf_zf + lb_zb)
 
 
-def _soft_peak_cell(power: float, inv_ref_peak: float, thr: float, inv_one_minus_thr: float) -> float:
+def _soft_peak_cell(
+    power: float, inv_ref_peak: float, thr: float, inv_one_minus_thr: float
+) -> float:
     if inv_ref_peak == 0.0 or power <= 0.0:
         return 0.0
     excess = power * inv_ref_peak - thr
@@ -1006,9 +1004,7 @@ def select_focus_jobs(
     return tuple(u for _, u in scores[:k])
 
 
-def _valid_os_shift(
-    pos: int, tgt_pos: int, op: int, pos_p: int, pos_d: int
-) -> bool:
+def _valid_os_shift(pos: int, tgt_pos: int, op: int, pos_p: int, pos_d: int) -> bool:
     """True when shifting ``os[pos]`` to ``tgt_pos`` strictly preserves P-before-D."""
     if pos == tgt_pos:
         return False
@@ -1346,8 +1342,8 @@ def _add_window_delta(
             hi = b
         if hi > lo:
             key = (reg, w_idx)
-            win_deltas[key] = (
-                win_deltas.get(key, 0.0) + kw_signed * ((hi - lo) * INV_WINDOW_SECONDS)
+            win_deltas[key] = win_deltas.get(key, 0.0) + kw_signed * (
+                (hi - lo) * INV_WINDOW_SECONDS
             )
 
 
@@ -1706,7 +1702,9 @@ def _compute_move_delta_parts(
         if has_pen and old_wt > 1e-9 and est_new_wait < old_wt:
             gls_om = pen_vals.get(("mach", old_m, 0), 0)
             if gls_om > 0:
-                d_gls_mach -= float(gls_om) * ((old_wt - est_new_wait) / (dur if dur > 1.0 else 1.0))
+                d_gls_mach -= float(gls_om) * (
+                    (old_wt - est_new_wait) / (dur if dur > 1.0 else 1.0)
+                )
 
     if max_moved_end > snap.cmax:
         new_cmax = max_moved_end
@@ -1886,9 +1884,7 @@ def update_gls_penalties(snap: _StepSnapshot) -> tuple[str, int, int] | None:
     """Apply classical GLS utility update ``argmax u_k / (1 + p_k)`` on stall."""
     if snap.field.weights.eta_gls <= 0.0:
         return None
-    active = _active_gls_features(
-        snap.pc, snap.candidate, snap.ref, snap.config, snap.mach_wait
-    )
+    active = _active_gls_features(snap.pc, snap.candidate, snap.ref, snap.config, snap.mach_wait)
     if not active:
         return None
     best_feat: tuple[str, int, int] | None = None
@@ -2079,9 +2075,7 @@ def run_npgls_trajectory(
         chosen: list[tuple[float, AtomicMove, Genotype]] = []
         chosen_genotypes: set[Genotype] = set()
 
-        def _pick_from(
-            pool_entries: list[tuple[float, int, AtomicMove]], limit: int
-        ) -> None:
+        def _pick_from(pool_entries: list[tuple[float, int, AtomicMove]], limit: int) -> None:
             nonlocal skipped_cached
             picked = 0
             for est_val, _, mv in pool_entries:
@@ -2106,9 +2100,7 @@ def run_npgls_trajectory(
             os_ranked = _rank_screened_moves(os_entries, temperature=cfg.move_temperature, rng=rng)
             ms_ranked = _rank_screened_moves(ms_entries, temperature=cfg.move_temperature, rng=rng)
             if online_adapter is not None:
-                n_os, n_ms = online_adapter.allocate_slots(
-                    context.weight[0], cfg.eval_budget, rng
-                )
+                n_os, n_ms = online_adapter.allocate_slots(context.weight[0], cfg.eval_budget, rng)
             else:
                 n_os = cfg.eval_budget // 2
                 n_ms = cfg.eval_budget - n_os
@@ -2184,7 +2176,9 @@ def run_npgls_trajectory(
             evals_this_step += 1
             if not child.evaluation.feasible:
                 if online_adapter is not None and not shuf_ai:
-                    online_adapter.observe(snap, mv, reward=0.0, entered_archive=False, hv_delta=0.0)
+                    online_adapter.observe(
+                        snap, mv, reward=0.0, entered_archive=False, hv_delta=0.0
+                    )
                 continue
 
             entered_archive = archive.insertions > ins_before
@@ -2287,9 +2281,7 @@ def run_npgls_trajectory(
     bill_gain = root_bill - current.evaluation.bill
     flow_gain = root_flow - current.evaluation.flow
     plateau_escapes = (
-        1
-        if (had_plateau_step and (bill_gain > 1e-9 or flow_gain > 1e-9 or hv_gain > 1e-12))
-        else 0
+        1 if (had_plateau_step and (bill_gain > 1e-9 or flow_gain > 1e-9 or hv_gain > 1e-12)) else 0
     )
     return NPGLSTrajectoryResult(
         final_candidate=current,

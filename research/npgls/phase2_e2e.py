@@ -14,7 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from time import perf_counter
 from typing import Any
@@ -26,22 +26,24 @@ from geo_llm_scheduler.evaluation.exact import evaluate
 from geo_llm_scheduler.experiments.gs4_i05_shadow_lp import (
     CAPS,
     DEFAULT_V2_ARM,
+    DEFAULT_V3_ARM,
     GENERATION_LIMITS,
     GS4_BASE_ARM,
+    NPGLS_DEFAULT_MOEAD_OPTIONS,
     ActiveClock,
     PhaseGuard,
     ProposalRouter,
     extract_new_members,
+    make_npgls_search,
     merge_archive,
     run_combined_with_front,
     tail_budgets,
 )
 from geo_llm_scheduler.experiments.rl23 import run_policy
-from geo_llm_scheduler.experiments.s4_moead import arm_config, guided_options, make_search
+from geo_llm_scheduler.experiments.s4_moead import arm_config, guided_options
 from geo_llm_scheduler.lsv2.guided_variation import GuidedVariation
 from geo_llm_scheduler.lsv2.moead_search import MoeadMixin
 from geo_llm_scheduler.lsv2.npgls_model import LearnedWeights
-from geo_llm_scheduler.lsv2.qlearning import QLearningSearch
 from geo_llm_scheduler.lsv2.shadow_lp import ShadowPulse, oneb
 from geo_llm_scheduler.neural_timing.spatial_moves import SpatialDomain
 from geo_llm_scheduler.scheduling.ssgs import decode
@@ -148,9 +150,7 @@ def extract_window_duals_from_pulse(
     return None
 
 
-def verify_front_exact(
-    problem: ProblemInstance, members: Sequence[Candidate]
-) -> tuple[int, int]:
+def verify_front_exact(problem: ProblemInstance, members: Sequence[Candidate]) -> tuple[int, int]:
     """Independently verify every witness via exact evaluator (plus SSGS for zero-delay witnesses).
 
     Timing-refined witnesses from P1 right-shift or 1B LP carry explicit non-zero
@@ -167,15 +167,11 @@ def verify_front_exact(
         if not ev.feasible:
             mismatches += 1
             continue
-        if (
-            abs(ev.flow - cand.evaluation.flow) > 1e-6
-            or abs(ev.bill - cand.evaluation.bill) > 1e-6
-        ):
+        if abs(ev.flow - cand.evaluation.flow) > 1e-6 or abs(ev.bill - cand.evaluation.bill) > 1e-6:
             mismatches += 1
             continue
-        if (
-            len(cand.schedule.intentional_wait) == 2 * len(problem.jobs)
-            and not any(w > 1e-12 for w in cand.schedule.intentional_wait)
+        if len(cand.schedule.intentional_wait) == 2 * len(problem.jobs) and not any(
+            w > 1e-12 for w in cand.schedule.intentional_wait
         ):
             sched = decode(problem, cand.genotype)
             ev_ssgs = evaluate(problem, cand.genotype, sched)
@@ -340,10 +336,10 @@ def _arm_moead_overrides(
             npgls_stratified_eval=True,
             npgls_max_consec_plateau=1,
             npgls_online_adapt=True,
-            npgls_online_lr=0.08,
-            npgls_online_l2_decay=0.015,
-            npgls_online_log_clip=0.75,
-            npgls_online_pair_balance=0.65,
+            npgls_online_lr=0.04,
+            npgls_online_l2_decay=0.05,
+            npgls_online_log_clip=0.35,
+            npgls_online_pair_balance=1.0,
             isolate_i05_bucket=True,
         )
     if arm == "NPGLS_B11_ONLINE_DUAL_LP":
@@ -375,7 +371,7 @@ def run_phase2_arm(
     arm: str,
     seed: int,
     budget: float,
-    calibration: dict[str, Any],
+    calibration: dict[str, Any] | None = None,
     *,
     weights: LearnedWeights | None = None,
     weights_sha256: str | None = None,
@@ -411,6 +407,17 @@ def run_phase2_arm(
             progress_sink=progress_sink,
             capture=capture,
         )
+    if arm == DEFAULT_V3_ARM and (npgls_steps, npgls_focus_jobs, npgls_eval_budget) == (6, 6, 2):
+        return run_combined_with_front(
+            problem,
+            DEFAULT_V3_ARM,
+            seed,
+            budget,
+            None,
+            max_generations=max_generations,
+            progress_sink=progress_sink,
+            capture=capture,
+        )
 
     wall = perf_counter
     start = wall()
@@ -426,8 +433,6 @@ def run_phase2_arm(
     if max_generations is not None:
         config = replace(config, generations=max_generations)
 
-    search = make_search(GS4_BASE_ARM, config, calibration)
-    assert isinstance(search, MoeadMixin)
     overrides = _arm_moead_overrides(
         arm,
         weights=weights,
@@ -436,10 +441,10 @@ def run_phase2_arm(
         npgls_focus_jobs=npgls_focus_jobs,
         npgls_eval_budget=npgls_eval_budget,
     )
-    search.moead_init(replace(search.moead, **overrides))
+    search = make_npgls_search(config, replace(NPGLS_DEFAULT_MOEAD_OPTIONS, **overrides))
+    assert isinstance(search, MoeadMixin)
     search.timer = active.active
     search.active_elapsed = lambda elapsed: elapsed - active.excluded
-    search.terminal_share = None
 
     opt = guided_options(GS4_BASE_ARM)
     assert opt is not None
@@ -692,8 +697,6 @@ def run_phase2_arm(
     )
     front = merge_archive(pre_lp.members, tail).members
     if capture is not None:
-        search_any: Any = search
-        q_table = asdict(search_any.table) if isinstance(search, QLearningSearch) else None
         capture.update(
             initialization=init_evidence,
             population=list(raw_result.population)
@@ -702,7 +705,7 @@ def run_phase2_arm(
             trace=raw_result.trace if raw_result is not None else [],
             counts=dict(raw_gateway.counts),
             component_seconds=dict(raw_gateway.seconds),
-            q_table=q_table,
+            q_table=None,
             local_search={
                 "steps": search.steps,
                 "polish": search.polish_steps,

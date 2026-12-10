@@ -78,9 +78,7 @@ class IncrementalFrontHV:
 
     __slots__ = ("area", "frame", "xs", "ys")
 
-    def __init__(
-        self, frame: FrozenFrame, xs: list[float], ys: list[float], area: float
-    ) -> None:
+    def __init__(self, frame: FrozenFrame, xs: list[float], ys: list[float], area: float) -> None:
         self.frame = frame
         self.xs = xs
         self.ys = ys

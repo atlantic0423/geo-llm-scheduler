@@ -844,7 +844,9 @@ class MoeadMixin:
         )
         self._last_gain = gain
         if self.moead.trace:
-            label = "terminal" if terminal else ("other" if source == "i05" else (source or "other"))
+            label = (
+                "terminal" if terminal else ("other" if source == "i05" else (source or "other"))
+            )
             self._trace_insertion(frame, candidate, label, gain)
         if marginal and not terminal and source is not None:
             self._share_accrue(self.timer())  # type: ignore[attr-defined]

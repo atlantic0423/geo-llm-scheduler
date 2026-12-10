@@ -285,7 +285,9 @@ def build_preference_batch(
             continue
         anchors = [scored_moves[0]]
         if len(scored_moves) >= 3 and (
-            scored_moves[1][1] > min_gap if zero_floor else scored_moves[1][0] > scored_moves[-1][0] + min_gap
+            scored_moves[1][1] > min_gap
+            if zero_floor
+            else scored_moves[1][0] > scored_moves[-1][0] + min_gap
         ):
             anchors.append(scored_moves[1])
         for u_pos, _, anchor in anchors:
@@ -410,7 +412,9 @@ def evaluate_offline_ranking(
         if theta is None:
             scores = phis[:, 0] + phis[:, POTENTIAL_BASIS_IDXS] @ pw
         else:
-            z_rep = np.repeat(np.asarray(st["z_ctx"], dtype=np.float64)[None, :], len(moves), axis=0)
+            z_rep = np.repeat(
+                np.asarray(st["z_ctx"], dtype=np.float64)[None, :], len(moves), axis=0
+            )
             pw_rep = np.repeat(pw[None, :], len(moves), axis=0)
             scores = score_moves_numpy(theta, hidden, z_rep, pw_rep, phis)
 

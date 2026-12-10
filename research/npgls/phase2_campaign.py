@@ -80,14 +80,10 @@ LP_DUAL_ARMS: frozenset[str] = frozenset(
 )
 
 OOD24_CASES: tuple[str, ...] = tuple(
-    f"mx_n{n:03d}_f{f:02d}_r01"
-    for n in (200, 100, 50)
-    for f in (2, 3, 4, 5, 7, 8, 9, 10)
+    f"mx_n{n:03d}_f{f:02d}_r01" for n in (200, 100, 50) for f in (2, 3, 4, 5, 7, 8, 9, 10)
 )
 
-DEV30_CASES: tuple[str, ...] = tuple(
-    f"F{f:02d}_{n}" for n in (200, 100, 50) for f in range(1, 11)
-)
+DEV30_CASES: tuple[str, ...] = tuple(f"F{f:02d}_{n}" for n in (200, 100, 50) for f in range(1, 11))
 
 
 def _utc_now() -> str:
@@ -536,7 +532,10 @@ def main() -> None:
     (a.output / "runs").mkdir(exist_ok=True)
     (a.output / "heartbeats").mkdir(exist_ok=True)
     manifest_path = a.output / "manifest.json"
-    if manifest_path.is_file() and _read(manifest_path)["config_sha256"] != manifest["config_sha256"]:
+    if (
+        manifest_path.is_file()
+        and _read(manifest_path)["config_sha256"] != manifest["config_sha256"]
+    ):
         raise ValueError("Resume manifest does not match")
     _atomic_write_json(manifest_path, manifest)
 
