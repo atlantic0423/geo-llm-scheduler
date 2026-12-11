@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from dataclasses import replace
@@ -54,13 +55,17 @@ V3_ABLATION_ARMS: tuple[str, ...] = (
     "V3_WO_TDR",
 )
 
+V3_NEW_ABLATION_ARMS: tuple[str, ...] = ("V3_WO_INIT_RAND", "V3_WO_P1_POLISH")
+V3_ALL_ABLATION_ARMS = V3_ABLATION_ARMS + V3_NEW_ABLATION_ARMS
+_P1_ORIGINS = frozenset(("LSV2:RIGHTSHIFT", "LSV2:TERMINAL_A7", "LSV2:TERMINAL_A8"))
+
 OOD10_CASES: tuple[str, ...] = tuple(f"mx_n100_f{i:02d}_r01" for i in range(1, 11))
 DEFAULT_SEEDS: tuple[int, ...] = (29301, 29302, 29303)
 
 
 def ablation_spec(arm: str) -> dict[str, Any]:
-    """Return exact single-factor ablation configuration for one of the 6 arms."""
-    if arm not in V3_ABLATION_ARMS:
+    """Return exact single-factor ablation configuration for a supported arm."""
+    if arm not in V3_ALL_ABLATION_ARMS:
         raise ValueError(f"Unknown v3 ablation arm: {arm}")
     base: dict[str, Any] = {
         "base_arm": DEFAULT_V3_ARM,
@@ -83,7 +88,20 @@ def ablation_spec(arm: str) -> dict[str, Any]:
         return {**base, "i05_enabled": False}
     if arm == "V3_WO_LP":
         return {**base, "shadow_enabled": False}
-    return {**base, "tdr_enabled": False}
+    if arm == "V3_WO_TDR":
+        return {**base, "tdr_enabled": False}
+    if arm == "V3_WO_INIT_RAND":
+        return {**base, "initialization_arm": "EXT_MOEAD"}
+    return {**base, "p1_enabled": False}
+
+
+def ablation_budgets(arm: str, budget: float) -> tuple[float, float, float]:
+    """Return inclusive raw, P1 and terminal LP budgets for an ablation arm."""
+    spec = ablation_spec(arm)
+    raw, p1, lp = tail_budgets(budget, bool(spec["shadow_enabled"]))
+    if not spec.get("p1_enabled", True):
+        return budget - lp, 0.0, lp
+    return raw, p1, lp
 
 
 def run_v3_ablation_arm(
@@ -128,10 +146,11 @@ def run_v3_ablation_arm(
     i05_enabled = bool(spec["i05_enabled"])
     tdr_enabled = bool(spec["tdr_enabled"])
 
-    raw_budget, p1_budget, lp_budget = tail_budgets(budget, shadow_enabled)
+    raw_budget, p1_budget, lp_budget = ablation_budgets(arm, budget)
     timing_end = min(end, start + raw_budget + p1_budget)
     p1_cutoff = timing_end - start
     raw_end = start + raw_budget
+    p1_enabled = bool(spec.get("p1_enabled", True))
     raw_guard = PhaseGuard(raw_budget, start, wall)
     p1_guard = PhaseGuard(p1_cutoff, start, wall)
     active = ActiveClock(wall)
@@ -176,6 +195,7 @@ def run_v3_ablation_arm(
     domain = SpatialDomain(problem) if pulse is not None else None
     references: dict[str, Any] = {}
     init_evidence: dict[str, Any] = {}
+    init_origins: Counter[str] = Counter()
     last_commit: dict[str, float] = {}
     processed = 0
 
@@ -193,6 +213,8 @@ def run_v3_ablation_arm(
             last_commit["raw"] = raw_guard.passed_s
         if event == "initialization":
             references.update(population=data["population"], streams=data["streams"])
+            if arm in V3_NEW_ABLATION_ARMS:
+                init_origins.update(c.origin for c in data["population"])
             if pulse is not None:
                 pulse.initial_min_flow = min(c.evaluation.flow for c in data["population"])
         if event == "before_replacement" and router is not None:
@@ -234,6 +256,7 @@ def run_v3_ablation_arm(
             ordinary_path=guided.ordinary,
             gateway_setup=setup,
             started_at=start,
+            initialization_arm=spec.get("initialization_arm"),
         )
     except CommitDeadlineReached:
         raw_result = None
@@ -251,32 +274,42 @@ def run_v3_ablation_arm(
     raw_rng = streams.snapshot()
     raw_seconds = wall() - start
 
-    timing_gateway = EvaluationGateway(problem, _seed_archive(raw))
-    timing_gateway.ideal = raw_ideal
-    timing_gateway.commit_guard = p1_guard
+    p1: list[Candidate] = []
+    p1_seconds = 0.0
+    p1_evals = 0
+    timing_front = raw
+    if p1_enabled:
+        timing_gateway = EvaluationGateway(problem, _seed_archive(raw))
+        timing_gateway.ideal = raw_ideal
+        timing_gateway.commit_guard = p1_guard
 
-    def record_p1(_candidate: Candidate) -> None:
-        if p1_guard.passed_s is None:
-            raise AssertionError("P1 candidate committed without passing deadline guard")
-        last_commit["p1"] = p1_guard.passed_s
+        def record_p1(_candidate: Candidate) -> None:
+            if p1_guard.passed_s is None:
+                raise AssertionError("P1 candidate committed without passing deadline guard")
+            last_commit["p1"] = p1_guard.passed_s
 
-    timing_gateway.candidate_sink = record_p1
-    search.engine_config = arm_config(GS4_BASE_ARM, seed, p1_cutoff)
-    if max_generations is not None:
-        search.engine_config = replace(search.engine_config, generations=max_generations)
-    search.timer = wall
-    tick = wall()
-    try:
-        search._terminal_sweep(
-            references["population"], timing_gateway, RNGManager(seed), lambda: wall() - start
-        )
-    except CommitDeadlineReached:
-        pass
-    p1_seconds = wall() - tick
-    search.active_elapsed = None
-    p1 = extract_new_members(timing_gateway.archive.members, raw_fingerprint)
+        timing_gateway.candidate_sink = record_p1
+        search.engine_config = arm_config(GS4_BASE_ARM, seed, p1_cutoff)
+        if max_generations is not None:
+            search.engine_config = replace(search.engine_config, generations=max_generations)
+        search.timer = wall
+        tick = wall()
+        try:
+            search._terminal_sweep(
+                references["population"], timing_gateway, RNGManager(seed), lambda: wall() - start
+            )
+        except CommitDeadlineReached:
+            pass
+        p1_seconds = wall() - tick
+        search.active_elapsed = None
+        p1 = extract_new_members(timing_gateway.archive.members, raw_fingerprint)
+
+        p1_evals = timing_gateway.counts["exact"]
+        timing_front = timing_gateway.archive.members
+    else:
+        search.active_elapsed = None
     lp = list(pulse.lp_archive.members) if pulse is not None else []
-    pre_lp = merge_archive(timing_gateway.archive.members, lp)
+    pre_lp = merge_archive(timing_front, lp)
 
     slots: list[dict[str, Any]] = []
     tail: list[Candidate] = []
@@ -407,6 +440,38 @@ def run_v3_ablation_arm(
         weights_sha256=None,
     )
     front = merge_archive(pre_lp.members, tail).members
+    if arm in V3_NEW_ABLATION_ARMS:
+        p1_counts = {
+            origin: timing_gateway.counts[f"exact:{origin}"] if p1_enabled else 0
+            for origin in sorted(_P1_ORIGINS | {"stage0_zero_gap"})
+        }
+        ledger.update(
+            initialization_policy=init_evidence["policy"],
+            initialization_origins=dict(init_origins),
+            initialization_sha256=init_evidence["initial_population_sha256"],
+            p1_evals=p1_evals,
+            p1_seconds=p1_seconds,
+            p1_origin_evals=p1_counts,
+        )
+        if arm == "V3_WO_INIT_RAND" and (
+            init_evidence["policy"] != "random"
+            or set(init_origins) != {"pure_random_initialization"}
+            or any(
+                count
+                for key, count in raw_gateway.counts.items()
+                if key == "exact:bill_seed_BILL" or key.startswith("exact:initial_mode_")
+            )
+        ):
+            raise AssertionError("Random ablation used a heuristic initializer")
+        if not p1_enabled and (
+            p1
+            or p1_seconds
+            or p1_evals
+            or "p1" in last_commit
+            or any(c.origin in _P1_ORIGINS for c in (*raw, *lp, *tail, *front))
+            or any(c.origin == "stage0_zero_gap" for c in raw)
+        ):
+            raise AssertionError("P1 ablation produced a terminal polish candidate")
     if capture is not None:
         capture.update(
             initialization=init_evidence,
@@ -440,7 +505,7 @@ def build_ablation_matrix(
 ) -> tuple[list[dict[str, Any]], dict[str, str]]:
     """Construct strict LPT-ordered 6-arm ablation matrix and verify input hashes."""
     for arm in arms:
-        if arm not in V3_ABLATION_ARMS:
+        if arm not in V3_ALL_ABLATION_ARMS:
             raise ValueError(f"Unknown v3 ablation arm: {arm}")
     units: list[dict[str, Any]] = []
     inputs: dict[str, str] = {}

@@ -42,6 +42,9 @@ from research.npgls.v3_ablation6 import (
     DEFAULT_SEEDS,
     OOD10_CASES,
     V3_ABLATION_ARMS,
+    V3_NEW_ABLATION_ARMS,
+    ablation_budgets,
+    ablation_spec,
     build_ablation_matrix,
     run_v3_ablation_arm,
 )
@@ -302,3 +305,47 @@ def test_build_ablation_matrix_720_units_lpt_and_frozen_guard(tmp_path: Path) ->
             ood_seeds=(),
             arms=V3_ABLATION_ARMS,
         )
+
+
+@pytest.mark.parametrize("budget", (8, 60, 600, 1200, 2400))
+def test_new_arms_preserve_lp_and_return_p1_reserve(budget: float) -> None:
+    raw, p1, lp = ablation_budgets("V3_FULL", budget)
+    assert ablation_budgets("V3_WO_INIT_RAND", budget) == (raw, p1, lp)
+    assert ablation_budgets("V3_WO_P1_POLISH", budget) == (budget - lp, 0.0, lp)
+    assert raw == pytest.approx(0.95 * budget)
+    assert lp == pytest.approx(min(16, 0.05 * budget * (0.55 if budget < 60 else 0.25)))
+    assert raw + p1 + lp == pytest.approx(budget)
+
+
+@pytest.mark.parametrize("arm", V3_NEW_ABLATION_ARMS)
+def test_new_arm_exactness_and_initialization_reproducibility(arm: str) -> None:
+    problem = _ablation_test_problem()
+    first = run_v3_ablation_arm(problem, arm, 29301, 2.0, max_generations=2)
+    second = run_v3_ablation_arm(problem, arm, 29301, 2.0, max_generations=2)
+    ledger, raw, p1, pulse, tail, front = first
+    assert ledger["initialization_sha256"] == second[0]["initialization_sha256"]
+    spec = ablation_spec(arm)
+    item = "initialization_arm" if arm == "V3_WO_INIT_RAND" else "p1_enabled"
+    assert {k: v for k, v in spec.items() if k != item} == ablation_spec("V3_FULL")
+    assert ledger["commits_after_deadline"] == 0
+    assert len(ledger["slots"]) == 8
+    assert ledger["i05"]["calls"] > 0
+    assert ledger["tdr_attempts"] > 0
+    assert ledger["moead_counts"]["b_diff_seeds"] > 0
+    assert raw and front
+    assert verify_front_exact(problem, front) == (len(front), 0)
+    if arm == "V3_WO_INIT_RAND":
+        assert ledger["initialization_policy"] == "random"
+        assert set(ledger["initialization_origins"]) == {"pure_random_initialization"}
+    else:
+        assert ledger["initialization_policy"] == "bill4"
+        assert p1 == []
+        assert ledger["seconds"]["p1"] == 0.0
+        assert ledger["p1_evals"] == 0
+        assert not any(ledger["p1_origin_evals"].values())
+        assert "p1" not in ledger["last_commit"]
+        assert all(
+            c.origin not in {"LSV2:RIGHTSHIFT", "LSV2:TERMINAL_A7", "LSV2:TERMINAL_A8"}
+            for c in (*raw, *pulse, *tail, *front)
+        )
+        assert all(c.origin != "stage0_zero_gap" for c in raw)
