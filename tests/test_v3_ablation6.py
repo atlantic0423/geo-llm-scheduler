@@ -349,3 +349,41 @@ def test_new_arm_exactness_and_initialization_reproducibility(arm: str) -> None:
             for c in (*raw, *pulse, *tail, *front)
         )
         assert all(c.origin != "stage0_zero_gap" for c in raw)
+
+
+def test_bill1_all_arms_and_random_control(monkeypatch: pytest.MonkeyPatch) -> None:
+    from geo_llm_scheduler.experiments import rl23
+
+    original = rl23.charged_initializer
+    initial = []
+
+    def recording_factory(*args, **kwargs):
+        factory = original(*args, **kwargs)
+
+        def record(gateway, streams):
+            members = factory(gateway, streams)
+            initial.append([pc._row(c) for c in members])
+            return members
+
+        return record
+
+    monkeypatch.setattr(rl23, "charged_initializer", recording_factory)
+
+    problem = _ablation_test_problem()
+    fingerprints = set()
+    for arm in (*V3_ABLATION_ARMS[:-1], *V3_NEW_ABLATION_ARMS):
+        ledger, raw, _, _, _, front = run_v3_ablation_arm(
+            problem, arm, 29301, 4.0, max_generations=1, bill1=True
+        )
+        assert verify_front_exact(problem, front) == (len(front), 0)
+        assert ledger["arm"] == arm and raw and front
+        if arm == "V3_WO_INIT_RAND":
+            ref = run_v3_ablation_arm(problem, arm, 29301, 4.0, max_generations=1)
+            assert ledger["bill_exact"] == 0
+            assert ledger["initialization_sha256"] == ref[0]["initialization_sha256"]
+            assert initial[-1] == initial[-2] and len(initial[-1]) == 100
+        else:
+            assert ledger["bill_exact"] == 10
+            assert ledger["bill_trials_per_slot"] == 1
+            fingerprints.add(ledger["initialization_sha256"])
+    assert len(fingerprints) == 1

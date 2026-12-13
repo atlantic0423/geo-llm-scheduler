@@ -26,13 +26,13 @@ from geo_llm_scheduler.experiments.gs4_i05_shadow_lp import (
     ActiveClock,
     PhaseGuard,
     ProposalRouter,
+    _run_combined,
     _seed_archive,
     arm_config,
     extract_new_members,
     guided_options,
     make_npgls_search,
     merge_archive,
-    run_combined_with_front,
     tail_budgets,
 )
 from geo_llm_scheduler.experiments.rl23 import run_policy
@@ -110,6 +110,7 @@ def run_v3_ablation_arm(
     seed: int,
     budget: float,
     *,
+    bill1: bool = False,
     max_generations: int | None = None,
     progress_sink: Callable[[EvaluationGateway], None] | None = None,
     capture: dict[str, Any] | None = None,
@@ -122,14 +123,17 @@ def run_v3_ablation_arm(
     list[Candidate],
 ]:
     """Execute one zero-learning v3 ablation arm under exact inclusive wall-clock framing."""
-    spec = ablation_spec(arm)
+    spec = _bill1_spec(arm) if bill1 else ablation_spec(arm)
+    if bill1 and capture is None:
+        capture = {}
     if arm == "V3_FULL":
-        v3_ledger, v3_raw, v3_p1, v3_lp, v3_tail, v3_front = run_combined_with_front(
+        v3_ledger, v3_raw, v3_p1, v3_lp, v3_tail, v3_front = _run_combined(
             problem,
             DEFAULT_V3_ARM,
             seed,
             budget,
             None,
+            initialization_arm=spec.get("initialization_arm"),
             max_generations=max_generations,
             progress_sink=progress_sink,
             capture=capture,
@@ -137,6 +141,8 @@ def run_v3_ablation_arm(
         normalized_ledger = dict(v3_ledger)
         normalized_ledger["arm"] = arm
         normalized_ledger["ablation_spec"] = spec
+        if bill1 and capture is not None:
+            _record_bill1(normalized_ledger, arm, capture)
         return normalized_ledger, v3_raw, v3_p1, v3_lp, v3_tail, v3_front
 
     wall = perf_counter
@@ -489,6 +495,8 @@ def run_v3_ablation_arm(
             },
             config=config,
         )
+        if bill1:
+            _record_bill1(ledger, arm, capture)
     return ledger, raw, p1, lp, tail, front
 
 
@@ -571,6 +579,26 @@ def _load_unit_problem(
     raise ValueError(f"Unknown suite: {suite}")
 
 
+def _bill1_spec(arm: str) -> dict[str, Any]:
+    spec = ablation_spec(arm)
+    return {"initialization_arm": "FULL_CURRENT_I1", **spec}
+
+
+def _record_bill1(ledger: dict[str, Any], arm: str, capture: dict[str, Any]) -> None:
+    ev = capture["initialization"]
+    trials = ev.get("trials", 0)
+    exact = ev.get("bank_stats", {}).get("exact", 0)
+    expected = ("random", 0, 0) if arm == "V3_WO_INIT_RAND" else ("bill1", 1, 10)
+    if (ev["policy"], trials, exact) != expected:
+        raise AssertionError("Incorrect BILL1 treatment")
+    ledger.update(
+        initialization_policy=ev["policy"],
+        initialization_sha256=ev["initial_population_sha256"],
+        bill_trials_per_slot=trials,
+        bill_exact=exact,
+    )
+
+
 def _run_unit(
     spec: tuple[Path | None, Path | None, Path, dict[str, Any], int, str],
 ) -> dict[str, Any]:
@@ -587,7 +615,7 @@ def _run_unit(
         suite=suite,
         case=case,
         arm=arm,
-        ablation_spec=ablation_spec(arm),
+        ablation_spec=_bill1_spec(arm) if unit.get("bill1") else ablation_spec(arm),
         seed=seed,
         budget=budget,
         power=list(pc.POWER),
@@ -661,6 +689,7 @@ def _run_unit(
             arm,
             seed,
             budget,
+            bill1=bool(unit.get("bill1")),
             progress_sink=progress_sink,
         )
         if int(ledger.get("commits_after_deadline", 0)) != 0:
@@ -732,6 +761,7 @@ def main() -> None:
     p.add_argument("--cpus", type=int, nargs="+")
     p.add_argument("--budget-override", type=float)
     p.add_argument("--preflight", action="store_true")
+    p.add_argument("--bill1", action="store_true")
     a = p.parse_args()
 
     pins = _resolve_pins(a.workers, a.cpus, preflight=a.preflight)
@@ -753,13 +783,16 @@ def main() -> None:
     if not matrix:
         raise ValueError("Empty campaign matrix; specify --dev and/or --ood-dir units")
 
+    if a.bill1:
+        for unit in matrix:
+            unit["bill1"] = True
     worker_count = len(pins) if pins is not None else a.workers
     slots, loads = pc.assign_lpt_slots(matrix, worker_count)
     source = pc._sha_json(pc._source_npgls())
     inputs_sha = pc._sha_json(inputs)
     commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=pc.ROOT, text=True).strip()
     master: dict[str, Any] = dict(
-        protocol="npgls-v3-ablation6-v1",
+        protocol="npgls-v3-bill1-v1" if a.bill1 else "npgls-v3-ablation6-v1",
         arms=list(a.arms),
         matrix=matrix,
         source_sha256=source,
