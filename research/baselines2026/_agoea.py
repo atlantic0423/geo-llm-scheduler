@@ -165,9 +165,15 @@ def _breed(
 def search(run: ExactRun, seed: int, diagnostics: dict[str, Any]) -> None:
     """Monitor sparse mask stability, split competing subpopulations and refine groups."""
     keys = GuardedKeys(run, seed)
-    anchor = run.rng.random(keys.dimensions)
     locked = np.zeros(keys.dimensions, dtype=bool)
-    groups = [_new_group(run, keys, anchor, locked, np.zeros_like(anchor))]
+    if run.initial:
+        shared = keys._initial_keys(_SIZE)
+        anchor = shared[0].genes.copy()
+        members = [_Member(ind.genes, ind.genes != anchor, ind) for ind in shared]
+        groups = [_Group(members, np.zeros_like(anchor), locked.copy(), locked.copy())]
+    else:
+        anchor = run.rng.random(keys.dimensions)
+        groups = [_new_group(run, keys, anchor, locked, np.zeros_like(anchor))]
     run.init_seconds = run.clock() - run.started
     history: deque[BoolArray] = deque(maxlen=5)
     age = 0

@@ -129,9 +129,9 @@ def search(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     prior = np.zeros(3)
     history = [0, 0, 0]
     state, epsilon = 0, 1.0
-    start = run.evaluate(run.random_genome(), "q_alns:initial")
+    start = run.initial[0] if run.initial else run.evaluate(run.random_genome(), "q_alns:initial")
     run.init_seconds = run.clock() - run.started
-    incumbents = [start] * 5
+    incumbents = run.initial[:5] or [start] * 5
     f0, b0 = (max(x, 1e-9) for x in start.evaluation.objectives)
     best = incumbents[0]
     weight = 0.0

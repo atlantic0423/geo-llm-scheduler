@@ -163,7 +163,7 @@ def _neighbor(run: ExactRun, candidate: Candidate, transfer: bool) -> Genome:
 
 def search(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     """Refresh selected region columns with route transfers and local order changes."""
-    root = run.evaluate(run.random_genome(), "mlsm_restart")
+    root = run.initial[0] if run.initial else run.evaluate(run.random_genome(), "mlsm_restart")
     run.init_seconds = run.clock() - run.started
     f0, b0 = root.evaluation.objectives
     scale = max(f0, 1e-9), max(b0, 1e-9)

@@ -109,9 +109,9 @@ def _block(run: ExactRun, anchor: Candidate, region: int, ops: list[int]) -> Can
 
 def search(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     """Pack feasible starts into an event-defined neighborhood, with an admissible bill bound."""
-    anchor = run.evaluate(run.random_genome(), "bb_spaces:init")
+    anchor = run.initial[0] if run.initial else run.evaluate(run.random_genome(), "bb_spaces:init")
     run.init_seconds = run.clock() - run.started
-    roots = [anchor] * 5
+    roots = run.initial[:5] or [anchor] * 5
     f0, b0 = (max(v, 1e-9) for v in anchor.evaluation.objectives)
     p = run.problem
     n = len(p.jobs)

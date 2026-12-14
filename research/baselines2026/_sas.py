@@ -78,7 +78,11 @@ class _Relation:
 def search(run: ExactRun, seed: int, diagnostics: dict[str, Any]) -> None:
     """Select predicted winners through SAS, and admit only exact evaluations."""
     keys = GuardedKeys(run, seed)
-    data = [keys.evaluate(v) for v in run.rng.random((_SIZE, keys.dimensions))]
+    data = (
+        keys._initial_keys(_SIZE)
+        if run.initial
+        else [keys.evaluate(v) for v in run.rng.random((_SIZE, keys.dimensions))]
+    )
     run.init_seconds = run.clock() - run.started
     model = _Relation(run, keys.dimensions)
     try:

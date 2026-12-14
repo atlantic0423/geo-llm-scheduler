@@ -78,6 +78,7 @@ class _Run:
     arm: str
     seed: int
     seconds: float
+    initial_hash: str | None = None
 
     @property
     def filename(self) -> str:
@@ -206,12 +207,29 @@ def _classic(
     }, list(gateway.archive.members)
 
 
+def _shared(state: ExactRun, seed: int, expected: str) -> str:
+    cfg = arm_config("EXT_MOEAD", seed, state.seconds)
+    evidence: dict[str, Any] = {}
+    init = charged_initializer(state.problem, cfg, "EXT_MOEAD", evidence)
+    state.initial = init(state.gateway, RNGManager(seed))
+    if (
+        evidence["policy"] != "random"
+        or len(state.initial) != 100
+        or evidence["initial_population_sha256"] != expected
+    ):
+        raise ValueError("Classic initialization fingerprint mismatch")
+    state.init_seconds = state.clock() - state.started
+    return str(evidence["initial_population_sha256"])
+
+
 def run_baseline(
     problem: ProblemInstance,
     arm: str,
     seed: int,
     seconds: float,
     *,
+    initial_hash: str | None = None,
+    progress: Path | None = None,
     max_steps: int | None = None,
     clock: Callable[[], float] = perf_counter,
 ) -> tuple[dict[str, Any], list[Candidate]]:
@@ -219,6 +237,24 @@ def run_baseline(
     if arm not in NEW_BASELINE_ARMS:
         raise ValueError(f"Unknown paper adaptation {arm}")
     state = ExactRun(problem, seed, seconds, max_steps, clock)
+    if initial_hash is not None:
+        _shared(state, seed, initial_hash)
+        if progress is not None:
+
+            def beat(count: int) -> None:
+                pc._atomic_write_json(
+                    progress,
+                    dict(
+                        pid=os.getpid(),
+                        arm=arm,
+                        seed=seed,
+                        initial=initial_hash,
+                        exact=count,
+                        elapsed=clock() - state.started,
+                    ),
+                )
+
+            state.heartbeat = beat
     diagnostics: dict[str, Any] = {}
     reason = "budget_or_step_limit"
     try:
@@ -248,7 +284,14 @@ def run_baseline(
             _r2d_ego.search(state, seed, diagnostics)
     except CommitDeadlineReached:
         reason = "deadline_guard"
-    return state.output(reason, diagnostics)
+    ledger, front = state.output(reason, diagnostics)
+    if initial_hash is not None:
+        ledger.update(
+            initialization_sha256=initial_hash,
+            initialization_policy="random",
+            shared_count=len(state.initial),
+        )
+    return ledger, front
 
 
 def _resident_memory() -> tuple[int | None, int | None]:
@@ -295,6 +338,7 @@ def _resident_memory() -> tuple[int | None, int | None]:
 
 def _settings(unit: _Run, source: str) -> dict[str, Any]:
     return dict(
+        **({"classic_population": unit.initial_hash} if unit.initial_hash else {}),
         suite="dev30_oof",
         case=unit.case,
         arm=unit.arm,
@@ -310,6 +354,12 @@ def _settings(unit: _Run, source: str) -> dict[str, Any]:
 def _verify(problem: ProblemInstance, payload: dict[str, Any]) -> int:
     if not payload["front"] or payload["ledger"]["commits_after_deadline"]:
         raise ValueError("Empty exact front or late commit")
+    expected = payload["settings"].get("classic_population")
+    if expected and (
+        payload["ledger"].get("initialization_sha256") != expected
+        or payload["ledger"]["counts"].get("exact:pure_random_initialization") != 100
+    ):
+        raise ValueError("Missing shared population evidence")
     checks = 0
     for bucket in _BUCKETS:
         for row in payload[bucket]:
@@ -348,7 +398,14 @@ def _case(root: Path, output: Path, source: str, unit: _Run, verify_only: bool) 
         if unit.arm in CLASSIC_ARMS:
             ledger, front = _classic(problem, unit.arm, unit.seed, unit.seconds)
         else:
-            ledger, front = run_baseline(problem, unit.arm, unit.seed, unit.seconds)
+            ledger, front = run_baseline(
+                problem,
+                unit.arm,
+                unit.seed,
+                unit.seconds,
+                initial_hash=unit.initial_hash,
+                progress=output / "progress" / unit.filename,
+            )
         raw, p1, pulse, tail = front, [], [], []
     resident, peak = _resident_memory()
     ledger.update(
@@ -399,6 +456,7 @@ def main() -> None:
     parser.add_argument("--seeds", nargs="+", type=int, default=DEFAULT_SEEDS)
     parser.add_argument("--instances", nargs="+", default=pc.DEV30_CASES)
     parser.add_argument("--seconds", type=float)
+    parser.add_argument("--classic-fingerprints", type=Path)
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--cpus", nargs="+", type=int)
     mode = parser.add_mutually_exclusive_group()
@@ -409,6 +467,14 @@ def main() -> None:
     if out == root or root in out.parents or out in root.parents:
         raise ValueError("Campaign output must be separate from the dataset")
     units = _matrix(root, args.arms, args.seeds, args.instances, args.seconds)
+    if args.classic_fingerprints:
+        if not set(args.arms) <= set(NEW_BASELINE_ARMS):
+            raise ValueError("Shared initialization only for journal arms")
+        hashes = pc._read(_safe_path(args.classic_fingerprints, "fingerprints"))
+        units = [replace(u, initial_hash=hashes[f"{u.case}-{u.seed}"]) for u in units]
+        if not all(re.fullmatch("[a-f0-9]{64}", u.initial_hash or "") for u in units):
+            raise ValueError("Invalid initialization fingerprints")
+        _safe_path(out / "progress", "heartbeat directory").mkdir(parents=True, exist_ok=True)
     if args.cpus is not None and sys.platform != "linux":
         raise ValueError("Explicit physical-core pinning is supported on Linux")
     pins = check_workers(args.workers, args.cpus)
@@ -438,6 +504,22 @@ def main() -> None:
             for case in args.instances:
                 unit = next(u for u in units if u.case == case)
                 problem = _load_public(root, "dev_30", case, unit.instance_sha)
+                if unit.initial_hash:
+                    for item in {u.seed: u for u in units if u.case == case}.values():
+                        assert item.initial_hash
+                        state = ExactRun(problem, item.seed, item.seconds, 1)
+                        fingerprint = _shared(state, item.seed, item.initial_hash)
+                        for sample in (0, 49, 99):
+                            pc._candidate(problem, pc._row(state.initial[sample]))
+                        checks.append(
+                            dict(
+                                case=case,
+                                seed=item.seed,
+                                initial_sha256=fingerprint,
+                                exact_samples=3,
+                            )
+                        )
+                    continue
                 state = ExactRun(problem, unit.seed, 5.0, 1)
                 candidate = state.evaluate(state.random_genome(), "preflight")
                 row = pc._row(candidate)

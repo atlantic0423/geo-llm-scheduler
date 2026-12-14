@@ -108,13 +108,19 @@ def _relink(
 def search(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     """Fit PPO on in-run operator rewards and use an independently owned elite pool."""
     policy = _PPO(run.rng, entropy=0.01)
-    start = run.evaluate(run.random_genome(), "drl_lsh:initial")
+    start = run.initial[0] if run.initial else run.evaluate(run.random_genome(), "drl_lsh:initial")
     run.init_seconds = run.clock() - run.started
     f0, b0 = (max(v, 1e-9) for v in start.evaluation.objectives)
+    first = True
     counts = [0] * _ACTION_COUNT
     try:
         while run.running():
-            current = best = run.evaluate(run.random_genome(), "drl_lsh:episode")
+            current = best = (
+                start
+                if first and run.initial
+                else run.evaluate(run.random_genome(), "drl_lsh:episode")
+            )
+            first = False
             weight = float(run.rng.random())
             elite = deque([best], maxlen=48)
             previous = no_improve = since_restart = 0

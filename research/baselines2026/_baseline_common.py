@@ -59,6 +59,9 @@ class ExactRun:
         self.stats: Counter[str] = Counter()
         self.steps = 0
         self.init_seconds = 0.0
+        self.initial: list[Candidate] = []
+        self.heartbeat: Callable[[int], None] | None = None
+        self.next_beat = self.started
         self.wait_rejections = 0
         self.legal = tuple(tuple(paths(problem, j)) for j in range(len(problem.jobs)))
         if not self.legal or not all(self.legal):
@@ -70,6 +73,9 @@ class ExactRun:
 
     def _commit(self, _candidate: Candidate) -> None:
         self.commits["raw"] = self.last_guard - self.started
+        if self.heartbeat is not None and self.last_guard >= self.next_beat:
+            self.heartbeat(self.gateway.counts["exact"])
+            self.next_beat = self.last_guard + 15
 
     def ensure_time(self) -> None:
         """Cancel work before another operation or bounded subproblem begins."""
@@ -161,6 +167,24 @@ class GuardedKeys(SearchContext):
         self.gateway = run.gateway
         self.rng = run.rng
         self.run = run
+
+    def _initial_keys(self, size: int) -> list[Individual]:
+        # Invert the decoder exactly. Each job owns two adjacent priority keys.
+        n = len(self.legal)
+        result = []
+        for c in self.run.initial[:size]:
+            x = np.zeros(4 * n)
+            g = c.genotype
+            for j, legal in enumerate(self.legal):
+                x[j] = (legal.index((g.ms[2 * j], g.ms[2 * j + 1])) + 0.5) / len(legal)
+            seen = [0] * n
+            for rank, j in enumerate(g.os):
+                x[n + 2 * j + seen[j]] = (rank + 0.5) / (2 * n)
+                seen[j] += 1
+            result.append(Individual(x, c))
+        if len(result) != size:
+            raise ValueError("Insufficient shared population")
+        return result
 
     def evaluate(self, genes: Array) -> Individual:
         """Evaluate bounded keys with a time check between each waiting repair."""

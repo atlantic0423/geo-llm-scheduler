@@ -194,6 +194,10 @@ def search(run: ExactRun, diagnostics: dict[str, float | int]) -> None:
     returns: list[Array] = []
     uses = 0
     scale = None
+    if run.initial:
+        # Constructor has no incumbent. Seed the exact archive and reward normalization only.
+        scale = np.maximum(np.asarray(run.initial[0].evaluation.objectives), 1e-9)
+        run.init_seconds = run.clock() - run.started
     try:
         while run.running():
             weight = float(run.rng.random())

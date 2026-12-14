@@ -205,7 +205,7 @@ def _balanced(run: ExactRun, index: int) -> Genome:
 
 def tiea(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     """Use TIEA's two individuals, dEAX, variable neighborhoods and FIFO memory."""
-    parents = [run.evaluate(_balanced(run, i), "tiea:init") for i in range(2)]
+    parents = run.initial[:2] or [run.evaluate(_balanced(run, i), "tiea:init") for i in range(2)]
     scale = _scale(parents[0])
     score = _score(scale, 0.5)
     parents = [_descent(run, c, score, "tiea", cluster=False, trials=20) for c in parents]
@@ -336,10 +336,13 @@ def _cluster_initial(run: ExactRun) -> Genome:
 def bcms(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     """Evolve separate edge-assembly and group-matching populations with two-level VND."""
     size = 10
-    seed = run.evaluate(_cluster_initial(run), "bcms:init")
+    seed = run.initial[0] if run.initial else run.evaluate(_cluster_initial(run), "bcms:init")
     scale = _scale(seed)
     score = _score(scale, 0.5)
-    parents = [seed, *(run.evaluate(_cluster_initial(run), "bcms:init") for _ in range(1, size))]
+    parents = run.initial[:size] or [
+        seed,
+        *(run.evaluate(_cluster_initial(run), "bcms:init") for _ in range(1, size)),
+    ]
     run.init_seconds = run.clock() - run.started
     while run.running():
         score = _score(scale, (run.steps % 5) / 4.0)

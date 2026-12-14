@@ -180,7 +180,7 @@ def search(run: ExactRun, diagnostics: dict[str, Any]) -> None:
     tree = _FrontTree()
     pool = []
     for i in range(size):
-        member = run.evaluate(_balanced(run, i), "tmoea:init")
+        member = run.initial[i] if run.initial else run.evaluate(_balanced(run, i), "tmoea:init")
         tree.consider(member)
         pool.append(member)
     run.init_seconds = run.clock() - run.started

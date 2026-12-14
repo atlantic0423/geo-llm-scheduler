@@ -130,7 +130,11 @@ def search(run: ExactRun, seed: int, diagnostics: dict[str, Any]) -> None:
         c = keys.evaluate(x)
         return _Observation(c, run.wait_rejections / len(run.legal))
 
-    pop = [exact(x) for x in run.rng.random((_SIZE, keys.dimensions))]
+    pop = (
+        [_Observation(ind, 0.0) for ind in keys._initial_keys(_SIZE)]
+        if run.initial
+        else [exact(x) for x in run.rng.random((_SIZE, keys.dimensions))]
+    )
     fp, ta = pop.copy(), pop.copy()
     run.init_seconds = run.clock() - run.started
     start = _scores(pop)

@@ -110,13 +110,16 @@ def _many_to_few(ei: Array, batch: int) -> list[int]:
 def search(run: ExactRun, seed: int, diagnostics: dict[str, Any]) -> None:
     """Fit within-instance GPs and confirm only batch-selected proposals with Exact."""
     keys = GuardedKeys(run, seed)
-    x = qmc.LatinHypercube(d=keys.dimensions, seed=run.rng).random(_INITIAL)
+
     data: list[Individual] = []
     rng = run.rng
     w = np.linspace(0.001, 0.999, _RAYS)
     weights = np.c_[w, 1 - w]
-    for point in x:
-        data.append(keys.evaluate(point))
+    if run.initial:
+        data = keys._initial_keys(_INITIAL)
+    else:
+        for point in qmc.LatinHypercube(d=keys.dimensions, seed=run.rng).random(_INITIAL):
+            data.append(keys.evaluate(point))
     run.init_seconds = run.clock() - run.started
     while run.running():
         run.ensure_time()
