@@ -110,6 +110,7 @@ def run_v3_ablation_arm(
     seed: int,
     budget: float,
     *,
+    m253: bool = False,
     max_generations: int | None = None,
     progress_sink: Callable[[EvaluationGateway], None] | None = None,
     capture: dict[str, Any] | None = None,
@@ -123,6 +124,8 @@ def run_v3_ablation_arm(
 ]:
     """Execute one zero-learning v3 ablation arm under exact inclusive wall-clock framing."""
     spec = ablation_spec(arm)
+    if m253 and arm != "V3_WO_INIT_RAND":
+        spec["initialization_arm"] = "M253_SPLIT"
     if arm == "V3_FULL":
         v3_ledger, v3_raw, v3_p1, v3_lp, v3_tail, v3_front = run_combined_with_front(
             problem,
@@ -130,6 +133,7 @@ def run_v3_ablation_arm(
             seed,
             budget,
             None,
+            initialization_arm=spec.get("initialization_arm"),
             max_generations=max_generations,
             progress_sink=progress_sink,
             capture=capture,
@@ -557,6 +561,9 @@ def build_ablation_matrix(
 def _load_unit_problem(
     dev: Path | None, ood_dir: Path | None, suite: str, case: str
 ) -> tuple[ProblemInstance, str]:
+    if suite == "blind90_m253" and dev is not None:
+        path = dev / "blind_90" / f"{case}.json"
+        return replace(load_instance(path), power_model=PowerModel(*pc.POWER)), pc.digest(path)
     if suite == "dev30_oof":
         if dev is None:
             raise ValueError("dev directory required for dev30_oof")
@@ -583,6 +590,9 @@ def _run_unit(
     budget = float(unit["budget"])
 
     problem, input_sha = _load_unit_problem(dev, ood_dir, suite, case)
+    m253 = suite == "blind90_m253"
+    if m253 and (input_sha != unit["input"] or len(problem.jobs) != unit["jobs"]):
+        raise ValueError("Blind90 input mismatch")
     settings: dict[str, Any] = dict(
         suite=suite,
         case=case,
@@ -595,6 +605,9 @@ def _run_unit(
         source=source,
     )
 
+    if m253:
+        settings["policy"] = unit["policy"]
+        settings["expected_init"] = unit["expected_init"]
     target = out / "runs" / f"{suite}__{case}-{seed}-{arm}.json"
     lock = target.with_suffix(".lock")
     hb_path = out / "heartbeats" / f"cpu_{cpu:02d}.json"
@@ -656,13 +669,29 @@ def _run_unit(
                 last_hb[0] = now
                 write_hb("running", int(gateway.counts["exact"]), len(gateway.archive.members))
 
+        capture: dict[str, Any] = {}
         ledger, raw, p1, pulse, tail, front = run_v3_ablation_arm(
             problem,
             arm,
             seed,
             budget,
             progress_sink=progress_sink,
+            m253=m253,
+            capture=capture if m253 else None,
         )
+        if m253:
+            init = capture["initialization"]
+            if (
+                init["policy"] != unit["policy"]
+                or init["initial_population_sha256"] != unit["expected_init"]
+                or init["initial_archive_sha256"] != unit["expected_archive"]
+            ):
+                raise AssertionError("Blind90 mismatched initialization")
+            ledger.update(
+                initialization_policy=init["policy"],
+                initialization_sha256=init["initial_population_sha256"],
+                initialization_archive_sha256=init["initial_archive_sha256"],
+            )
         if int(ledger.get("commits_after_deadline", 0)) != 0:
             raise AssertionError(f"Deadline violation in {suite}/{case}/{seed}/{arm}")
 
@@ -672,7 +701,7 @@ def _run_unit(
                 f"verify_front_exact found {front_mismatches}/{front_checked} mismatches"
             )
 
-        payload = dict(
+        payload: dict[str, Any] = dict(
             settings=settings,
             config_sha256=pc._sha_json(settings),
             ledger=ledger,

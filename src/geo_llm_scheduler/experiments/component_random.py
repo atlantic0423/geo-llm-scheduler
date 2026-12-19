@@ -147,6 +147,10 @@ def charged_initializer(
     repeated-job OS has no release/load/price ranking. Duplicate rejection uses
     genotype equality only. Feasibility or objective results never rank samples.
     """
+    if arm == "M253_SPLIT":
+        from geo_llm_scheduler.experiments.m253 import m253_factory
+
+        return m253_factory(problem, config, evidence)
     policy = initializer_policy(arm)
     if policy.startswith("bill"):
         original = initialization_factory(

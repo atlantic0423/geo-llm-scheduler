@@ -369,6 +369,7 @@ def run_combined_with_front(
     budget: float,
     calibration: dict[str, Any] | None = None,
     *,
+    initialization_arm: str | None = None,
     max_generations: int | None = None,
     progress_sink: Callable[[EvaluationGateway], None] | None = None,
     capture: dict[str, Any] | None = None,
@@ -387,6 +388,7 @@ def run_combined_with_front(
         seed,
         budget,
         calibration,
+        initialization_arm=initialization_arm,
         max_generations=max_generations,
         progress_sink=progress_sink,
         capture=capture,
@@ -400,6 +402,7 @@ def _run_combined(
     budget: float,
     calibration: dict[str, Any] | None = None,
     *,
+    initialization_arm: str | None = None,
     max_generations: int | None = None,
     progress_sink: Callable[[EvaluationGateway], None] | None = None,
     capture: dict[str, Any] | None = None,
@@ -522,6 +525,7 @@ def _run_combined(
             ordinary_path=guided.ordinary,
             gateway_setup=setup,
             started_at=start,
+            initialization_arm=initialization_arm,
         )
     except CommitDeadlineReached:
         raw_result = None

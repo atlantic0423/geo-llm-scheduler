@@ -349,3 +349,72 @@ def test_new_arm_exactness_and_initialization_reproducibility(arm: str) -> None:
             for c in (*raw, *pulse, *tail, *front)
         )
         assert all(c.origin != "stage0_zero_gap" for c in raw)
+
+
+@pytest.mark.parametrize("arm", V3_ABLATION_ARMS + V3_NEW_ABLATION_ARMS)
+def test_m253_opt_in_same_members_and_archive(arm: str) -> None:
+    from geo_llm_scheduler.experiments.component_random import charged_initializer
+    from geo_llm_scheduler.experiments.m253 import SEATS
+    from geo_llm_scheduler.experiments.runner import digest, solution
+
+    problem = _ablation_test_problem()
+    cfg = Config(seed=29301)
+    random_init = arm == "V3_WO_INIT_RAND"
+    policy = "EXT_MOEAD" if random_init else "M253_SPLIT"
+    g = EvaluationGateway(problem, Archive())
+    evidence = {}
+    before = RNGManager(cfg.seed)
+    members = charged_initializer(problem, cfg, policy, evidence)(g, before)
+    assert len({c.genotype for c in members}) == 100
+    assert g.archive.attempts == g.counts["exact"] == (100 if random_init else 110)
+    if not random_init:
+        assert SEATS.count("BC70") == 3
+        assert [c.origin for c in members[90:]] == [f"M253_{i}" for i in range(10)]
+        assert evidence["cheap_counts"][:2] == [0, 0]
+    capture = {}
+    ledger, *_, front = run_v3_ablation_arm(
+        problem, arm, cfg.seed, 4.0, max_generations=1, capture=capture, m253=True
+    )
+    got = capture["initialization"]
+    assert got["policy"] == ("random" if random_init else "M253_SPLIT")
+    assert got["initial_population_sha256"] == digest([solution(c) for c in members])
+    assert got["initial_archive_sha256"] == digest([solution(c) for c in g.archive.members])
+    assert ledger["commits_after_deadline"] == 0
+    assert verify_front_exact(problem, front) == (len(front), 0)
+
+
+def test_m253_rejects_non_p100() -> None:
+    from geo_llm_scheduler.experiments.m253 import m253_factory
+
+    problem = _ablation_test_problem()
+    with pytest.raises(ValueError, match="P100"):
+        m253_factory(problem, Config(seed=57, population=50), {})(
+            EvaluationGateway(problem, Archive()), RNGManager(57)
+        )
+
+
+def test_m253_coverage_and_separation() -> None:
+    from research.npgls.m253_blind import _units
+
+    checks = [
+        dict(
+            case=f"{n}_{i}",
+            seed=s,
+            jobs=n,
+            input="input",
+            M253_SPLIT=dict(pop="split", archive="A"),
+            EXT_MOEAD=dict(pop="rand", archive="B"),
+        )
+        for n in (50, 100, 200)
+        for i in range(30)
+        for s in range(29301, 29306)
+    ]
+    grid = _units(checks, False)
+    assert len(grid) == 3600 and sum(u["budget"] for u in grid) == 5040000
+    assert [u["jobs"] for u in grid] == sorted([u["jobs"] for u in grid], reverse=True)
+    assert all((u["expected_init"] == "rand") == (u["arm"] == "V3_WO_INIT_RAND") for u in grid)
+    assert len(_units(checks, True)) == 24
+    with pytest.raises(ValueError):
+        _units(checks[:-1], False)
+    with pytest.raises(ValueError):
+        _units(checks[:-1] + [checks[-6]], False)
