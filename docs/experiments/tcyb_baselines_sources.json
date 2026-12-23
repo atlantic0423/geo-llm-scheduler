@@ -1,0 +1,139 @@
+[
+  {
+    "index": 1,
+    "arm": "TCYB_PBIGA",
+    "title": "An Iterative Greedy Algorithm for Solving a Multiobjective Distributed Assembly Flexible Job Shop Scheduling Problem With Fuzzy Processing Time",
+    "authors": [
+      "Fuqing Zhao",
+      "Yuqing Du",
+      "Changxue Zhuang",
+      "Ling Wang",
+      "Yang Yu"
+    ],
+    "journal": "IEEE Transactions on Cybernetics",
+    "year": 2025,
+    "publication": "55(5), 2302–2315",
+    "doi": "10.1109/TCYB.2025.3538007",
+    "doi_url": "https://doi.org/10.1109/TCYB.2025.3538007",
+    "fidelity_tier": "高保真适配版",
+    "replaces_ejor": "EJOR_Q_ALNS",
+    "author_code": null,
+    "evidence": "IEEE 正式版 14 页全文视觉核验",
+    "mechanism": "五策略混合初始化、自适应破坏重构（三类情形）、POX+UX 全局搜索、Q-learning 选择六种局搜（含 N6 关键块）及全主动左右移节能策略。",
+    "adaptation": "去除单厂装配段，将工厂映射为区域、加工机映射为合法同区 P/D 机对、模糊时长换为确定时长。保留 PS=60 与 α=0.7/β=0.7 参数，将全主动节能策略映射为不恶化流时的 Prefill 允许右移（严禁借用 REMIS LP）。"
+  },
+  {
+    "index": 2,
+    "arm": "TCYB_MLPSO",
+    "title": "Matrix-Learning Particle Swarm Optimization for Multiobjective Multiagent Pickup and Delivery With Time Windows",
+    "authors": [
+      "Tong Qian",
+      "Xiao-Fang Liu",
+      "Jing Xu",
+      "Jun Zhang"
+    ],
+    "journal": "IEEE Transactions on Cybernetics",
+    "year": 2026,
+    "publication": "56(4), 2083–2096",
+    "doi": "10.1109/TCYB.2025.3632857",
+    "doi_url": "https://doi.org/10.1109/TCYB.2025.3632857",
+    "fidelity_tier": "极高保真适配版",
+    "replaces_ejor": "EJOR_DRL_LSH",
+    "author_code": null,
+    "evidence": "IEEE 正式版 14 页全文视觉核验",
+    "mechanism": "无 pbest/gbest；对称子任务邻接矩阵 X^c 与任务对分配矩阵 X^{ta}、汉明距离最近档案示例 sbest、矩阵速度更新、三层回退构造及双空间局搜 DSLS。",
+    "adaptation": "Prefill/Decode 映射为唯一取送子任务对，全局合法同区路径集映射为智能体集合；利用边集对称差实现与 Eqs. (13)-(15) 逐比特恒等的 O(n) 汉明距离。完整保留 N=40, c=1.49, ω=0.9→0.4, I=10 与带孤立 Decode 保护的 Route-Crossover。"
+  },
+  {
+    "index": 3,
+    "arm": "TCYB_HOA_DSTM",
+    "title": "A Hierarchical Optimization Algorithm With Dual-Cache Synced Tuning Mechanism for Distributed Flexible Job Shop Scheduling Problem",
+    "authors": [
+      "Fuqing Zhao",
+      "Junang Zhou",
+      "Ling Wang",
+      "Hongyan Sang"
+    ],
+    "journal": "IEEE Transactions on Cybernetics",
+    "year": 2026,
+    "publication": "56(10), 5477–5490",
+    "doi": "10.1109/TCYB.2025.3644904",
+    "doi_url": "https://doi.org/10.1109/TCYB.2025.3644904",
+    "fidelity_tier": "多目标标量化扩展适配版",
+    "replaces_ejor": "EJOR_BCMS",
+    "author_code": null,
+    "evidence": "IEEE 正式版 14 页全文视觉核验",
+    "mechanism": "单代两阶段架构（精英保留进化 + SARSA/Q-learning 经转换因子 Λ 切换调 P_c/P_m；LS1-LS7 + 精英双 LIFO 栈 DSTM 同步微调）。",
+    "adaptation": "原文为纯单目标且同构工厂，改为单预算 5 权重周期标量化扩展并加入跨区同区修机。保留 PS=40, ε=0.90, γ=0.3, 双栈上限 1000，修正最小化奖励符号并修复原 Alg. 1 的 4 处伪代码缺陷。"
+  },
+  {
+    "index": 4,
+    "arm": "TCYB_3D_EDA_RL",
+    "title": "A Reinforcement-Learning-Based 3-D Estimation of Distribution Algorithm for Fuzzy Distributed Hybrid Flow-Shop Scheduling Considering On-Time-Delivery",
+    "authors": [
+      "Libao Deng",
+      "Yuanzhu Di",
+      "Ling Wang"
+    ],
+    "journal": "IEEE Transactions on Cybernetics",
+    "year": 2024,
+    "publication": "54(2), 1024–1036",
+    "doi": "10.1109/TCYB.2023.3336656",
+    "doi_url": "https://doi.org/10.1109/TCYB.2023.3336656",
+    "fidelity_tier": "高保真适配版",
+    "replaces_ejor": "EJOR_BB_SPACES",
+    "author_code": null,
+    "evidence": "IEEE 正式版 13 页全文视觉核验",
+    "mechanism": "三分混合初始化、n×n×F 三维概率矩阵（对角线选厂、非对角线厂内成对优先序）、Q-learning 8 状态 4 动作调偏置解码权重 w=[w1,w2] 与关键厂→最易厂局部强化。",
+    "adaptation": "按真实三轴映射为 n×n×R（非法区域对角掩码置 0），完整还原 Fig. 3 非对角行和采样、阶段二按阶段一完工升序重排及 β=0.85, α=0.1, γ=0.9, ε=0.95。原 BB-TOU 保留于补充材料 22 法对照。"
+  },
+  {
+    "index": 5,
+    "arm": "TCYB_HRRA",
+    "title": "Multiobjective Task Allocation for Electric Harvesting Robots: A Hierarchical Route Reconstruction Approach",
+    "authors": [
+      "Peng Chen",
+      "Jing Liang",
+      "Hui Song",
+      "Kang-Jia Qiao",
+      "Cai-Tong Yue",
+      "Kun-Jie Yu",
+      "Ponnuthurai Nagaratnam Suganthan",
+      "Witold Pedrycz"
+    ],
+    "journal": "IEEE Transactions on Cybernetics",
+    "year": 2026,
+    "publication": "56(3), 1583–1596",
+    "doi": "10.1109/TCYB.2025.3631147",
+    "doi_url": "https://doi.org/10.1109/TCYB.2025.3631147",
+    "fidelity_tier": "受该文启发的变体",
+    "replaces_ejor": "EJOR_MLSM",
+    "author_code": null,
+    "evidence": "作者版 14 页全文与 16 页补充材料（含 Alg. 1–6）视觉核验",
+    "mechanism": "两层分层表示、变载重上限初始化 VLDIM+MILP1、路线内 DRRM、非支配集 TRRM+NSGA-II 选择、充电重构 CRRM+MILP2 及末代拆分 SRRM+MILP1。",
+    "adaptation": "保留两层结构、pnum=30、θ=0.8736、HiGHS MILP1/MILP2、TRRM 及修正触发符号后的末代 SRRM；因本问题无电池换电，将 CRRM+MILP2 显式映射为区域 900 s 需量峰边界前缀冻结与尾部块重分配（含激活罚项 w_r），并在正文如实标注变体边界、补充材料保留原 MLSM。"
+  },
+  {
+    "index": 6,
+    "arm": "TCYB_GDRL",
+    "title": "An End-to-End Framework for Energy-Efficient Cascaded Dual-Shop Collaborative Scheduling With Mating Operations",
+    "authors": [
+      "Haizhu Bao",
+      "Quanke Pan",
+      "Chee-Meng Chew",
+      "Ling Wang",
+      "Liang Gao"
+    ],
+    "journal": "IEEE Transactions on Cybernetics",
+    "year": 2025,
+    "publication": "55(10), 4929–4942",
+    "doi": "10.1109/TCYB.2025.3594063",
+    "doi_url": "https://doi.org/10.1109/TCYB.2025.3594063",
+    "fidelity_tier": "高保真适配版（同预算在线多偏好扩展）",
+    "replaces_ejor": "EJOR_MASKED_PPO",
+    "author_code": null,
+    "evidence": "IEEE 正式版 14 页全文与 2 页 GitHub 公开模型 PDF 视觉核验",
+    "mechanism": "L=2 层三阶段异构图网络（工厂 MLP → 单头带边特征机器 GAT → 5-MLP 融合更新机器嵌入的工序层）、全局均值池化、双阶段 tanh Actor（ω1 选厂 / ω2 选机）+ Critic 与无 GAE 蒙特卡洛 PPO-Clip。",
+    "adaptation": "纯 NumPy 精确实现完整三阶段 HGNN+双 Actor+Critic 及全链路解析反向传播（满足 8 GiB 容器内存与跨平台零依赖），保留 γ=1.0, ε=0.2, c_p=1, c_v=0.5, c_e=0.01, R=3, Adam lr=2e-4 与 w=0.8 主权锚点，附加偏好标签 [w, 1-w] 在单场墙钟预算内零泄漏构造双目标前沿。"
+  }
+]

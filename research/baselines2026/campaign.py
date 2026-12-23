@@ -36,6 +36,12 @@ from research.baselines2026 import (
     _q_alns,
     _r2d_ego,
     _sas,
+    _tcyb_3d_eda_rl,
+    _tcyb_gdrl,
+    _tcyb_hoa_dstm,
+    _tcyb_hrra,
+    _tcyb_mlpso,
+    _tcyb_pbiga,
     _tmoea,
 )
 from research.baselines2026._baseline_common import ExactRun
@@ -64,6 +70,15 @@ NEW_BASELINE_ARMS = (
     "TEVC_TMOEA",
     "TEVC_AGOEA",
 )
+TCYB_BASELINE_ARMS = (
+    "TCYB_PBIGA",
+    "TCYB_MLPSO",
+    "TCYB_HOA_DSTM",
+    "TCYB_3D_EDA_RL",
+    "TCYB_HRRA",
+    "TCYB_GDRL",
+)
+ALL_BASELINE_ARMS = (*NEW_BASELINE_ARMS, *TCYB_BASELINE_ARMS)
 DEFAULT_ARMS = (*NEW_BASELINE_ARMS, *CLASSIC_ARMS, *V3_NEW_ABLATION_ARMS)
 _DATASET = "stress_bench_v2_dev_20261129"
 _ROOT = Path(__file__).resolve().parents[2]
@@ -124,7 +139,7 @@ def _matrix(
     for label, values in (("arms", arms), ("seeds", seeds), ("instances", cases)):
         if not values or len(set(values)) != len(values):
             raise ValueError(f"Expected unique, nonempty {label}")
-    choices = (*DEFAULT_ARMS, *V3_ALL_ABLATION_ARMS)
+    choices = (*DEFAULT_ARMS, *TCYB_BASELINE_ARMS, *V3_ALL_ABLATION_ARMS)
     if any(arm not in choices for arm in arms) or any(case not in pc.DEV30_CASES for case in cases):
         raise ValueError("Invalid arm or public Dev30 case")
     hashes = _manifest(root)
@@ -216,7 +231,7 @@ def run_baseline(
     clock: Callable[[], float] = perf_counter,
 ) -> tuple[dict[str, Any], list[Candidate]]:
     """Run an implemented paper adaptation with an optional deterministic test cap."""
-    if arm not in NEW_BASELINE_ARMS:
+    if arm not in ALL_BASELINE_ARMS:
         raise ValueError(f"Unknown paper adaptation {arm}")
     state = ExactRun(problem, seed, seconds, max_steps, clock)
     diagnostics: dict[str, Any] = {}
@@ -244,8 +259,22 @@ def run_baseline(
             _memetic.tiea(state, diagnostics)
         elif arm == "EJOR_MLSM":
             _mlsm.search(state, diagnostics)
-        else:
+        elif arm == "TEVC_R2D_EGO":
             _r2d_ego.search(state, seed, diagnostics)
+        elif arm == "TCYB_PBIGA":
+            _tcyb_pbiga.search(state, diagnostics)
+        elif arm == "TCYB_MLPSO":
+            _tcyb_mlpso.search(state, diagnostics)
+        elif arm == "TCYB_HOA_DSTM":
+            _tcyb_hoa_dstm.search(state, diagnostics)
+        elif arm == "TCYB_3D_EDA_RL":
+            _tcyb_3d_eda_rl.search(state, diagnostics)
+        elif arm == "TCYB_HRRA":
+            _tcyb_hrra.search(state, diagnostics)
+        elif arm == "TCYB_GDRL":
+            _tcyb_gdrl.search(state, diagnostics)
+        else:
+            raise ValueError(f"Unhandled paper adaptation {arm}")
     except CommitDeadlineReached:
         reason = "deadline_guard"
     return state.output(reason, diagnostics)
