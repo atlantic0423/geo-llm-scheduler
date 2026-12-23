@@ -403,8 +403,8 @@ def _dsls(
         if len(archive) >= 2:
             k_nbr = min(_M, len(archive) - 1)
             sparsity: list[tuple[float, int]] = []
-            # Cap distance matrix check when archive grows very large to preserve search throughput.
-            snap = archive if len(archive) <= 80 else run.random.sample(archive, 80)
+            # Take an explicit snapshot copy so in-place archive pruning never invalidates indices.
+            snap = list(archive) if len(archive) <= 80 else run.random.sample(archive, 80)
             for i in range(len(snap)):
                 dists = sorted(
                     hamming_distance(snap[i][1], snap[j][1]) for j in range(len(snap)) if i != j

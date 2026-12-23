@@ -227,6 +227,22 @@ def test_hoa_dstm_preserves_os_occurrences_under_ties(public_root: Path) -> None
     assert run.stats["dstm_fa_evals"] + run.stats["dstm_os_evals"] > 0
 
 
+def test_mlpso_dsls_snapshot_safe_under_archive_shrink(public_root: Path) -> None:
+    """Regression test: DSLS route-crossover updating/pruning archive must never invalidate snapshot indices."""
+    problem = _problem(public_root, "K7_1")
+    run = ExactRun(problem, 2026, 10.0, 1, clock=lambda: 0.0)
+    n = len(problem.jobs)
+    all_paths = tuple(sorted({pd for pairs in run.legal for pd in pairs}))
+    p2i = {pd: k for k, pd in enumerate(all_paths)}
+    by_reg = _tcyb_mlpso._by_region(run)
+    archive: list[tuple[object, _tcyb_mlpso._MatrixRep]] = []
+    for _ in range(12):
+        c = run.evaluate(run.random_genome(), "dsls_test")
+        _tcyb_mlpso._update_archive(archive, c, _tcyb_mlpso._encode_matrix(c.genotype, n, p2i))  # type: ignore[arg-type]
+    _tcyb_mlpso._dsls(run, archive, by_reg, p2i)  # type: ignore[arg-type]
+    assert archive
+
+
 def test_tcyb_sources_registry() -> None:
     path = Path(__file__).resolve().parents[1] / "docs/experiments/tcyb_baselines_sources.json"
     sources = json.loads(path.read_text(encoding="utf-8"))
